@@ -1,0 +1,160 @@
+//! HTTP port and its `ureq` adapter.
+
+use std::time::Duration;
+
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HttpError {
+    /// The server answered with a non-success status code (body attached).
+    #[error("HTTP {0}: {1}")]
+    Status(u16, String),
+    /// No answer: DNS, connection, TLS, timeout …
+    #[error("{0}")]
+    Transport(String),
+}
+
+/// Minimal blocking HTTP client (only what the providers need).
+pub trait HttpClient: Send + Sync {
+    /// GET `url` with the query parameters (URL-encoded by the client) and headers; returns the body.
+    fn get(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+    ) -> Result<String, HttpError>;
+}
+
+/// [`HttpClient`] backed by `ureq` (rustls, no OpenSSL – builds everywhere incl. Docker/QNAP).
+pub struct UreqHttpClient {
+    agent: ureq::Agent,
+}
+
+impl UreqHttpClient {
+    pub fn new() -> Self {
+        Self::with_timeout(Duration::from_secs(20))
+    }
+
+    pub fn with_timeout(timeout: Duration) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(timeout)
+            .user_agent(concat!("mediasort/", env!("CARGO_PKG_VERSION")))
+            .build();
+        Self { agent }
+    }
+}
+
+impl Default for UreqHttpClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpClient for UreqHttpClient {
+    fn get(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+    ) -> Result<String, HttpError> {
+        let mut request = self.agent.get(url);
+        for (key, value) in query {
+            request = request.query(key, value);
+        }
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        match request.call() {
+            Ok(response) => response
+                .into_string()
+                .map_err(|e| HttpError::Transport(e.to_string())),
+            Err(ureq::Error::Status(code, response)) => Err(HttpError::Status(
+                code,
+                response.into_string().unwrap_or_default(),
+            )),
+            Err(ureq::Error::Transport(t)) => Err(HttpError::Transport(t.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread::{self, JoinHandle};
+
+    /// Serves exactly one request on a local port; returns the base URL and the raw request.
+    fn serve_once(response: &'static str) -> (String, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+                if n == 0 || request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn get_sends_query_and_headers() {
+        let (base, server) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"a\":1}",
+        );
+        let body = UreqHttpClient::new()
+            .get(
+                &format!("{base}/search/tv"),
+                &[("query", "Dark Matter"), ("language", "de-DE")],
+                &[("Authorization", "Bearer x")],
+            )
+            .unwrap();
+        assert_eq!(body, "{\"a\":1}");
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("GET /search/tv?query=Dark+Matter&language=de-DE ")
+                || request.starts_with("GET /search/tv?query=Dark%20Matter&language=de-DE "),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer x")
+        );
+        assert!(request.contains("mediasort/"));
+    }
+
+    #[test]
+    fn status_errors_carry_code_and_body() {
+        let (base, server) = serve_once(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+        );
+        let err = UreqHttpClient::new()
+            .get(&format!("{base}/x"), &[], &[])
+            .unwrap_err();
+        assert_eq!(err, HttpError::Status(404, "nope".into()));
+        assert_eq!(err.to_string(), "HTTP 404: nope");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn connection_refused_is_transport_error() {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let err = UreqHttpClient::with_timeout(Duration::from_secs(2))
+            .get(&format!("http://127.0.0.1:{port}/"), &[], &[])
+            .unwrap_err();
+        assert!(matches!(err, HttpError::Transport(_)), "{err:?}");
+    }
+}
