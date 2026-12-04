@@ -1,0 +1,613 @@
+//! Use case: plan new names for media files, then execute the plan (or only show it).
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+
+use mediasort_format::{BlockFailure, Format, MethodRegistry, RenderOptions};
+
+use crate::bindings::{FileContext, episode_bindings};
+use crate::media_files::{MediaKind, companion_video, extension, media_kind, subtitle_language};
+use crate::ports::{EpisodeResolver, FileSystem, MediaInspector, ReleaseParser};
+
+/// What to do with a planned rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenameAction {
+    /// Only show what would happen.
+    #[default]
+    Test,
+    Move,
+    Copy,
+    HardLink,
+}
+
+impl FromStr for RenameAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "test" => Ok(RenameAction::Test),
+            "move" => Ok(RenameAction::Move),
+            "copy" => Ok(RenameAction::Copy),
+            "hardlink" | "link" => Ok(RenameAction::HardLink),
+            other => Err(format!(
+                "unknown action '{other}' (expected test, move, copy or hardlink)"
+            )),
+        }
+    }
+}
+
+/// Why a file is not renamed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    NotRecognized,
+    NoMatch,
+    LookupFailed(String),
+    EmptyName,
+    AlreadyNamed,
+    DuplicateTarget(PathBuf),
+}
+
+impl fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SkipReason::NotRecognized => f.write_str("not recognized as an episode"),
+            SkipReason::NoMatch => f.write_str("no matching episode found"),
+            SkipReason::LookupFailed(e) => write!(f, "lookup failed: {e}"),
+            SkipReason::EmptyName => f.write_str("format produced an empty name"),
+            SkipReason::AlreadyNamed => f.write_str("already named correctly"),
+            SkipReason::DuplicateTarget(t) => {
+                write!(f, "another file is renamed to {}", t.display())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanOutcome {
+    Rename {
+        target: PathBuf,
+        failures: Vec<BlockFailure>,
+    },
+    Skip(SkipReason),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanItem {
+    pub source: PathBuf,
+    pub outcome: PlanOutcome,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExecResult {
+    /// Test mode: this would be done.
+    Planned {
+        source: PathBuf,
+        target: PathBuf,
+    },
+    Done {
+        source: PathBuf,
+        target: PathBuf,
+    },
+    Skipped {
+        source: PathBuf,
+        reason: String,
+    },
+    Failed {
+        source: PathBuf,
+        target: PathBuf,
+        error: String,
+    },
+}
+
+/// Plans and executes renames. All dependencies are ports, injected at construction.
+pub struct RenameService {
+    fs: Arc<dyn FileSystem>,
+    parser: Arc<dyn ReleaseParser>,
+    resolver: Arc<dyn EpisodeResolver>,
+    inspector: Option<Arc<dyn MediaInspector>>,
+}
+
+impl RenameService {
+    pub fn new(
+        fs: Arc<dyn FileSystem>,
+        parser: Arc<dyn ReleaseParser>,
+        resolver: Arc<dyn EpisodeResolver>,
+    ) -> Self {
+        Self {
+            fs,
+            parser,
+            resolver,
+            inspector: None,
+        }
+    }
+
+    pub fn with_inspector(mut self, inspector: Arc<dyn MediaInspector>) -> Self {
+        self.inspector = Some(inspector);
+        self
+    }
+
+    /// Expands folders (recursively) and keeps media files only. Sorted, without duplicates.
+    pub fn collect(&self, inputs: &[PathBuf]) -> Vec<PathBuf> {
+        let mut files = BTreeSet::new();
+        for input in inputs {
+            if self.fs.is_dir(input) {
+                files.extend(self.fs.list_files(input, true).unwrap_or_default());
+            } else {
+                files.insert(input.clone());
+            }
+        }
+        files
+            .into_iter()
+            .filter(|f| media_kind(f).is_some())
+            .collect()
+    }
+
+    pub fn plan(
+        &self,
+        inputs: &[PathBuf],
+        format: &Format,
+        options: &RenderOptions,
+    ) -> Vec<PlanItem> {
+        let mut items: Vec<PlanItem> = self
+            .collect(inputs)
+            .into_iter()
+            .map(|f| self.plan_file(&f, format, options))
+            .collect();
+        mark_duplicates(&mut items);
+        items
+    }
+
+    fn plan_file(&self, path: &Path, format: &Format, options: &RenderOptions) -> PlanItem {
+        let mut warnings = Vec::new();
+        let outcome = self.plan_outcome(path, format, options, &mut warnings);
+        PlanItem {
+            source: path.to_path_buf(),
+            outcome,
+            warnings,
+        }
+    }
+
+    fn plan_outcome(
+        &self,
+        path: &Path,
+        format: &Format,
+        options: &RenderOptions,
+        warnings: &mut Vec<String>,
+    ) -> PlanOutcome {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let release = self.parser.parse(&name);
+        if !release.is_episode() {
+            return PlanOutcome::Skip(SkipReason::NotRecognized);
+        }
+        let episode = match self.resolver.resolve(&release) {
+            Ok(Some(e)) => e,
+            Ok(None) => return PlanOutcome::Skip(SkipReason::NoMatch),
+            Err(e) => return PlanOutcome::Skip(SkipReason::LookupFailed(e.to_string())),
+        };
+        let kind = media_kind(path);
+        let media_path = match kind {
+            Some(MediaKind::Subtitle) => companion_video(self.fs.as_ref(), path),
+            _ => Some(path.to_path_buf()),
+        };
+        let media = match (&self.inspector, media_path) {
+            (Some(inspector), Some(media_path)) => match inspector.inspect(&media_path) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    warnings.push(format!("media info unavailable: {e}"));
+                    None
+                }
+            },
+            _ => None,
+        };
+        let ext = extension(path).unwrap_or_default();
+        let file = FileContext {
+            part_index: release.part,
+            subtitle_language: if kind == Some(MediaKind::Subtitle) {
+                subtitle_language(path)
+            } else {
+                None
+            },
+            original_name: path.file_stem().map(|s| s.to_string_lossy().into_owned()),
+            extension: Some(ext.clone()),
+        };
+        let rendered = format.render_with(
+            &episode_bindings(episode, media, file),
+            MethodRegistry::shared(),
+            options,
+        );
+        if rendered.path.trim().is_empty() {
+            return PlanOutcome::Skip(SkipReason::EmptyName);
+        }
+        let mut target = PathBuf::from(format!("{}.{ext}", rendered.path));
+        if !target.has_root() {
+            target = path.parent().map(|p| p.join(&target)).unwrap_or(target);
+        }
+        if target == path {
+            return PlanOutcome::Skip(SkipReason::AlreadyNamed);
+        }
+        PlanOutcome::Rename {
+            target,
+            failures: rendered.failures,
+        }
+    }
+
+    pub fn execute(&self, plan: &[PlanItem], action: RenameAction) -> Vec<ExecResult> {
+        plan.iter()
+            .map(|item| self.execute_item(item, action))
+            .collect()
+    }
+
+    fn execute_item(&self, item: &PlanItem, action: RenameAction) -> ExecResult {
+        let source = item.source.clone();
+        let target = match &item.outcome {
+            PlanOutcome::Skip(reason) => {
+                return ExecResult::Skipped {
+                    source,
+                    reason: reason.to_string(),
+                };
+            }
+            PlanOutcome::Rename { target, .. } => target.clone(),
+        };
+        if action == RenameAction::Test {
+            return ExecResult::Planned { source, target };
+        }
+        if self.fs.exists(&target) {
+            return ExecResult::Skipped {
+                source,
+                reason: format!("{} already exists", target.display()),
+            };
+        }
+        let result = target
+            .parent()
+            .map_or(Ok(()), |parent| self.fs.create_dir_all(parent))
+            .and_then(|()| match action {
+                RenameAction::Move => self.fs.move_file(&source, &target),
+                RenameAction::Copy => self.fs.copy_file(&source, &target),
+                RenameAction::HardLink => self.fs.hard_link(&source, &target),
+                RenameAction::Test => unreachable!("handled above"),
+            });
+        match result {
+            Ok(()) => ExecResult::Done { source, target },
+            Err(e) => ExecResult::Failed {
+                source,
+                target,
+                error: e.to_string(),
+            },
+        }
+    }
+}
+
+/// The first file wins a target; later files with the same target are skipped.
+fn mark_duplicates(items: &mut [PlanItem]) {
+    let mut seen: HashMap<PathBuf, ()> = HashMap::new();
+    for item in items.iter_mut() {
+        if let PlanOutcome::Rename { target, .. } = &item.outcome {
+            if seen.insert(target.clone(), ()).is_some() {
+                item.outcome = PlanOutcome::Skip(SkipReason::DuplicateTarget(target.clone()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::PortError;
+    use crate::resolver::ParsedNameResolver;
+    use crate::testing::{InMemoryFileSystem, StubInspector, StubParser, episode_release};
+    use mediasort_domain::{
+        AudioCodec, AudioStream, Episode, Language, MediaInfo, ReleaseInfo, VideoStream,
+    };
+
+    const SLASH: RenderOptions = RenderOptions { separator: '/' };
+
+    fn parser() -> StubParser {
+        StubParser::default()
+            .with("Dark.S01E01.mkv", episode_release("Dark", 1, 1))
+            .with("Dark.S01E01.de.srt", episode_release("Dark", 1, 1))
+            .with("Dark.S01E02.mkv", episode_release("Dark", 1, 2))
+            .with("dark.s01e02.mp4", episode_release("Dark", 1, 2))
+    }
+
+    fn fs(files: &[&str]) -> Arc<InMemoryFileSystem> {
+        Arc::new(InMemoryFileSystem::with_files(files))
+    }
+
+    fn service(fs: Arc<InMemoryFileSystem>) -> RenameService {
+        RenameService::new(fs, Arc::new(parser()), Arc::new(ParsedNameResolver))
+    }
+
+    fn format(src: &str) -> Format {
+        Format::parse(src).unwrap()
+    }
+
+    fn targets(plan: &[PlanItem]) -> Vec<String> {
+        plan.iter()
+            .map(|i| match &i.outcome {
+                PlanOutcome::Rename { target, .. } => target.to_string_lossy().replace('\\', "/"),
+                PlanOutcome::Skip(r) => format!("SKIP {r}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn action_from_str() {
+        assert_eq!("test".parse::<RenameAction>().unwrap(), RenameAction::Test);
+        assert_eq!("MOVE".parse::<RenameAction>().unwrap(), RenameAction::Move);
+        assert_eq!("copy".parse::<RenameAction>().unwrap(), RenameAction::Copy);
+        assert_eq!(
+            "hardlink".parse::<RenameAction>().unwrap(),
+            RenameAction::HardLink
+        );
+        assert_eq!(
+            "link".parse::<RenameAction>().unwrap(),
+            RenameAction::HardLink
+        );
+        assert!(
+            "delete"
+                .parse::<RenameAction>()
+                .unwrap_err()
+                .contains("unknown action")
+        );
+        assert_eq!(RenameAction::default(), RenameAction::Test);
+    }
+
+    #[test]
+    fn skip_reason_messages() {
+        assert_eq!(
+            SkipReason::NotRecognized.to_string(),
+            "not recognized as an episode"
+        );
+        assert_eq!(SkipReason::NoMatch.to_string(), "no matching episode found");
+        assert_eq!(
+            SkipReason::LookupFailed("x".into()).to_string(),
+            "lookup failed: x"
+        );
+        assert_eq!(
+            SkipReason::EmptyName.to_string(),
+            "format produced an empty name"
+        );
+        assert_eq!(
+            SkipReason::AlreadyNamed.to_string(),
+            "already named correctly"
+        );
+        assert!(
+            SkipReason::DuplicateTarget(PathBuf::from("a"))
+                .to_string()
+                .contains("another file")
+        );
+    }
+
+    #[test]
+    fn collect_expands_folders_and_filters_media() {
+        let fs = fs(&[
+            "/in/Dark.S01E01.mkv",
+            "/in/sub/Dark.S01E02.mkv",
+            "/in/info.nfo",
+            "/x/single.mp4",
+        ]);
+        let s = service(fs);
+        let files = s.collect(&[
+            PathBuf::from("/in"),
+            PathBuf::from("/x/single.mp4"),
+            PathBuf::from("/in"),
+        ]);
+        assert_eq!(
+            files,
+            vec![
+                PathBuf::from("/in/Dark.S01E01.mkv"),
+                PathBuf::from("/in/sub/Dark.S01E02.mkv"),
+                PathBuf::from("/x/single.mp4")
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_relative_format_renames_in_place() {
+        let s = service(fs(&["/in/Dark.S01E01.mkv"]));
+        let plan = s.plan(&[PathBuf::from("/in")], &format("{n} - {s00e00}"), &SLASH);
+        assert_eq!(targets(&plan), vec!["/in/Dark - S01E01.mkv"]);
+    }
+
+    #[test]
+    fn plan_absolute_format_moves_to_library() {
+        let s = service(fs(&["/in/Dark.S01E01.mkv"]));
+        let plan = s.plan(
+            &[PathBuf::from("/in")],
+            &format("/tv/{n}/Season {s}/{n} {s00e00}"),
+            &SLASH,
+        );
+        assert_eq!(targets(&plan), vec!["/tv/Dark/Season 1/Dark S01E01.mkv"]);
+    }
+
+    #[test]
+    fn plan_skips_unrecognized_and_already_named() {
+        let fs = fs(&["/in/holiday.mp4", "/in/Dark.S01E01.mkv"]);
+        let s = service(fs);
+        let plan = s.plan(&[PathBuf::from("/in")], &format("Dark.S01E01"), &SLASH);
+        assert_eq!(
+            targets(&plan),
+            vec![
+                "SKIP already named correctly",
+                "SKIP not recognized as an episode"
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_skips_empty_names() {
+        let s = service(fs(&["/in/Dark.S01E01.mkv"]));
+        let plan = s.plan(&[PathBuf::from("/in")], &format("{pi}"), &SLASH);
+        assert_eq!(targets(&plan), vec!["SKIP format produced an empty name"]);
+    }
+
+    #[test]
+    fn plan_marks_duplicate_targets() {
+        let s = service(fs(&["/in/Dark.S01E02.mkv", "/in/dark.s01e02.mp4"]));
+        let plan = s.plan(&[PathBuf::from("/in")], &format("{n} {s00e00}"), &SLASH);
+        let t = targets(&plan);
+        assert_eq!(t[0], "/in/Dark S01E02.mkv");
+        assert_eq!(t[1], "/in/Dark S01E02.mp4");
+        // same extension → duplicate
+        let s = service(fs(&["/a/Dark.S01E02.mkv", "/b/Dark.S01E02.mkv"]));
+        let plan = s.plan(
+            &[PathBuf::from("/a"), PathBuf::from("/b")],
+            &format("/tv/{n} {s00e00}"),
+            &SLASH,
+        );
+        assert_eq!(
+            targets(&plan)[1],
+            "SKIP another file is renamed to /tv/Dark S01E02.mkv"
+        );
+    }
+
+    struct NoMatch;
+    impl EpisodeResolver for NoMatch {
+        fn resolve(&self, _: &ReleaseInfo) -> Result<Option<Episode>, PortError> {
+            Ok(None)
+        }
+    }
+
+    struct Broken;
+    impl EpisodeResolver for Broken {
+        fn resolve(&self, _: &ReleaseInfo) -> Result<Option<Episode>, PortError> {
+            Err(PortError("offline".into()))
+        }
+    }
+
+    #[test]
+    fn plan_reports_resolver_outcomes() {
+        let s = RenameService::new(
+            fs(&["/in/Dark.S01E01.mkv"]),
+            Arc::new(parser()),
+            Arc::new(NoMatch),
+        );
+        assert_eq!(
+            targets(&s.plan(&[PathBuf::from("/in")], &format("{n}"), &SLASH)),
+            vec!["SKIP no matching episode found"]
+        );
+        let s = RenameService::new(
+            fs(&["/in/Dark.S01E01.mkv"]),
+            Arc::new(parser()),
+            Arc::new(Broken),
+        );
+        assert_eq!(
+            targets(&s.plan(&[PathBuf::from("/in")], &format("{n}"), &SLASH)),
+            vec!["SKIP lookup failed: offline"]
+        );
+    }
+
+    #[test]
+    fn plan_uses_media_info_and_subtitle_language() {
+        let de = Language::find("de").unwrap();
+        let media = MediaInfo {
+            video: vec![VideoStream::new(1920, 1080)],
+            audio: vec![AudioStream::new(AudioCodec::Eac3).with_language(de)],
+            ..Default::default()
+        };
+        let mut inspector = StubInspector::default();
+        inspector
+            .0
+            .insert(PathBuf::from("/in/Dark.S01E01.mkv"), media);
+        let s = service(fs(&["/in/Dark.S01E01.mkv", "/in/Dark.S01E01.de.srt"]))
+            .with_inspector(Arc::new(inspector));
+        let plan = s.plan(
+            &[PathBuf::from("/in")],
+            &format("{n} {s00e00}{'.'+lang}_{vf}_{ac}"),
+            &SLASH,
+        );
+        assert_eq!(
+            targets(&plan),
+            vec![
+                "/in/Dark S01E01.ger_1080p_EAC3.srt",
+                "/in/Dark S01E01_1080p_EAC3.mkv"
+            ]
+        );
+        assert!(plan.iter().all(|i| i.warnings.is_empty()));
+    }
+
+    #[test]
+    fn plan_warns_when_media_info_is_unavailable() {
+        let s = service(fs(&["/in/Dark.S01E01.mkv"]))
+            .with_inspector(Arc::new(StubInspector::default()));
+        let plan = s.plan(&[PathBuf::from("/in")], &format("{n}{'_'+vf}"), &SLASH);
+        assert_eq!(targets(&plan), vec!["/in/Dark.mkv"]);
+        assert_eq!(
+            plan[0].warnings,
+            vec!["media info unavailable: cannot read /in/Dark.S01E01.mkv"]
+        );
+        let PlanOutcome::Rename { failures, .. } = &plan[0].outcome else {
+            panic!()
+        };
+        assert_eq!(failures.len(), 1);
+    }
+
+    #[test]
+    fn execute_test_mode_changes_nothing() {
+        let fs = fs(&["/in/Dark.S01E01.mkv"]);
+        let s = service(fs.clone());
+        let plan = s.plan(&[PathBuf::from("/in")], &format("/tv/{n}"), &SLASH);
+        let results = s.execute(&plan, RenameAction::Test);
+        assert!(
+            matches!(&results[0], ExecResult::Planned { target, .. } if target == Path::new("/tv/Dark.mkv"))
+        );
+        assert_eq!(fs.files(), vec![PathBuf::from("/in/Dark.S01E01.mkv")]);
+    }
+
+    #[test]
+    fn execute_move_copy_and_link() {
+        for (action, expected) in [
+            (RenameAction::Move, vec!["/tv/Dark.mkv"]),
+            (
+                RenameAction::Copy,
+                vec!["/in/Dark.S01E01.mkv", "/tv/Dark.mkv"],
+            ),
+            (
+                RenameAction::HardLink,
+                vec!["/in/Dark.S01E01.mkv", "/tv/Dark.mkv"],
+            ),
+        ] {
+            let fs = fs(&["/in/Dark.S01E01.mkv"]);
+            let s = service(fs.clone());
+            let plan = s.plan(&[PathBuf::from("/in")], &format("/tv/{n}"), &SLASH);
+            let results = s.execute(&plan, action);
+            assert!(matches!(results[0], ExecResult::Done { .. }), "{action:?}");
+            let expected: Vec<PathBuf> = expected.into_iter().map(PathBuf::from).collect();
+            assert_eq!(fs.files(), expected, "{action:?}");
+            assert!(fs.is_dir(Path::new("/tv")));
+        }
+    }
+
+    #[test]
+    fn execute_skips_existing_targets_and_skipped_items() {
+        let fs = fs(&["/in/Dark.S01E01.mkv", "/tv/Dark.mkv", "/in/holiday.mp4"]);
+        let s = service(fs);
+        let plan = s.plan(&[PathBuf::from("/in")], &format("/tv/{n}"), &SLASH);
+        let results = s.execute(&plan, RenameAction::Move);
+        assert!(
+            matches!(&results[0], ExecResult::Skipped { reason, .. } if reason.contains("already exists"))
+        );
+        assert!(
+            matches!(&results[1], ExecResult::Skipped { reason, .. } if reason == "not recognized as an episode")
+        );
+    }
+
+    #[test]
+    fn execute_reports_failures() {
+        let fs = fs(&["/in/Dark.S01E01.mkv"]);
+        fs.fail_on("/in/Dark.S01E01.mkv");
+        let s = service(fs);
+        let plan = s.plan(&[PathBuf::from("/in")], &format("/tv/{n}"), &SLASH);
+        let results = s.execute(&plan, RenameAction::Move);
+        assert!(
+            matches!(&results[0], ExecResult::Failed { error, .. } if error.contains("simulated failure"))
+        );
+    }
+}

@@ -1,0 +1,153 @@
+//! Test doubles for the ports (only compiled for tests).
+
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use mediasort_domain::{MediaInfo, ReleaseInfo};
+
+use crate::ports::{FileSystem, MediaInspector, PortError, ReleaseParser};
+
+/// A file system that lives in memory. Folders exist implicitly through their files.
+#[derive(Debug, Default)]
+pub struct InMemoryFileSystem {
+    files: Mutex<BTreeSet<PathBuf>>,
+    dirs: Mutex<BTreeSet<PathBuf>>,
+    /// Paths whose move/copy/link fails.
+    pub failing: Mutex<BTreeSet<PathBuf>>,
+}
+
+impl InMemoryFileSystem {
+    pub fn with_files(files: &[&str]) -> Self {
+        let fs = Self::default();
+        fs.files
+            .lock()
+            .unwrap()
+            .extend(files.iter().map(PathBuf::from));
+        fs
+    }
+
+    pub fn files(&self) -> Vec<PathBuf> {
+        self.files.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub fn fail_on(&self, path: &str) {
+        self.failing.lock().unwrap().insert(PathBuf::from(path));
+    }
+
+    fn check(&self, path: &Path) -> io::Result<()> {
+        if self.failing.lock().unwrap().contains(path) {
+            return Err(io::Error::other(format!(
+                "simulated failure for {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn insert(&self, from: &Path, to: &Path, remove: bool) -> io::Result<()> {
+        self.check(from)?;
+        let mut files = self.files.lock().unwrap();
+        if !files.contains(from) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                from.display().to_string(),
+            ));
+        }
+        if remove {
+            files.remove(from);
+        }
+        files.insert(to.to_path_buf());
+        Ok(())
+    }
+}
+
+impl FileSystem for InMemoryFileSystem {
+    fn is_dir(&self, path: &Path) -> bool {
+        self.dirs.lock().unwrap().contains(path)
+            || self
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f != path && f.starts_with(path))
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.files.lock().unwrap().contains(path) || self.is_dir(path)
+    }
+
+    fn list_files(&self, dir: &Path, recursive: bool) -> io::Result<Vec<PathBuf>> {
+        Ok(self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| {
+                if recursive {
+                    f.starts_with(dir) && *f != dir
+                } else {
+                    f.parent() == Some(dir)
+                }
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.dirs.lock().unwrap().insert(path.to_path_buf());
+        Ok(())
+    }
+
+    fn move_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.insert(from, to, true)
+    }
+
+    fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.insert(from, to, false)
+    }
+
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.insert(from, to, false)
+    }
+}
+
+/// Returns prepared results per file name; unknown names parse to an empty release.
+#[derive(Debug, Default)]
+pub struct StubParser(pub HashMap<String, ReleaseInfo>);
+
+impl StubParser {
+    pub fn with(mut self, name: &str, release: ReleaseInfo) -> Self {
+        self.0.insert(name.to_string(), release);
+        self
+    }
+}
+
+impl ReleaseParser for StubParser {
+    fn parse(&self, file_name: &str) -> ReleaseInfo {
+        self.0.get(file_name).cloned().unwrap_or_default()
+    }
+}
+
+/// Returns prepared media info per path; unknown paths fail.
+#[derive(Debug, Default)]
+pub struct StubInspector(pub HashMap<PathBuf, MediaInfo>);
+
+impl MediaInspector for StubInspector {
+    fn inspect(&self, path: &Path) -> Result<MediaInfo, PortError> {
+        self.0
+            .get(path)
+            .cloned()
+            .ok_or_else(|| PortError(format!("cannot read {}", path.display())))
+    }
+}
+
+pub fn episode_release(title: &str, season: u32, episode: u32) -> ReleaseInfo {
+    ReleaseInfo {
+        title: title.into(),
+        season: Some(season),
+        episodes: vec![episode],
+        ..Default::default()
+    }
+}

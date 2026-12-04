@@ -1,4 +1,13 @@
 //! Use cases of mediasort. UI-agnostic: CLI, daemon and web only call into this crate.
+//!
+//! The use cases depend only on the [`ports`]; adapters are injected by the composition root.
 
 pub mod bindings;
+pub mod media_files;
+pub mod ports;
 pub mod preview;
+pub mod rename;
+pub mod resolver;
+
+#[cfg(test)]
+pub(crate) mod testing;
