@@ -8,7 +8,10 @@ edition = "2024"
 rust-version = "1.85"
 
 [workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
 regex = "1"
 thiserror = "2"
 mediasort-domain = { path = "crates/domain" }
 mediasort-format = { path = "crates/format" }
+mediasort-application = { path = "crates/application" }

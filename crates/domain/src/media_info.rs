@@ -1,5 +1,8 @@
 //! Technical properties of a media file (streams, codecs, resolution …).
 
+use std::convert::Infallible;
+use std::str::FromStr;
+
 use crate::Language;
 
 /// Progressive or interlaced video.
@@ -27,6 +30,28 @@ impl HdrFormat {
             HdrFormat::Hdr10Plus => "HDR10+",
             HdrFormat::DolbyVision => "Dolby Vision",
             HdrFormat::Hlg => "HLG",
+        }
+    }
+}
+
+/// Lower-case, keeping only letters, digits and `+` (so `E-AC-3` → `eac3`, `Dolby Vision` → `dolbyvision`).
+fn normalize_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '+')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+impl FromStr for HdrFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match normalize_key(s).as_str() {
+            "hdr10" => Ok(HdrFormat::Hdr10),
+            "hdr10+" | "hdr10plus" => Ok(HdrFormat::Hdr10Plus),
+            "dv" | "dovi" | "dolbyvision" => Ok(HdrFormat::DolbyVision),
+            "hlg" => Ok(HdrFormat::Hlg),
+            _ => Err(format!("unknown HDR format '{}'", s.trim())),
         }
     }
 }
@@ -134,6 +159,28 @@ impl AudioCodec {
     }
 }
 
+impl FromStr for AudioCodec {
+    type Err = Infallible;
+
+    /// Accepts FileBot labels and ffmpeg codec names; anything else becomes [`AudioCodec::Other`].
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match normalize_key(s).as_str() {
+            "aac" => AudioCodec::Aac,
+            "ac3" | "dd" => AudioCodec::Ac3,
+            "eac3" | "dd+" | "ddp" => AudioCodec::Eac3,
+            "dts" => AudioCodec::Dts,
+            "dtshd" | "dtshdma" => AudioCodec::DtsHd,
+            "truehd" => AudioCodec::TrueHd,
+            "flac" => AudioCodec::Flac,
+            "mp3" => AudioCodec::Mp3,
+            "opus" => AudioCodec::Opus,
+            "vorbis" => AudioCodec::Vorbis,
+            "pcm" => AudioCodec::Pcm,
+            _ => AudioCodec::Other(s.trim().to_string()),
+        })
+    }
+}
+
 /// An audio stream.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioStream {
@@ -237,6 +284,51 @@ mod tests {
         assert_eq!(HdrFormat::Hdr10Plus.label(), "HDR10+");
         assert_eq!(HdrFormat::DolbyVision.label(), "Dolby Vision");
         assert_eq!(HdrFormat::Hlg.label(), "HLG");
+    }
+
+    #[test]
+    fn hdr_from_str_accepts_common_spellings() {
+        assert_eq!("HDR10".parse::<HdrFormat>().unwrap(), HdrFormat::Hdr10);
+        assert_eq!("hdr10+".parse::<HdrFormat>().unwrap(), HdrFormat::Hdr10Plus);
+        assert_eq!(
+            "HDR10Plus".parse::<HdrFormat>().unwrap(),
+            HdrFormat::Hdr10Plus
+        );
+        assert_eq!("DV".parse::<HdrFormat>().unwrap(), HdrFormat::DolbyVision);
+        assert_eq!(
+            "Dolby Vision".parse::<HdrFormat>().unwrap(),
+            HdrFormat::DolbyVision
+        );
+        assert_eq!("dovi".parse::<HdrFormat>().unwrap(), HdrFormat::DolbyVision);
+        assert_eq!(" hlg ".parse::<HdrFormat>().unwrap(), HdrFormat::Hlg);
+        assert_eq!(
+            "SDR".parse::<HdrFormat>().unwrap_err(),
+            "unknown HDR format 'SDR'"
+        );
+    }
+
+    #[test]
+    fn audio_codec_from_str_accepts_labels_and_ffmpeg_names() {
+        let cases = [
+            ("aac", AudioCodec::Aac),
+            ("AC3", AudioCodec::Ac3),
+            ("ac-3", AudioCodec::Ac3),
+            ("E-AC-3", AudioCodec::Eac3),
+            ("eac3", AudioCodec::Eac3),
+            ("DD+", AudioCodec::Eac3),
+            ("dts", AudioCodec::Dts),
+            ("DTS-HD MA", AudioCodec::DtsHd),
+            ("truehd", AudioCodec::TrueHd),
+            ("flac", AudioCodec::Flac),
+            ("mp3", AudioCodec::Mp3),
+            ("opus", AudioCodec::Opus),
+            ("vorbis", AudioCodec::Vorbis),
+            ("pcm", AudioCodec::Pcm),
+            (" WMA ", AudioCodec::Other("WMA".into())),
+        ];
+        for (text, codec) in cases {
+            assert_eq!(text.parse::<AudioCodec>().unwrap(), codec, "{text}");
+        }
     }
 
     #[test]

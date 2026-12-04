@@ -1,0 +1,17 @@
+[package]
+name = "mediasort-cli"
+description = "Command line interface of mediasort"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mediasort"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+mediasort-application.workspace = true
+mediasort-domain.workspace = true
+mediasort-format.workspace = true

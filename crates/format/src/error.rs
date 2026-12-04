@@ -23,6 +23,66 @@ pub enum ParseError {
     UnexpectedEnd { expected: String },
 }
 
+impl ParseError {
+    /// Byte offset of the error in the source, if known.
+    pub fn position(&self) -> Option<usize> {
+        match self {
+            ParseError::UnexpectedChar { pos, .. }
+            | ParseError::UnterminatedString { pos }
+            | ParseError::UnterminatedRegex { pos }
+            | ParseError::UnclosedBlock { pos }
+            | ParseError::InvalidNumber { pos }
+            | ParseError::UnexpectedToken { pos, .. } => Some(*pos),
+            ParseError::UnexpectedEnd { .. } => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_of_every_variant() {
+        assert_eq!(
+            ParseError::UnexpectedChar { ch: '#', pos: 1 }.position(),
+            Some(1)
+        );
+        assert_eq!(
+            ParseError::UnterminatedString { pos: 2 }.position(),
+            Some(2)
+        );
+        assert_eq!(ParseError::UnterminatedRegex { pos: 3 }.position(), Some(3));
+        assert_eq!(ParseError::UnclosedBlock { pos: 4 }.position(), Some(4));
+        assert_eq!(ParseError::InvalidNumber { pos: 5 }.position(), Some(5));
+        let token = ParseError::UnexpectedToken {
+            found: "x".into(),
+            expected: "y".into(),
+            pos: 6,
+        };
+        assert_eq!(token.position(), Some(6));
+        assert_eq!(
+            ParseError::UnexpectedEnd {
+                expected: "x".into()
+            }
+            .position(),
+            None
+        );
+    }
+
+    #[test]
+    fn messages() {
+        assert_eq!(
+            ParseError::UnclosedBlock { pos: 0 }.to_string(),
+            "unclosed expression block starting at position 0"
+        );
+        assert_eq!(
+            EvalError::UndefinedBinding("pi".into()).to_string(),
+            "binding 'pi' is not defined"
+        );
+    }
+}
+
 /// Error while evaluating an expression. Inside a template block it makes the block render empty.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum EvalError {

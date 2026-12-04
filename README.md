@@ -7,4 +7,38 @@ Windows, Linux, QNAP and Docker.
 - Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Format binding coverage: [docs/FORMAT-BINDINGS.md](docs/FORMAT-BINDINGS.md)
 
-Status: early development.
+Status: early development. Files are not read or moved yet; you can already try formats.
+
+## Build
+
+```powershell
+cargo build --release
+```
+
+The binary is `target/release/mediasort` (`mediasort.exe` on Windows).
+
+## Try a format
+
+Render a format for a sample episode (Avatar: The Last Airbender S01E01, 1080p, German + English audio):
+
+```powershell
+.\target\release\mediasort.exe preview --demo -F examples\series.format
+```
+
+Describe your own episode:
+
+```powershell
+.\target\release\mediasort.exe preview -f "{n} ({y})/{s00e00} - {t} [{vf} {hdr} {ac}]" --name Firefly --year 2002 -s 1 -e 2 -t "The Train Job" --video 3840x2160 --hdr DV --audio en:TrueHD:8 --audio de:AC3:6
+```
+
+Options: `--name-in de=NAME`, `--title-in de=TITLE`, `--part 1`, `--subtitle-lang de`, `--separator /`.
+Blocks that stay empty (e.g. `{' CD'+pi}` without a part) are listed below the result.
+
+Check a format for syntax errors:
+
+```powershell
+.\target\release\mediasort.exe check -f "{n} - {s00e00} - {t}"
+```
+
+**Windows PowerShell 5.1:** double quotes inside an argument are stripped when calling programs.
+For formats containing `"` use a file (`-F my.format`) or single quotes inside the expression (`{'_'+vf}`).
