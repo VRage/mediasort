@@ -3,6 +3,7 @@
 mod ffprobe;
 mod local_fs;
 mod release_parser;
+pub mod settings;
 
 pub use ffprobe::{
     CommandOutput, CommandRunner, FfprobeInspector, SystemCommandRunner, parse_ffprobe_json,

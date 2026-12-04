@@ -1,0 +1,428 @@
+//! User settings stored as TOML (`config.toml`).
+//!
+//! Location: `$MEDIASORT_CONFIG`, else `%APPDATA%\mediasort\config.toml` (Windows),
+//! `$XDG_CONFIG_HOME/mediasort/config.toml` or `~/.config/mediasort/config.toml` (Linux, QNAP, Docker).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use mediasort_domain::Language;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use toml_edit::{Array, DocumentMut, value};
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0}")]
+pub struct SettingsError(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Settings {
+    pub general: General,
+    pub formats: Formats,
+    pub tmdb: Tmdb,
+    pub ffprobe: Ffprobe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct General {
+    /// Primary metadata language (`{n}`, `{t}`), ISO 639-1.
+    pub language: String,
+    /// Extra languages for `{localize.<lang>.n}`.
+    pub localize: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Formats {
+    pub series: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Tmdb {
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ffprobe {
+    pub path: String,
+}
+
+pub const DEFAULT_SERIES_FORMAT: &str = "{n} ({y})/Season {s.pad(2)}/{n} - {s00e00} - {t}";
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            language: "en".into(),
+            localize: vec!["de".into()],
+        }
+    }
+}
+
+impl Default for Formats {
+    fn default() -> Self {
+        Self {
+            series: DEFAULT_SERIES_FORMAT.into(),
+        }
+    }
+}
+
+impl Default for Ffprobe {
+    fn default() -> Self {
+        Self {
+            path: "ffprobe".into(),
+        }
+    }
+}
+
+impl Settings {
+    /// Primary language; unknown codes fall back to English.
+    pub fn language(&self) -> Language {
+        Language::find(&self.general.language)
+            .unwrap_or_else(|| Language::find("en").expect("English is known"))
+    }
+
+    /// Localization languages; unknown codes are ignored.
+    pub fn localize(&self) -> Vec<Language> {
+        self.general
+            .localize
+            .iter()
+            .filter_map(|c| Language::find(c))
+            .collect()
+    }
+
+    pub fn has_tmdb_key(&self) -> bool {
+        !self.tmdb.api_key.trim().is_empty()
+    }
+
+    /// TOML for display, with the API key masked.
+    pub fn to_masked_toml(&self) -> String {
+        let mut copy = self.clone();
+        copy.tmdb.api_key = mask(&copy.tmdb.api_key);
+        toml::to_string_pretty(&copy).expect("settings serialize")
+    }
+}
+
+fn mask(secret: &str) -> String {
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return String::new();
+    }
+    let visible: String = secret
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("****{visible}")
+}
+
+const TEMPLATE: &str = r#"# mediasort settings
+
+[general]
+# Primary metadata language for {n} and {t} (ISO 639-1, e.g. "en", "de")
+language = "en"
+# Extra languages available as {localize.<lang>.n} and {localize.<lang>.t}
+localize = ["de"]
+
+[formats]
+# Default format for series, used when `rename` gets no --format / --format-file
+series = '{n} ({y})/Season {s.pad(2)}/{n} - {s00e00} - {t}'
+
+[tmdb]
+# Free API key from https://www.themoviedb.org/settings/api (v3 key or v4 read access token)
+api_key = ""
+
+[ffprobe]
+# ffprobe executable (part of FFmpeg) used to read media info
+path = "ffprobe"
+"#;
+
+/// Resolves the config file location from environment variables.
+pub fn config_path_from(env: impl Fn(&str) -> Option<String>, windows: bool) -> Option<PathBuf> {
+    let non_empty = |name: &str| env(name).filter(|v| !v.trim().is_empty());
+    if let Some(explicit) = non_empty("MEDIASORT_CONFIG") {
+        return Some(PathBuf::from(explicit));
+    }
+    let base = if windows {
+        non_empty("APPDATA").map(PathBuf::from)
+    } else {
+        non_empty("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| non_empty("HOME").map(|h| PathBuf::from(h).join(".config")))
+    };
+    base.map(|b| b.join("mediasort").join("config.toml"))
+}
+
+/// Config location for this process (falls back to `./mediasort.toml`).
+pub fn default_config_path() -> PathBuf {
+    config_path_from(|n| std::env::var(n).ok(), cfg!(windows))
+        .unwrap_or_else(|| PathBuf::from("mediasort.toml"))
+}
+
+/// Loads settings; a missing file yields the defaults.
+pub fn load(path: &Path) -> Result<Settings, SettingsError> {
+    match fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text)
+            .map_err(|e| SettingsError(format!("invalid settings in {}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) => Err(SettingsError(format!(
+            "cannot read {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn write(path: &Path, text: &str) -> Result<(), SettingsError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| SettingsError(format!("cannot create {}: {e}", parent.display())))?;
+    }
+    fs::write(path, text)
+        .map_err(|e| SettingsError(format!("cannot write {}: {e}", path.display())))
+}
+
+/// Writes a commented default file. Refuses to overwrite unless `force`.
+pub fn init(path: &Path, force: bool) -> Result<(), SettingsError> {
+    if path.exists() && !force {
+        return Err(SettingsError(format!(
+            "{} already exists (use --force to overwrite)",
+            path.display()
+        )));
+    }
+    write(path, TEMPLATE)
+}
+
+/// Keys accepted by [`set`].
+pub const KEYS: &[&str] = &[
+    "general.language",
+    "general.localize",
+    "formats.series",
+    "tmdb.api_key",
+    "ffprobe.path",
+];
+
+/// Changes one setting, keeping comments and formatting of the file.
+pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TEMPLATE.to_string(),
+        Err(e) => {
+            return Err(SettingsError(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e| SettingsError(format!("invalid settings in {}: {e}", path.display())))?;
+    let (table, field) = key
+        .split_once('.')
+        .filter(|_| KEYS.contains(&key))
+        .ok_or_else(|| {
+            SettingsError(format!("unknown key '{key}' (known: {})", KEYS.join(", ")))
+        })?;
+    let item = match key {
+        "general.language" => {
+            let l = Language::find(new_value)
+                .ok_or_else(|| SettingsError(format!("unknown language '{new_value}'")))?;
+            value(l.iso2())
+        }
+        "general.localize" => {
+            let mut array = Array::new();
+            for code in new_value
+                .split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                let l = Language::find(code)
+                    .ok_or_else(|| SettingsError(format!("unknown language '{code}'")))?;
+                array.push(l.iso2());
+            }
+            value(array)
+        }
+        _ => value(new_value.trim()),
+    };
+    if doc.get(table).is_none() {
+        doc[table] = toml_edit::table();
+    }
+    doc[table][field] = item;
+    write(path, &doc.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    #[test]
+    fn config_path_resolution() {
+        assert_eq!(
+            config_path_from(
+                env(&[("MEDIASORT_CONFIG", "/c.toml"), ("APPDATA", "A")]),
+                true
+            ),
+            Some(PathBuf::from("/c.toml"))
+        );
+        assert_eq!(
+            config_path_from(env(&[("APPDATA", "A")]), true),
+            Some(PathBuf::from("A").join("mediasort").join("config.toml"))
+        );
+        assert_eq!(
+            config_path_from(env(&[("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")]), false),
+            Some(PathBuf::from("/x/mediasort/config.toml"))
+        );
+        assert_eq!(
+            config_path_from(env(&[("HOME", "/h")]), false),
+            Some(PathBuf::from("/h/.config/mediasort/config.toml"))
+        );
+        assert_eq!(
+            config_path_from(env(&[("MEDIASORT_CONFIG", " ")]), false),
+            None
+        );
+        assert_eq!(config_path_from(env(&[]), true), None);
+        assert!(!default_config_path().as_os_str().is_empty());
+    }
+
+    #[test]
+    fn defaults() {
+        let s = Settings::default();
+        assert_eq!(s.language().iso2(), "en");
+        assert_eq!(s.localize(), vec![Language::find("de").unwrap()]);
+        assert_eq!(s.formats.series, DEFAULT_SERIES_FORMAT);
+        assert_eq!(s.ffprobe.path, "ffprobe");
+        assert!(!s.has_tmdb_key());
+    }
+
+    #[test]
+    fn template_parses_to_defaults() {
+        let s: Settings = toml::from_str(TEMPLATE).unwrap();
+        assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn invalid_languages_fall_back() {
+        let mut s = Settings::default();
+        s.general.language = "xx".into();
+        s.general.localize = vec!["de".into(), "zz".into()];
+        assert_eq!(s.language().iso2(), "en");
+        assert_eq!(s.localize().len(), 1);
+    }
+
+    #[test]
+    fn masking() {
+        assert_eq!(mask(""), "");
+        assert_eq!(mask("abcdef123456"), "****3456");
+        let mut s = Settings::default();
+        s.tmdb.api_key = "secretkey1234".into();
+        let shown = s.to_masked_toml();
+        assert!(shown.contains("****1234"));
+        assert!(!shown.contains("secretkey"));
+    }
+
+    #[test]
+    fn load_missing_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load(&dir.path().join("none.toml")).unwrap(),
+            Settings::default()
+        );
+    }
+
+    #[test]
+    fn load_partial_and_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        fs::write(&path, "[tmdb]\napi_key = \"k\"\n").unwrap();
+        let s = load(&path).unwrap();
+        assert_eq!(s.tmdb.api_key, "k");
+        assert_eq!(s.general, General::default());
+        fs::write(&path, "[tmdb\n").unwrap();
+        assert!(load(&path).unwrap_err().0.contains("invalid settings"));
+        assert!(load(dir.path()).unwrap_err().0.contains("cannot read"));
+    }
+
+    #[test]
+    fn init_writes_template_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("config.toml");
+        init(&path, false).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("# mediasort settings")
+        );
+        assert!(init(&path, false).unwrap_err().0.contains("already exists"));
+        init(&path, true).unwrap();
+    }
+
+    #[test]
+    fn set_keeps_comments_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        set(&path, "tmdb.api_key", " abc ").unwrap();
+        set(&path, "general.language", "German").unwrap();
+        set(&path, "general.localize", "de, fr").unwrap();
+        let format = r#"\\NAS\Serien/{n}{"_"+vf}{'.'+lang}"#;
+        set(&path, "formats.series", format).unwrap();
+        set(&path, "ffprobe.path", "/usr/bin/ffprobe").unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Free API key"), "comments are kept");
+        let s = load(&path).unwrap();
+        assert_eq!(s.tmdb.api_key, "abc");
+        assert_eq!(s.general.language, "de");
+        assert_eq!(s.general.localize, vec!["de", "fr"]);
+        assert_eq!(s.formats.series, format);
+        assert_eq!(s.ffprobe.path, "/usr/bin/ffprobe");
+
+        assert!(
+            set(&path, "tmdb.secret", "x")
+                .unwrap_err()
+                .0
+                .contains("unknown key")
+        );
+        assert!(
+            set(&path, "general.language", "xx")
+                .unwrap_err()
+                .0
+                .contains("unknown language")
+        );
+        assert!(
+            set(&path, "general.localize", "de,zz")
+                .unwrap_err()
+                .0
+                .contains("unknown language")
+        );
+    }
+
+    #[test]
+    fn set_adds_missing_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[general]\nlanguage = \"en\"\n").unwrap();
+        set(&path, "tmdb.api_key", "k").unwrap();
+        assert_eq!(load(&path).unwrap().tmdb.api_key, "k");
+        fs::write(&path, "[broken\n").unwrap();
+        assert!(
+            set(&path, "tmdb.api_key", "k")
+                .unwrap_err()
+                .0
+                .contains("invalid settings")
+        );
+    }
+}
