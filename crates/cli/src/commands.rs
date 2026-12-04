@@ -33,6 +33,8 @@ pub enum Command {
     Preview(PreviewArgs),
     /// Check a format for syntax errors
     Check(FormatSource),
+    /// Rename media files (test mode by default: nothing is changed)
+    Rename(crate::rename_cmd::RenameArgs),
 }
 
 #[derive(Args, Debug)]
@@ -52,7 +54,7 @@ pub struct FormatSource {
 }
 
 impl FormatSource {
-    fn load(&self) -> Result<String> {
+    pub(crate) fn load(&self) -> Result<String> {
         match (&self.format, &self.format_file) {
             (Some(format), _) => Ok(format.clone()),
             (None, Some(path)) => {
@@ -238,7 +240,7 @@ impl PreviewArgs {
 }
 
 /// Renders a parse error with a caret under the offending position.
-fn describe(format: &str, error: &ParseError) -> String {
+pub(crate) fn describe(format: &str, error: &ParseError) -> String {
     match error.position() {
         Some(pos) => {
             let column = format[..pos.min(format.len())].chars().count();
@@ -250,6 +252,7 @@ fn describe(format: &str, error: &ParseError) -> String {
 
 pub fn run(cli: Cli, out: &mut dyn Write) -> Result<()> {
     match cli.command {
+        Command::Rename(args) => crate::rename_cmd::run(&args, out)?,
         Command::Check(source) => {
             let format = source.load()?;
             check_format(&format).map_err(|e| anyhow!(describe(&format, &e)))?;

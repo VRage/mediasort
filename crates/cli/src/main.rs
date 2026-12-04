@@ -2,6 +2,7 @@
 
 mod commands;
 mod parse;
+mod rename_cmd;
 
 use std::process::ExitCode;
 

@@ -32,14 +32,18 @@ Dependencies always point **inwards**:
 
 `domain`, `format` and `parser` never do I/O. That keeps them fully unit-testable and fast.
 
+The **ports** (traits the use cases depend on) live in `mediasort-application::ports`:
+`FileSystem`, `ReleaseParser`, `MediaInspector`, `EpisodeResolver`. Use cases receive them as
+`Arc<dyn Port>` in their constructor; tests inject in-memory fakes (`application::testing`).
+
 ## Crates
 
 | Crate                 | Responsibility |
 |-----------------------|----------------|
-| `mediasort-domain`    | Media models (Movie, Episode, Series, Track, MediaInfo, Language …) and port traits |
+| `mediasort-domain`    | Media models (Movie, Episode, Series, MediaInfo, ReleaseInfo, Language …) |
 | `mediasort-format`    | FileBot-compatible format expression engine: lexer → parser (AST) → evaluator over a `Bindings` trait |
 | `mediasort-parser`    | Release-name parsing (`Show.S01E02.1080p.x265-GRP` → title, season, episode, vf, vc, group …) |
-| `mediasort-application` | Use cases: analyse → match → render name → plan → execute (move/copy/hardlink/symlink/test) |
+| `mediasort-application` | Ports and use cases: preview, rename (collect → parse → resolve → inspect → render → plan → execute test/move/copy/hardlink) |
 | `mediasort-providers` | Metadata adapters: TMDb, TVDB, OMDb, AniDB/AniList, MusicBrainz, … (free APIs, keys via settings) |
 | `mediasort-infra`     | File system ops, folder watcher (`notify`), `ffprobe` media inspector, settings (TOML) |
 | `mediasort-cli`       | `mediasort rename …`, `mediasort watch …`, `mediasort config …` |
