@@ -1,0 +1,10 @@
+[package]
+name = "mediasort-parser"
+description = "Release / file name parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mediasort-domain.workspace = true
+regex.workspace = true
