@@ -1,0 +1,8 @@
+[package]
+name = "mediasort-domain"
+description = "Core domain model of mediasort (pure data and logic, no I/O)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]

@@ -1,0 +1,13 @@
+//! Core domain model of mediasort.
+//!
+//! Pure data and logic: no I/O, no knowledge of metadata providers, file systems or UIs.
+
+pub mod language;
+pub mod media_info;
+pub mod metadata;
+
+pub use language::Language;
+pub use media_info::{
+    AudioCodec, AudioStream, HdrFormat, MediaInfo, ScanType, TextStream, VideoStream,
+};
+pub use metadata::{Episode, ExternalIds, Movie, SeriesInfo};
