@@ -1,0 +1,16 @@
+[package]
+name = "mediasort-infra"
+description = "Adapters: local file system, ffprobe, release parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mediasort-application.workspace = true
+mediasort-domain.workspace = true
+mediasort-parser.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

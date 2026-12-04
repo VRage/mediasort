@@ -1,0 +1,11 @@
+//! Adapters that implement the application ports on the real system.
+
+mod ffprobe;
+mod local_fs;
+mod release_parser;
+
+pub use ffprobe::{
+    CommandOutput, CommandRunner, FfprobeInspector, SystemCommandRunner, parse_ffprobe_json,
+};
+pub use local_fs::LocalFileSystem;
+pub use release_parser::ReleaseNameParser;
