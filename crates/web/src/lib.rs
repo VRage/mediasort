@@ -85,6 +85,8 @@ pub struct AppState {
     next_plan: AtomicU64,
     /// Running and recently finished apply runs (see `api::apply_start`).
     jobs: Mutex<HashMap<u64, Arc<Mutex<api::ApplyView>>>>,
+    /// Running and recently finished previews (see `api::plan_start`).
+    plan_jobs: Mutex<HashMap<u64, Arc<Mutex<api::PlanJob>>>>,
     next_job: AtomicU64,
     opener: Mutex<Option<Opener>>,
 }
@@ -98,6 +100,7 @@ impl AppState {
             plans: Mutex::new(HashMap::new()),
             next_plan: AtomicU64::new(0),
             jobs: Mutex::new(HashMap::new()),
+            plan_jobs: Mutex::new(HashMap::new()),
             next_job: AtomicU64::new(0),
             opener: Mutex::new(None),
         })
@@ -120,6 +123,24 @@ impl AppState {
 
     fn job(&self, id: u64) -> Option<Arc<Mutex<api::ApplyView>>> {
         self.jobs.lock().expect("jobs lock").get(&id).cloned()
+    }
+
+    /// Registers a new preview; only the latest few finished ones are kept.
+    fn new_plan_job(&self) -> (u64, Arc<Mutex<api::PlanJob>>) {
+        let id = self.next_job.fetch_add(1, Ordering::SeqCst) + 1;
+        let job = Arc::new(Mutex::new(api::PlanJob::default()));
+        let mut jobs = self.plan_jobs.lock().expect("plan jobs lock");
+        jobs.retain(|old, j| *old + KEPT_JOBS > id || !j.lock().expect("job lock").is_finished());
+        jobs.insert(id, job.clone());
+        (id, job)
+    }
+
+    fn plan_job(&self, id: u64) -> Option<Arc<Mutex<api::PlanJob>>> {
+        self.plan_jobs
+            .lock()
+            .expect("plan jobs lock")
+            .get(&id)
+            .cloned()
     }
 
     fn opener(&self) -> Option<Opener> {
@@ -167,6 +188,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/format/check", post(api::check))
         .route("/api/format/preview", post(api::preview))
         .route("/api/plan", post(api::plan))
+        .route("/api/plan/start", post(api::plan_start))
+        .route("/api/plan/{job}", get(api::plan_progress))
         .route("/api/candidates", get(api::candidates))
         .route("/api/apply", post(api::apply))
         .route("/api/apply/start", post(api::apply_start))
@@ -452,6 +475,47 @@ mod tests {
                 .0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    async fn a_started_preview_hands_out_its_items_as_they_are_ready() {
+        let f = fixture();
+        let input = f.dir.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        fs::write(input.join("Dark.S01E01.mkv"), b"x").unwrap();
+        fs::write(input.join("Dark.S01E02.mkv"), b"x").unwrap();
+        fs::write(input.join("cover.jpg"), b"x").unwrap();
+        let req = json!({ "inputs": [input.display().to_string()], "series_format": "/tv/{n} {s00e00}", "offline": true });
+        let (code, started) = call(&f.app, Method::POST, "/api/plan/start", Some(req)).await;
+        assert_eq!(code, StatusCode::OK, "{started}");
+        let job = started["job"].as_u64().unwrap();
+        let mut seen = Vec::new();
+        let plan = loop {
+            let url = format!("/api/plan/{job}?since={}", seen.len());
+            let (code, view) = call(&f.app, Method::GET, &url, None).await;
+            assert_eq!(code, StatusCode::OK, "{view}");
+            for item in view["items"].as_array().unwrap() {
+                seen.push(item["index"].as_u64().unwrap());
+                assert_eq!(item["status"], "rename", "{item}");
+            }
+            assert_eq!(view["ready"].as_u64().unwrap() as usize, seen.len());
+            if view["finished"] == true {
+                assert_eq!(view["total"], 2, "media files");
+                break view["plan"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1], "each media file once");
+        let items = plan["items"].as_array().unwrap();
+        assert_eq!(
+            items.len(),
+            3,
+            "the whole plan has the other files too: {plan}"
+        );
+        assert!(plan["id"].as_u64().is_some());
+        let (code, _) = call(&f.app, Method::GET, "/api/plan/999", None).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

@@ -13,7 +13,10 @@ Series episodes and movies are recognized from file names and looked up on
 [TMDb](https://www.themoviedb.org) (free API key required, see *Settings*); media info is read with
 `ffprobe` (FFmpeg must be installed) – only when the format uses a media binding (`vf`, `ac`, …),
 since starting ffprobe for every file is slow on network shares. Files are planned in parallel, and
-MusicBrainz is asked once per album (its track list) instead of once per track.
+MusicBrainz is asked once per album (its track list) instead of once per track; its answers are
+kept for a month in `cache/musicbrainz` next to the settings file, so a second preview asks nothing.
+Music tags are read without the embedded pictures. In the web UI the preview list grows while the
+files are looked up.
 
 ## Build
 

@@ -333,10 +333,27 @@ impl RenameService {
         formats: &Formats,
         options: &RenderOptions,
     ) -> Vec<PlanItem> {
+        self.plan_with_progress(inputs, formats, options, &|_| {})
+    }
+
+    /// [`Self::plan`], telling `progress` how many files there are and each item once it is
+    /// ready (in any order; duplicates are only marked in the returned plan).
+    pub fn plan_with_progress(
+        &self,
+        inputs: &[PathBuf],
+        formats: &Formats,
+        options: &RenderOptions,
+        progress: &(dyn Fn(PlanProgress<'_>) + Sync),
+    ) -> Vec<PlanItem> {
         let files = self.collect(inputs);
+        progress(PlanProgress::Files(files.len()));
         let music = self.read_music_tags(&files);
-        // In parallel: ffprobe on a network share takes most of the time.
-        let mut items = parallel_map(&files, |f| self.plan_file(f, formats, options, &music));
+        // In parallel: lookups and ffprobe on a network share take most of the time.
+        let mut items = parallel_map_with(
+            &files,
+            |f| self.plan_file(f, formats, options, &music),
+            |index, item| progress(PlanProgress::Item(index, item)),
+        );
         mark_duplicates(&mut items);
         items
     }
@@ -789,12 +806,29 @@ const MAX_WORKERS: usize = 8;
 
 /// `items.iter().map(f)` on several threads; the results keep the order of `items`.
 fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    parallel_map_with(items, f, |_, _| {})
+}
+
+/// [`parallel_map`] that hands every result to `done` (with its index) as soon as it is ready.
+fn parallel_map_with<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> R + Sync,
+    done: impl Fn(usize, &R) + Sync,
+) -> Vec<R> {
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .clamp(2, MAX_WORKERS)
         .min(items.len());
     if workers <= 1 {
-        return items.iter().map(f).collect();
+        return items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let result = f(item);
+                done(i, &result);
+                result
+            })
+            .collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = std::sync::Mutex::new((0..items.len()).map(|_| None).collect::<Vec<_>>());
@@ -805,6 +839,7 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(item) = items.get(i) else { break };
                     let result = f(item);
+                    done(i, &result);
                     results.lock().expect("results lock")[i] = Some(result);
                 }
             });
@@ -816,6 +851,15 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
         .into_iter()
         .map(|r| r.expect("every item was mapped"))
         .collect()
+}
+
+/// What [`RenameService::plan_with_progress`] reports while it works.
+#[derive(Debug)]
+pub enum PlanProgress<'a> {
+    /// The number of media files found.
+    Files(usize),
+    /// The item of the file at this position of the plan is ready.
+    Item(usize, &'a PlanItem),
 }
 
 /// Tags of the audio files of one plan, read once.
@@ -1146,6 +1190,38 @@ mod tests {
         assert_eq!(out, items.iter().map(|n| n * 2).collect::<Vec<_>>());
         assert!(threads.lock().unwrap().len() > 1);
         assert_eq!(parallel_map(&[] as &[u8], |_| 0), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn the_plan_reports_each_item_when_it_is_ready() {
+        let files = [
+            "/in/Dark.S01E01.mkv",
+            "/in/Dark.S01E02.mkv",
+            "/in/Dark.S01E03.mkv",
+        ];
+        let s = service(fs(&files));
+        let seen = std::sync::Mutex::new(Vec::new());
+        let plan = s.plan_with_progress(
+            &[PathBuf::from("/in")],
+            &format("/tv/{n} {s00e00}"),
+            &SLASH,
+            &|p| {
+                let entry = match p {
+                    PlanProgress::Files(n) => format!("files {n}"),
+                    PlanProgress::Item(i, item) => format!("{i} {}", item.source.display()),
+                };
+                seen.lock().unwrap().push(entry);
+            },
+        );
+        let mut seen = seen.into_inner().unwrap();
+        assert_eq!(seen.remove(0), "files 3", "the count comes first");
+        seen.sort();
+        let expected: Vec<String> = plan
+            .iter()
+            .enumerate()
+            .map(|(i, item)| format!("{i} {}", item.source.display()))
+            .collect();
+        assert_eq!(seen, expected);
     }
 
     #[test]

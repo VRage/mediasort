@@ -212,11 +212,35 @@ const Rename = {
     localStorage.setItem("mediasort.lastInput", inputs.join("\n"));
     const btn = $("#rename-preview");
     btn.disabled = true; btn.textContent = "Looking up…";
+    this.planId = null;
+    $("#rename-groups").replaceChildren();
+    $("#rename-apply").disabled = true;
     try {
-      const plan = await api("POST", "/api/plan", { inputs, kind: $("#rename-kind").value, offline: $("#rename-offline").checked,
-        matches: Object.values(this.matches) });
-      this.planId = plan.id;
-      this.render(plan);
+      const { job } = await api("POST", "/api/plan/start", { inputs, kind: $("#rename-kind").value,
+        offline: $("#rename-offline").checked, matches: Object.values(this.matches) });
+      // The list grows while the files are looked up; the whole plan replaces it at the end.
+      const items = [];
+      let since = 0, shown = 0;
+      for (;;) {
+        const view = await api("GET", `/api/plan/${job}?since=${since}`);
+        if (view.error) throw new Error(view.error);
+        for (const item of view.items) items[item.index] = item;
+        since = view.ready;
+        if (view.finished) {
+          this.planId = view.plan.id;
+          this.render(view.plan);
+          break;
+        }
+        const progress = view.total == null ? "Finding files…"
+          : since === 0 ? `Reading ${view.total} files…` : `Looking up ${since} of ${view.total}…`;
+        btn.textContent = progress;
+        if (since > shown) {
+          shown = since;
+          this.render({ note: null, items: items.filter(Boolean) }, true);
+        }
+        if (shown) $("#rename-summary").textContent = progress;
+        await new Promise(r => setTimeout(r, 300));
+      }
     } catch (e) { notify(e.message); }
     finally { btn.disabled = false; btn.textContent = "Preview"; }
   },
@@ -249,8 +273,10 @@ const Rename = {
     return lists[0].slice(0, n);
   },
 
-  render(plan) {
+  /** Shows a plan; `loading`: only the items ready so far, nothing can be picked yet. */
+  render(plan, loading = false) {
     this.items = plan.items;
+    this.loading = loading;
     this.applied = false;
     $("#rename-result").classList.remove("hidden");
     $("#rename-post").classList.add("hidden");
@@ -266,6 +292,8 @@ const Rename = {
       if (!groups.has(dir)) groups.set(dir, []);
       groups.get(dir).push(item);
     }
+    // Groups the user folded stay folded when the list grows.
+    const folded = new Set($$("#rename-groups details.group:not([open])").map(d => d.dataset.dir));
     const sections = [];
     for (const [dir, items] of groups) {
       const targets = items.filter(i => i.status === "rename" && !i.extra).map(i => i.target);
@@ -276,7 +304,7 @@ const Rename = {
       const files = items.filter(i => !i.extra).length;
       const groupPick = h("input", { type: "checkbox", class: "pick-group",
         title: "Select all / none in this folder", onchange: e => this.pickGroup(e.target) });
-      groupPick.disabled = !items.some(i => i.status === "rename");
+      groupPick.disabled = loading || !items.some(i => i.status === "rename");
       const summary = h("summary", {}, groupPick,
         ...this.colored(this.tokens(dir.replace(/[\\/]+$/, "")), 0, false),
         h("span", { class: "count" }, `${files} file(s)` + (items.length > files ? `, ${items.length - files} other` : "")),
@@ -296,7 +324,7 @@ const Rename = {
         const cls = [item.status === "skip" ? "skip" : "", item.extra ? "extra" : ""].join(" ").trim();
         const pick = h("input", { type: "checkbox", class: "pick", onchange: () => this.updateSelection() });
         pick.checked = item.status === "rename" && !item.extra;
-        pick.disabled = item.status !== "rename";
+        pick.disabled = item.status !== "rename" || loading;
         return h("tr", { class: cls, "data-source": item.source },
           h("td", { class: "pick" }, pick),
           h("td", {}, name),
@@ -306,7 +334,8 @@ const Rename = {
               h("summary", {}, `${item.empty_blocks.length} empty block(s)`),
               ...item.empty_blocks.map(b => h("div", {}, h("code", {}, b.block), " – ", b.error))) : null));
       });
-      sections.push(h("details", { class: "group", open: "" }, summary,
+      const open = folded.has(dir) ? {} : { open: "" };
+      sections.push(h("details", { class: "group", "data-dir": dir, ...open }, summary,
         h("table", { class: "plan" }, h("tbody", {}, ...rows))));
     }
     $("#rename-groups").replaceChildren(...sections);
@@ -366,7 +395,7 @@ const Rename = {
       ? `${chosen} of ${items.length - skipped} selected` + (skipped ? `, ${skipped} skipped` : "")
         + (others ? ` · ${others} other file(s)` : "")
       : "No media files found";
-    if (!this.applied) $("#rename-apply").disabled = chosen === 0;
+    if (!this.applied) $("#rename-apply").disabled = chosen === 0 || this.loading;
   },
 
   async apply() {

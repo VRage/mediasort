@@ -14,7 +14,8 @@ use mediasort_application::media_files::media_kind;
 use mediasort_application::postprocess::{BUILTINS, PostReport, created_files};
 use mediasort_application::preview::{check_format, preview_episode, preview_movie, preview_track};
 use mediasort_application::rename::{
-    Category, ExecProgress, ExecResult, Match, PlanItem, PlanOutcome, RenameAction, match_key,
+    Category, ExecProgress, ExecResult, Match, PlanItem, PlanOutcome, PlanProgress, RenameAction,
+    match_key,
 };
 use mediasort_application::samples::{SampleOptions, sample_episode, sample_movie, sample_track};
 use mediasort_bootstrap::{Kind, Overrides, compose, online};
@@ -199,7 +200,7 @@ pub struct PreviewRequest {
     subtitle: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct BlockView {
     block: String,
     error: String,
@@ -320,7 +321,7 @@ pub struct MatchPick {
     id: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct MatchView {
     kind: &'static str,
     title: String,
@@ -343,7 +344,7 @@ impl From<&Match> for MatchView {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ItemView {
     source: String,
     target: Option<String>,
@@ -358,17 +359,18 @@ pub struct ItemView {
     matched: Option<MatchView>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct PlanView {
     id: u64,
     note: Option<&'static str>,
     items: Vec<ItemView>,
 }
 
-pub async fn plan(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<PlanRequest>,
-) -> ApiResult<PlanView> {
+/// Checks a plan request and composes the service for it.
+fn prepare_plan(
+    state: &AppState,
+    req: PlanRequest,
+) -> Result<(Vec<PathBuf>, mediasort_bootstrap::Setup), ApiError> {
     let inputs: Vec<PathBuf> = req
         .inputs
         .iter()
@@ -389,7 +391,7 @@ pub async fn plan(
         None | Some("") => Kind::Auto,
         Some(k) => k.parse().map_err(ApiError::bad_request)?,
     };
-    let settings = load_settings(&state)?;
+    let settings = load_settings(state)?;
     let overrides = Overrides {
         series_format: req.series_format.filter(|f| !f.trim().is_empty()),
         movie_format: req.movie_format.filter(|f| !f.trim().is_empty()),
@@ -406,50 +408,170 @@ pub async fn plan(
     let mut setup =
         compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
     setup.service = setup.service.with_matches(matches);
-    let note = setup.note;
-    let items = blocking(move || {
-        let mut items = setup.service.plan(&inputs, &setup.formats, &setup.options);
-        let extras = setup.service.plan_extras(&inputs, &items);
-        items.extend(extras);
-        items
-    })
-    .await?;
-    let views = items
-        .iter()
-        .map(|item| {
-            let (status, target, reason, empty_blocks) = match &item.outcome {
-                PlanOutcome::Rename { target, failures } => (
-                    "rename",
-                    Some(target.display().to_string()),
-                    None,
-                    failures
-                        .iter()
-                        .map(|f| BlockView {
-                            block: format!("{{{}}}", f.source),
-                            error: f.error.to_string(),
-                        })
-                        .collect(),
-                ),
-                PlanOutcome::Skip(reason) => ("skip", None, Some(reason.to_string()), vec![]),
-            };
-            ItemView {
-                source: item.source.display().to_string(),
-                target,
-                status,
-                reason,
-                warnings: item.warnings.clone(),
-                empty_blocks,
-                extra: item.extra,
-                matched: item.matched.as_ref().map(MatchView::from),
-            }
-        })
-        .collect();
+    Ok((inputs, setup))
+}
+
+/// The plan of `inputs`, then the other files of their folders; `progress` as in
+/// [`mediasort_application::rename::RenameService::plan_with_progress`].
+fn make_plan(
+    inputs: &[PathBuf],
+    setup: &mediasort_bootstrap::Setup,
+    progress: &(dyn Fn(PlanProgress<'_>) + Sync),
+) -> Vec<PlanItem> {
+    let mut items =
+        setup
+            .service
+            .plan_with_progress(inputs, &setup.formats, &setup.options, progress);
+    let extras = setup.service.plan_extras(inputs, &items);
+    items.extend(extras);
+    items
+}
+
+fn item_view(item: &PlanItem) -> ItemView {
+    let (status, target, reason, empty_blocks) = match &item.outcome {
+        PlanOutcome::Rename { target, failures } => (
+            "rename",
+            Some(target.display().to_string()),
+            None,
+            failures
+                .iter()
+                .map(|f| BlockView {
+                    block: format!("{{{}}}", f.source),
+                    error: f.error.to_string(),
+                })
+                .collect(),
+        ),
+        PlanOutcome::Skip(reason) => ("skip", None, Some(reason.to_string()), vec![]),
+    };
+    ItemView {
+        source: item.source.display().to_string(),
+        target,
+        status,
+        reason,
+        warnings: item.warnings.clone(),
+        empty_blocks,
+        extra: item.extra,
+        matched: item.matched.as_ref().map(MatchView::from),
+    }
+}
+
+/// Keeps the plan for applying it and answers with its view.
+fn store_plan(state: &AppState, items: Vec<PlanItem>, note: Option<&'static str>) -> PlanView {
+    let views = items.iter().map(item_view).collect();
     let id = state.next_plan.fetch_add(1, Ordering::SeqCst) + 1;
     state.plans.lock().expect("plans lock").insert(id, items);
-    Ok(Json(PlanView {
+    PlanView {
         id,
         note,
         items: views,
+    }
+}
+
+pub async fn plan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PlanRequest>,
+) -> ApiResult<PlanView> {
+    let (inputs, setup) = prepare_plan(&state, req)?;
+    let note = setup.note;
+    let items = blocking(move || make_plan(&inputs, &setup, &|_| {})).await?;
+    Ok(Json(store_plan(&state, items, note)))
+}
+
+/// A preview being made: the items arrive one by one, the whole plan at the end.
+#[derive(Default)]
+pub struct PlanJob {
+    total: Option<usize>,
+    /// (position in the plan, item) in the order they were ready.
+    arrived: Vec<(usize, ItemView)>,
+    plan: Option<PlanView>,
+    error: Option<String>,
+}
+
+impl PlanJob {
+    pub fn is_finished(&self) -> bool {
+        self.plan.is_some() || self.error.is_some()
+    }
+}
+
+#[derive(Serialize)]
+pub struct ArrivedView {
+    index: usize,
+    #[serde(flatten)]
+    item: ItemView,
+}
+
+#[derive(Serialize)]
+pub struct PlanJobView {
+    /// Media files found (`null` while they are still being listed).
+    total: Option<usize>,
+    /// Items ready so far: all with index ≥ `since` of the request, in arrival order.
+    items: Vec<ArrivedView>,
+    /// How many items are ready; the next request's `since`.
+    ready: usize,
+    finished: bool,
+    error: Option<String>,
+    /// The whole plan (with the other files and duplicates marked) once finished.
+    plan: Option<PlanView>,
+}
+
+/// Starts a preview in the background; poll `GET /api/plan/{job}?since=n` for its items.
+pub async fn plan_start(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PlanRequest>,
+) -> ApiResult<JobView> {
+    let (inputs, setup) = prepare_plan(&state, req)?;
+    let (id, job) = state.new_plan_job();
+    let shared = state.clone();
+    std::thread::spawn(move || {
+        let lock = || job.lock().expect("plan job lock");
+        let progress = |p: PlanProgress<'_>| match p {
+            PlanProgress::Files(n) => lock().total = Some(n),
+            PlanProgress::Item(index, item) => lock().arrived.push((index, item_view(item))),
+        };
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            make_plan(&inputs, &setup, &progress)
+        }));
+        match made {
+            Ok(items) => {
+                let view = store_plan(&shared, items, setup.note);
+                lock().plan = Some(view);
+            }
+            Err(_) => lock().error = Some("the preview failed unexpectedly".into()),
+        }
+    });
+    Ok(Json(JobView { job: id }))
+}
+
+#[derive(Deserialize)]
+pub struct SinceQuery {
+    #[serde(default)]
+    since: usize,
+}
+
+pub async fn plan_progress(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<u64>,
+    Query(query): Query<SinceQuery>,
+) -> ApiResult<PlanJobView> {
+    let job = state
+        .plan_job(id)
+        .ok_or_else(|| ApiError::bad_request(format!("unknown preview {id}")))?;
+    let job = job.lock().expect("plan job lock");
+    Ok(Json(PlanJobView {
+        total: job.total,
+        items: job
+            .arrived
+            .iter()
+            .skip(query.since)
+            .map(|(index, item)| ArrivedView {
+                index: *index,
+                item: item.clone(),
+            })
+            .collect(),
+        ready: job.arrived.len(),
+        finished: job.is_finished(),
+        error: job.error.clone(),
+        plan: job.plan.clone(),
     }))
 }
 
