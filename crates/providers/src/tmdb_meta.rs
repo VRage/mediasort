@@ -43,11 +43,10 @@ impl MetadataProvider for TmdbMetadata {
             return Ok(None);
         };
         let mut plot = tv.overview.trim().to_string();
-        if plot.is_empty()
-            && let Some(en) = self.english()
-            && let Some(english) = self.client.tv_details(id, en)?
-        {
-            plot = english.overview.trim().to_string();
+        if let (true, Some(en)) = (plot.is_empty(), self.english()) {
+            if let Some(english) = self.client.tv_details(id, en)? {
+                plot = english.overview.trim().to_string();
+            }
         }
         let ext = tv.external_ids.unwrap_or_default();
         Ok(Some(MediaDetails {
@@ -74,11 +73,10 @@ impl MetadataProvider for TmdbMetadata {
             return Ok(None);
         };
         let mut plot = movie.overview.trim().to_string();
-        if plot.is_empty()
-            && let Some(en) = self.english()
-            && let Some(english) = self.client.movie_details(id, en)?
-        {
-            plot = english.overview.trim().to_string();
+        if let (true, Some(en)) = (plot.is_empty(), self.english()) {
+            if let Some(english) = self.client.movie_details(id, en)? {
+                plot = english.overview.trim().to_string();
+            }
         }
         Ok(Some(MediaDetails {
             title: movie.title,

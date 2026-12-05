@@ -96,6 +96,33 @@ reboot of the NAS it starts again by itself (`restart: unless-stopped`).
 
 **Update:** copy the new sources, then run `docker compose up -d --build`.
 
+## What is in `/config`
+
+- `config.toml`: the settings (also edited in the web UI)
+- `history.jsonl`: every move/copy/hard link, for undo in the History tab, or on the command line:
+
+  ```sh
+  docker compose run --rm mediasort history --files
+  docker compose run --rm mediasort undo        # the latest run; undo <ID> for another one
+  ```
+
+Back up the folder together with the container settings.
+
+## Post-processing in the container
+
+Playlists, time stamps, artwork and NFO files work as on Windows. Artwork and NFO need the TMDb key,
+and MusicBrainz (music tags) needs internet access from the container.
+
+Own scripts run with `sh` (BusyBox) instead of PowerShell. The image has `wget`, not `curl`. Example:
+refresh a Jellyfin library that runs in another container on the same NAS:
+
+```sh
+wget -qO- --post-data= "http://NAS:8096/Library/Refresh?api_key=KEY"
+```
+
+Scripts get `MEDIASORT_FILES`, `MEDIASORT_FOLDERS`, `MEDIASORT_KIND` and `MEDIASORT_ACTION`
+(see the README).
+
 ## Option B: build on a PC, import on the QNAP
 
 This needs Docker Desktop on the PC:
@@ -124,4 +151,6 @@ docker run -d --name mediasort --restart unless-stopped --user 1000:100 -p 8080:
 | `cannot write /config/config.toml: Permission denied` | The `config` folder does not belong to the `user:` from the compose file (step 3). |
 | `Permission denied` when moving | That uid/gid has no write access to the share. Grant it in the QNAP share permissions or use another `user:`. |
 | `TMDb not reachable` | The container has no internet or DNS. Check the NAS network settings. |
+| `MusicBrainz is busy` | MusicBrainz limits requests; try the preview again a minute later. |
+| A user script fails with `not found` | The image has BusyBox tools only (`wget`, no `curl` or PowerShell). |
 | Times in the log are wrong | Set `TZ` (for example `Europe/Berlin`). |
