@@ -197,6 +197,10 @@ pub(crate) fn run_loop(
                 &mut counts,
             )?;
         }
+        let reports = setup
+            .post
+            .run(events.iter().map(|e| (&e.item, &e.result)), config.action);
+        crate::rename_cmd::write_post(out, &prefix, &reports)?;
         out.flush()?;
         if args.once {
             return Ok(());

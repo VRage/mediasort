@@ -10,13 +10,14 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mediasort_application::media_files::media_kind;
+use mediasort_application::postprocess::{BUILTINS, PostReport};
 use mediasort_application::preview::{check_format, preview_episode, preview_movie, preview_track};
 use mediasort_application::rename::{ExecResult, PlanOutcome, RenameAction};
 use mediasort_application::samples::{SampleOptions, sample_episode, sample_movie, sample_track};
 use mediasort_bootstrap::{Kind, Overrides, compose, online};
 use mediasort_domain::Language;
 use mediasort_format::{ParseError, RenderOptions, Rendered};
-use mediasort_infra::settings::{self, Settings};
+use mediasort_infra::settings::{self, PostProcess, Script, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -406,11 +407,44 @@ pub struct ResultView {
     message: Option<String>,
 }
 
-/// Executes a stored plan exactly as it was shown.
+#[derive(Serialize)]
+pub struct PostView {
+    kind: &'static str,
+    step: String,
+    /// Built-in label ("Create playlist") or the script name.
+    label: String,
+    ok: bool,
+    message: String,
+}
+
+impl From<PostReport> for PostView {
+    fn from(r: PostReport) -> Self {
+        let label = BUILTINS
+            .iter()
+            .find(|b| b.id == r.step)
+            .map_or_else(|| r.step.clone(), |b| b.label.to_string());
+        Self {
+            kind: r.category.as_str(),
+            step: r.step,
+            label,
+            ok: r.ok,
+            message: r.message,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ApplyView {
+    results: Vec<ResultView>,
+    /// What the post-processing steps did.
+    post: Vec<PostView>,
+}
+
+/// Executes a stored plan exactly as it was shown, then the post-processing steps.
 pub async fn apply(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ApplyRequest>,
-) -> ApiResult<Vec<ResultView>> {
+) -> ApiResult<ApplyView> {
     let action: RenameAction = req.action.parse().map_err(ApiError::bad_request)?;
     let items = state
         .plans
@@ -436,9 +470,15 @@ pub async fn apply(
         ..Default::default()
     };
     let setup = compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let results = blocking(move || setup.service.execute(&items, action)).await?;
-    Ok(Json(
-        results
+    let (results, post) = blocking(move || {
+        let results = setup.service.execute(&items, action);
+        let post = setup.post.run(items.iter().zip(&results), action);
+        (results, post)
+    })
+    .await?;
+    Ok(Json(ApplyView {
+        post: post.into_iter().map(PostView::from).collect(),
+        results: results
             .into_iter()
             .map(|r| match r {
                 ExecResult::Done { source, target } => ResultView {
@@ -471,7 +511,97 @@ pub async fn apply(
                 },
             })
             .collect(),
-    ))
+    }))
+}
+
+// ---- post-processing ----
+
+#[derive(Serialize)]
+pub struct BuiltinView {
+    id: &'static str,
+    label: &'static str,
+    description: &'static str,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ScriptView {
+    name: String,
+    command: String,
+}
+
+#[derive(Serialize)]
+pub struct PostProcessView {
+    builtins: Vec<BuiltinView>,
+    series: Vec<String>,
+    movie: Vec<String>,
+    music: Vec<String>,
+    scripts: Vec<ScriptView>,
+    /// The shell user scripts run on.
+    shell: &'static str,
+}
+
+#[derive(Deserialize)]
+pub struct PostProcessRequest {
+    #[serde(default)]
+    series: Vec<String>,
+    #[serde(default)]
+    movie: Vec<String>,
+    #[serde(default)]
+    music: Vec<String>,
+    #[serde(default)]
+    scripts: Vec<ScriptView>,
+}
+
+fn post_view(p: PostProcess) -> PostProcessView {
+    PostProcessView {
+        builtins: BUILTINS
+            .iter()
+            .map(|b| BuiltinView {
+                id: b.id,
+                label: b.label,
+                description: b.description,
+            })
+            .collect(),
+        series: p.series,
+        movie: p.movie,
+        music: p.music,
+        scripts: p
+            .scripts
+            .into_iter()
+            .map(|s| ScriptView {
+                name: s.name,
+                command: s.command,
+            })
+            .collect(),
+        shell: if cfg!(windows) { "PowerShell" } else { "sh" },
+    }
+}
+
+pub async fn get_postprocess(State(state): State<Arc<AppState>>) -> ApiResult<PostProcessView> {
+    Ok(Json(post_view(load_settings(&state)?.postprocess)))
+}
+
+/// Replaces the post-processing steps and scripts (validated: unknown steps, duplicate names …).
+pub async fn put_postprocess(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PostProcessRequest>,
+) -> ApiResult<PostProcessView> {
+    let post = PostProcess {
+        series: req.series,
+        movie: req.movie,
+        music: req.music,
+        scripts: req
+            .scripts
+            .into_iter()
+            .map(|s| Script {
+                name: s.name.trim().to_string(),
+                command: s.command,
+            })
+            .collect(),
+    };
+    settings::set_postprocess(&state.config_path, &post)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    get_postprocess(State(state)).await
 }
 
 // ---- watcher ----

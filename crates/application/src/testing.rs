@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use mediasort_domain::{MediaInfo, ReleaseInfo, Track};
 
 use crate::ports::{
-    Clock, FileStat, FileSystem, MediaInspector, PortError, ReleaseParser, TagReader,
+    Clock, FileStat, FileSystem, MediaInspector, PortError, ReleaseParser, ScriptRunner, TagReader,
 };
 
 /// A file system that lives in memory. Folders exist implicitly through their files.
@@ -17,6 +17,10 @@ pub struct InMemoryFileSystem {
     files: Mutex<BTreeSet<PathBuf>>,
     dirs: Mutex<BTreeSet<PathBuf>>,
     sizes: Mutex<HashMap<PathBuf, u64>>,
+    /// Contents of files written with `write_file`.
+    pub contents: Mutex<HashMap<PathBuf, Vec<u8>>>,
+    /// Files whose time stamp was updated.
+    pub touched: Mutex<Vec<PathBuf>>,
     /// Paths whose move/copy/link fails.
     pub failing: Mutex<BTreeSet<PathBuf>>,
 }
@@ -137,6 +141,48 @@ impl FileSystem for InMemoryFileSystem {
 
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.insert(from, to, false)
+    }
+
+    fn write_file(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+        self.check(path)?;
+        self.files.lock().unwrap().insert(path.to_path_buf());
+        self.contents
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), contents.to_vec());
+        Ok(())
+    }
+
+    fn touch(&self, path: &Path) -> io::Result<()> {
+        self.check(path)?;
+        self.stat(path)?;
+        self.touched.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+}
+
+/// A script run: the script and its environment variables.
+pub type ScriptRun = (String, Vec<(String, String)>);
+
+/// Records the scripts it runs; fails scripts that contain `fail`.
+#[derive(Debug, Default)]
+pub struct RecordingRunner {
+    pub runs: Mutex<Vec<ScriptRun>>,
+}
+
+impl ScriptRunner for RecordingRunner {
+    fn run(&self, script: &str, env: &[(&str, String)]) -> Result<String, PortError> {
+        self.runs.lock().unwrap().push((
+            script.to_string(),
+            env.iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        ));
+        if script.contains("fail") {
+            Err(PortError("exit code 1: boom".into()))
+        } else {
+            Ok("ran".into())
+        }
     }
 }
 

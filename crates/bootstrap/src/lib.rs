@@ -6,11 +6,14 @@ use std::path::{MAIN_SEPARATOR, PathBuf};
 use std::sync::Arc;
 
 use mediasort_application::ports::{EpisodeResolver, MovieResolver};
+use mediasort_application::postprocess::PostProcessor;
 use mediasort_application::rename::{Formats, RenameService};
 use mediasort_application::resolver::ParsedNameResolver;
 use mediasort_format::{Format, ParseError, RenderOptions};
 use mediasort_infra::settings::Settings;
-use mediasort_infra::{FfprobeInspector, LocalFileSystem, LoftyTagReader, ReleaseNameParser};
+use mediasort_infra::{
+    FfprobeInspector, LocalFileSystem, LoftyTagReader, ReleaseNameParser, ShellScriptRunner,
+};
 use mediasort_providers::http::UreqHttpClient;
 use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
 use mediasort_providers::tmdb_movie::TmdbMovieResolver;
@@ -82,6 +85,8 @@ pub struct Setup {
     pub service: RenameService,
     pub formats: Formats,
     pub options: RenderOptions,
+    /// Steps after renaming (playlists, user scripts …), per category.
+    pub post: PostProcessor,
     /// Set when running offline without being asked to (no API key).
     pub note: Option<&'static str>,
 }
@@ -167,10 +172,13 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
     let options = RenderOptions {
         separator: overrides.separator.unwrap_or(MAIN_SEPARATOR),
     };
+    let post = PostProcessor::new(Arc::new(LocalFileSystem), settings.postprocess.to_config())
+        .with_runner(Arc::new(ShellScriptRunner));
     Ok(Setup {
         service,
         formats,
         options,
+        post,
         note,
     })
 }
@@ -198,6 +206,11 @@ mod tests {
             .plan(&[dir.path().to_path_buf()], &setup.formats, &setup.options);
         assert_eq!(plan.len(), 1);
         assert!(format!("{:?}", plan[0].outcome).contains("Dark S01E02.mkv"));
+        assert_eq!(
+            plan[0].category,
+            Some(mediasort_application::rename::Category::Series)
+        );
+        assert!(setup.post.config().series.is_empty());
     }
 
     #[test]

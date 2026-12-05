@@ -35,6 +35,17 @@ pub trait FileSystem: Send + Sync {
     fn move_file(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Creates or replaces a file with the given contents.
+    fn write_file(&self, path: &Path, contents: &[u8]) -> io::Result<()>;
+    /// Sets the modification time of a file to now.
+    fn touch(&self, path: &Path) -> io::Result<()>;
+}
+
+/// Runs a user script on the system shell (PowerShell on Windows, `sh` elsewhere).
+pub trait ScriptRunner: Send + Sync {
+    /// Runs `script` with the given extra environment variables; returns its output.
+    /// A script that exits with an error is an `Err` with its output.
+    fn run(&self, script: &str, env: &[(&str, String)]) -> Result<String, PortError>;
 }
 
 /// Extracts information from a file name.

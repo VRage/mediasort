@@ -6,10 +6,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use mediasort_application::postprocess::{PostConfig, UserScript};
 use mediasort_domain::Language;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use toml_edit::{Array, DocumentMut, value};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, value};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{0}")]
@@ -24,6 +25,59 @@ pub struct Settings {
     pub ffprobe: Ffprobe,
     pub watch: Watch,
     pub web: Web,
+    pub postprocess: PostProcess,
+}
+
+/// Steps after renaming, per kind: a built-in id ("playlist", "touch") or a script name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PostProcess {
+    pub series: Vec<String>,
+    pub movie: Vec<String>,
+    pub music: Vec<String>,
+    pub scripts: Vec<Script>,
+}
+
+/// A user script (PowerShell on Windows, sh elsewhere).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Script {
+    pub name: String,
+    pub command: String,
+}
+
+impl PostProcess {
+    pub fn to_config(&self) -> PostConfig {
+        PostConfig {
+            series: self.series.clone(),
+            movie: self.movie.clone(),
+            music: self.music.clone(),
+            scripts: self
+                .scripts
+                .iter()
+                .map(|s| UserScript {
+                    name: s.name.clone(),
+                    command: s.command.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn from_config(config: &PostConfig) -> Self {
+        Self {
+            series: config.series.clone(),
+            movie: config.movie.clone(),
+            music: config.music.clone(),
+            scripts: config
+                .scripts
+                .iter()
+                .map(|s| Script {
+                    name: s.name.clone(),
+                    command: s.command.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +273,19 @@ settle = 60
 listen = "127.0.0.1:8080"
 # Password for the web UI (`mediasort serve`); empty = no password (only safe on localhost)
 password = ""
+
+[postprocess]
+# Steps after renaming, per kind: "playlist" (an .m3u per target folder), "touch" (update the
+# time stamp) or the name of a script below. They run after move/copy/hardlink, not in test mode.
+series = []
+movie = []
+music = []
+
+# User scripts run on PowerShell (Windows) or sh (Linux, Docker). They get MEDIASORT_FILES and
+# MEDIASORT_FOLDERS (one path per line), MEDIASORT_KIND and MEDIASORT_ACTION.
+# [[postprocess.scripts]]
+# name = "Refresh Jellyfin"
+# command = 'Invoke-RestMethod -Method Post "http://localhost:8096/Library/Refresh?api_key=KEY"'
 "#;
 
 /// Resolves the config file location from environment variables.
@@ -380,6 +447,47 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
         doc[table] = toml_edit::table();
     }
     doc[table][field] = item;
+    write(path, &doc.to_string())
+}
+
+/// Saves the post-processing steps and scripts (validated first), keeping the rest of the file.
+pub fn set_postprocess(path: &Path, post: &PostProcess) -> Result<(), SettingsError> {
+    post.to_config().validate().map_err(SettingsError)?;
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TEMPLATE.to_string(),
+        Err(e) => {
+            return Err(SettingsError(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e| SettingsError(format!("invalid settings in {}: {e}", path.display())))?;
+    if !doc.get("postprocess").is_some_and(Item::is_table) {
+        doc["postprocess"] = toml_edit::table();
+    }
+    let table = doc["postprocess"].as_table_mut().expect("table");
+    for (key, steps) in [
+        ("series", &post.series),
+        ("movie", &post.movie),
+        ("music", &post.music),
+    ] {
+        table[key] = value(steps.iter().map(String::as_str).collect::<Array>());
+    }
+    table.remove("scripts");
+    if !post.scripts.is_empty() {
+        let mut scripts = ArrayOfTables::new();
+        for script in &post.scripts {
+            let mut t = Table::new();
+            t["name"] = value(script.name.as_str());
+            t["command"] = value(script.command.as_str());
+            scripts.push(t);
+        }
+        table["scripts"] = Item::ArrayOfTables(scripts);
+    }
     write(path, &doc.to_string())
 }
 

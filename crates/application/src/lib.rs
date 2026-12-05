@@ -5,6 +5,7 @@
 pub mod bindings;
 pub mod media_files;
 pub mod ports;
+pub mod postprocess;
 pub mod preview;
 pub mod rename;
 pub mod resolver;

@@ -55,7 +55,7 @@ function showTab(name) {
   $$(".tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
   $$(".tab").forEach(s => s.classList.toggle("active", s.id === `tab-${name}`));
   history.replaceState(null, "", `#${name}`);
-  if (name === "formats") Formats.load();
+  if (name === "formats") { Formats.load(); if (!Post.cfg) Post.load(); }
   if (name === "settings") Settings.load();
 }
 $$(".tabs button").forEach(b => b.addEventListener("click", () => showTab(b.dataset.tab)));
@@ -226,6 +226,7 @@ const Rename = {
     this.items = plan.items;
     this.applied = false;
     $("#rename-result").classList.remove("hidden");
+    $("#rename-post").classList.add("hidden");
     const note = $("#rename-note");
     note.textContent = plan.note || "";
     note.classList.toggle("hidden", !plan.note);
@@ -328,7 +329,11 @@ const Rename = {
     $$("#rename-groups input").forEach(p => { p.disabled = true; });
     this.applied = true;
     try {
-      const results = await api("POST", "/api/apply", { id: this.planId, action, selected });
+      const { results, post } = await api("POST", "/api/apply", { id: this.planId, action, selected });
+      const report = $("#rename-post");
+      report.replaceChildren(...post.map(p => h("li", { class: p.ok ? "ok" : "bad" },
+        `Post-processing ${p.kind} · ${p.label}` + (p.message ? `: ${p.message}` : ""))));
+      report.classList.toggle("hidden", !post.length);
       const rows = new Map($$("#rename-groups tr").map(tr => [tr.dataset.source, tr]));
       results.forEach(r => {
         const status = rows.get(r.source) && rows.get(r.source).querySelector(".status");
@@ -503,6 +508,149 @@ for (const card of $$(".format-card")) {
   $(sel).addEventListener("input", () => $$(".format-card").forEach(c => Formats.update(c))));
 $("#formats-save").addEventListener("click", () => Formats.save());
 $("#formats-reset").addEventListener("click", () => Formats.reset());
+// ---------- post-processing (inside the format cards) ----------
+const Post = {
+  cfg: null,
+  editing: {},
+
+  category(card) { return card.dataset.key.split(".")[1]; },
+
+  async load() {
+    try {
+      this.cfg = await api("GET", "/api/postprocess");
+      this.render();
+    } catch (e) { notify(e.message); }
+  },
+
+  /** All steps in the order they run: built-in ones first, then the scripts. */
+  steps() {
+    return [
+      ...this.cfg.builtins.map(b => ({ id: b.id, label: b.label, description: b.description, builtin: true })),
+      ...this.cfg.scripts.map(s => ({ id: s.name, label: s.name, description: s.command.split("\n")[0], builtin: false })),
+    ];
+  },
+
+  render() {
+    for (const card of $$(".format-card")) {
+      const cat = this.category(card);
+      let box = $("details.post", card);
+      if (!box) {
+        box = this.skeleton(card);
+        card.append(box);
+      }
+      const active = this.cfg[cat];
+      $(".post-count", box).textContent = active.length ? `${active.length} active` : "none";
+      $(".post-steps", box).replaceChildren(...this.steps().map(step => {
+        const pick = h("input", { type: "checkbox", onchange: () => this.toggle(cat) });
+        pick.checked = active.includes(step.id);
+        pick.dataset.id = step.id;
+        return h("div", { class: "post-step" },
+          h("label", {}, pick, h("span", {},
+            step.label, step.builtin ? null : h("span", { class: "tag" }, "script"),
+            h("span", { class: "desc" }, step.description))),
+          step.builtin ? null : h("button", { type: "button", title: "Edit script", onclick: () => this.edit(card, step.id) }, "Edit"),
+          step.builtin ? null : h("button", { type: "button", title: "Delete script", onclick: () => this.remove(step.id) }, "Delete"));
+      }));
+    }
+  },
+
+  skeleton(card) {
+    const name = h("input", { type: "text", class: "post-name", placeholder: "Script name, e.g. Refresh Jellyfin" });
+    const command = h("textarea", { class: "post-command", rows: "5", spellcheck: "false",
+      placeholder: `${this.cfg.shell} script` });
+    const cancel = h("button", { type: "button", class: "post-cancel hidden", onclick: () => this.stopEdit(card) }, "Cancel");
+    const saveBtn = h("button", { type: "button", class: "post-save", onclick: () => this.saveScript(card) }, "Add script");
+    const vars = this.cfg.shell === "PowerShell"
+      ? "$env:MEDIASORT_FILES, $env:MEDIASORT_FOLDERS (one path per line), $env:MEDIASORT_KIND, $env:MEDIASORT_ACTION"
+      : "$MEDIASORT_FILES, $MEDIASORT_FOLDERS (one path per line), $MEDIASORT_KIND, $MEDIASORT_ACTION";
+    return h("details", { class: "post" },
+      h("summary", {}, "Post-processing", h("span", { class: "post-count" })),
+      h("p", { class: "muted small" }, "Ticked steps run after move/copy/hard-link (not in test mode), in this order. Scripts are shared by series, movie and music: tick them where they should run."),
+      h("div", { class: "post-steps" }),
+      h("div", { class: "post-editor" },
+        h("h4", { class: "post-editor-title" }, "New script"),
+        name, command,
+        h("p", { class: "muted small" }, `Runs on ${this.cfg.shell} once per apply. Variables: ${vars}.`),
+        h("div", { class: "row end" }, cancel, saveBtn)));
+  },
+
+  async save(next) {
+    try {
+      this.cfg = await api("PUT", "/api/postprocess", {
+        series: next.series, movie: next.movie, music: next.music, scripts: next.scripts,
+      });
+      this.render();
+      return true;
+    } catch (e) {
+      notify(e.message);
+      this.render();
+      return false;
+    }
+  },
+
+  clone() { return JSON.parse(JSON.stringify(this.cfg)); },
+
+  toggle(cat) {
+    const card = $$(".format-card").find(c => this.category(c) === cat);
+    const next = this.clone();
+    next[cat] = $$(".post-steps input:checked", card).map(i => i.dataset.id);
+    this.save(next).then(ok => ok && notify("Post-processing saved.", "ok"));
+  },
+
+  edit(card, name) {
+    const script = this.cfg.scripts.find(s => s.name === name);
+    if (!script) return;
+    this.editing[this.category(card)] = name;
+    $(".post-name", card).value = script.name;
+    $(".post-command", card).value = script.command;
+    $(".post-editor-title", card).textContent = `Edit script "${name}"`;
+    $(".post-save", card).textContent = "Save script";
+    $(".post-cancel", card).classList.remove("hidden");
+    $(".post-name", card).focus();
+  },
+
+  stopEdit(card) {
+    delete this.editing[this.category(card)];
+    $(".post-name", card).value = "";
+    $(".post-command", card).value = "";
+    $(".post-editor-title", card).textContent = "New script";
+    $(".post-save", card).textContent = "Add script";
+    $(".post-cancel", card).classList.add("hidden");
+  },
+
+  async saveScript(card) {
+    const cat = this.category(card);
+    const name = $(".post-name", card).value.trim();
+    const command = $(".post-command", card).value;
+    if (!name || !command.trim()) { notify("A script needs a name and a command."); return; }
+    const next = this.clone();
+    const old = this.editing[cat];
+    if (old) {
+      const script = next.scripts.find(s => s.name === old);
+      script.name = name;
+      script.command = command;
+      for (const c of ["series", "movie", "music"]) next[c] = next[c].map(id => id === old ? name : id);
+    } else {
+      next.scripts.push({ name, command });
+      next[cat].push(name);
+    }
+    if (await this.save(next)) {
+      this.stopEdit(card);
+      notify(old ? `Script "${name}" saved.` : `Script "${name}" added and ticked for ${cat}.`, "ok");
+    }
+  },
+
+  async remove(name) {
+    if (!confirm(`Delete the script "${name}"? It is removed from series, movie and music.`)) return;
+    const next = this.clone();
+    next.scripts = next.scripts.filter(s => s.name !== name);
+    for (const c of ["series", "movie", "music"]) next[c] = next[c].filter(id => id !== name);
+    if (await this.save(next)) {
+      for (const card of $$(".format-card")) if (this.editing[this.category(card)] === name) this.stopEdit(card);
+      notify(`Script "${name}" deleted.`, "ok");
+    }
+  },
+};
 $("#bindings").replaceChildren(...BINDINGS.map(([code, label]) =>
   h("button", { type: "button", onclick: () => Formats.insert(code) }, code, h("span", {}, label))));
 

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use clap::Args;
+use mediasort_application::postprocess::PostReport;
 use mediasort_application::rename::{ExecResult, PlanItem, PlanOutcome, RenameAction};
 use mediasort_bootstrap::{Kind, Overrides, Setup};
 use mediasort_infra::settings::Settings;
@@ -175,6 +176,7 @@ fn run_inner(
             &mut counts,
         )?;
     }
+    write_post(out, "", &setup.post.run(plan.iter().zip(&results), first))?;
     writeln!(out)?;
     if confirm {
         writeln!(
@@ -229,6 +231,11 @@ fn run_inner(
                 }
             }
         }
+        write_post(
+            out,
+            "",
+            &setup.post.run(plan.iter().zip(&results), args.action),
+        )?;
         writeln!(
             out,
             "{} renamed, {} skipped, {} failed",
@@ -250,6 +257,19 @@ fn run_inner(
         writeln!(
             out,
             "Test mode: nothing was changed. Use --action move|copy|hardlink to apply."
+        )?;
+    }
+    Ok(())
+}
+
+/// Prints what the post-processing steps did.
+pub(crate) fn write_post(out: &mut dyn Write, prefix: &str, reports: &[PostReport]) -> Result<()> {
+    for r in reports {
+        let tag = if r.ok { "[POST]" } else { "[POST FAILED]" };
+        writeln!(
+            out,
+            "{prefix}{tag} {} {}: {}",
+            r.category, r.step, r.message
         )?;
     }
     Ok(())

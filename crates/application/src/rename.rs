@@ -126,6 +126,32 @@ pub enum PlanOutcome {
     Skip(SkipReason),
 }
 
+/// What a media file was recognized as; each category has its own format and post-processing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Category {
+    Series,
+    Movie,
+    Music,
+}
+
+impl Category {
+    pub const ALL: [Category; 3] = [Category::Series, Category::Movie, Category::Music];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Category::Series => "series",
+            Category::Movie => "movie",
+            Category::Music => "music",
+        }
+    }
+}
+
+impl fmt::Display for Category {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanItem {
     pub source: PathBuf,
@@ -133,6 +159,8 @@ pub struct PlanItem {
     pub warnings: Vec<String>,
     /// An other file (cover, nfo …) that only follows the media files of its folder.
     pub extra: bool,
+    /// What the file was recognized as (`None` when it was not recognized, and for other files).
+    pub category: Option<Category>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -233,12 +261,14 @@ impl RenameService {
 
     fn plan_file(&self, path: &Path, formats: &Formats, options: &RenderOptions) -> PlanItem {
         let mut warnings = Vec::new();
-        let outcome = self.plan_outcome(path, formats, options, &mut warnings);
+        let mut category = None;
+        let outcome = self.plan_outcome(path, formats, options, &mut warnings, &mut category);
         PlanItem {
             source: path.to_path_buf(),
             outcome,
             warnings,
             extra: false,
+            category,
         }
     }
 
@@ -307,6 +337,7 @@ impl RenameService {
                     outcome,
                     warnings: vec![],
                     extra: true,
+                    category: None,
                 }
             })
             .collect()
@@ -318,6 +349,7 @@ impl RenameService {
         formats: &Formats,
         options: &RenderOptions,
         warnings: &mut Vec<String>,
+        category: &mut Option<Category>,
     ) -> PlanOutcome {
         let name = path
             .file_name()
@@ -334,6 +366,11 @@ impl RenameService {
             Ok(found) => found,
             Err(reason) => return PlanOutcome::Skip(reason),
         };
+        *category = Some(match identified {
+            Identified::Episode(_) => Category::Series,
+            Identified::Movie(_) => Category::Movie,
+            Identified::Track(_) => Category::Music,
+        });
         let media_path = match kind {
             Some(MediaKind::Subtitle) => companion_video(self.fs.as_ref(), path),
             _ => Some(path.to_path_buf()),
@@ -612,6 +649,7 @@ mod tests {
         let media = s.plan(&inputs, &music_format(), &SLASH);
         assert_eq!(media.len(), 1);
         assert!(!media[0].extra);
+        assert_eq!(media[0].category, Some(Category::Music));
         assert_eq!(
             s.collect_extras(&inputs),
             vec![

@@ -36,8 +36,9 @@ Then open <http://127.0.0.1:8080>. Tabs:
   folders (cover.jpg, .nfo, .cue …) are listed too. Every row has a checkbox (and every group one for
   all of its rows): media files are ticked, other files are not, and only ticked rows are executed.
   Ticked other files move unchanged into the folder most media files of their folder go to
-- **Formats**: edit the series and movie format with syntax check and live preview on sample
-  files (German/English audio, part, subtitle), click bindings to insert them
+- **Formats**: edit the series, movie and music format with syntax check and live preview on sample
+  files (German/English audio, part, subtitle), click bindings to insert them. Each format has a
+  collapsible *Post-processing* list (see below): tick built-in steps, add, edit or delete own scripts
 - **Settings**: language, translations, TMDb key, ffprobe, watcher folders/timing, UI password
 
 `serve --watch` also starts the watcher right away. By default the UI only listens on this
@@ -147,6 +148,36 @@ Format `formats.music` (Formats tab, or `--music-format EXPR` / `--music-format-
 artist), `artist`, `albumArtist`, `album`, `t`, `pi` (track), `pn` (track count), `medium` (disc),
 `mediumCount`, `y`, `genre`, plus the media bindings from ffprobe (`ac`, `channels`, …) and the file
 bindings. Empty folder parts (no album tag) are left out. `rename --as music` sorts only music.
+
+## Post-processing
+
+After a move/copy/hard-link (never in test mode) mediasort runs the steps ticked for the kind of
+the renamed files – series, movie and music each have their own list (Formats tab, or
+`[postprocess]` in the settings). It runs after the Rename tab's Apply, `rename` and the watcher.
+
+- **Create playlist** (`playlist`): `<folder>.m3u` in every target folder, listing all its audio files
+  (video files for series and movies), also those of earlier runs
+- **Update time stamp** (`touch`): sets the modification time of the new files to now
+- **Own scripts**: run on PowerShell (Windows) or `sh` (Linux, Docker) once per apply. They get
+  `MEDIASORT_FILES` and `MEDIASORT_FOLDERS` (one path per line), `MEDIASORT_KIND`
+  (`series`/`movie`/`music`) and `MEDIASORT_ACTION`. A script that fails (error, exit code) is
+  reported; the renamed files stay. Scripts are shared by all kinds, tick them where they should run.
+
+```powershell
+# Example: refresh the Jellyfin library
+Invoke-RestMethod -Method Post "http://localhost:8096/Library/Refresh?api_key=KEY"
+```
+
+```toml
+[postprocess]
+music = ["playlist", "Refresh Jellyfin"]
+
+[[postprocess.scripts]]
+name = "Refresh Jellyfin"
+command = 'Invoke-RestMethod -Method Post "http://localhost:8096/Library/Refresh?api_key=KEY"'
+```
+
+Whoever can open the web UI can edit and run these scripts – keep the UI on localhost or set a password.
 
 ## Rename files
 

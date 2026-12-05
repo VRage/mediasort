@@ -186,6 +186,27 @@ table.plan { width: 100%; border-collapse: collapse; }
 /* formats */
 .format-card textarea { font-size: 13px; line-height: 1.5; }
 .check { font-size: 12.5px; }
+
+/* Post-processing (per format card) */
+details.post { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 8px; }
+details.post > summary { cursor: pointer; font-weight: 600; font-size: 13.5px; }
+details.post > summary .post-count { font-weight: 400; color: var(--muted); margin-left: 6px; }
+.post-steps { display: flex; flex-direction: column; gap: 2px; margin: 8px 0 10px; }
+.post-step { display: flex; align-items: flex-start; gap: 8px; padding: 4px 6px; border-radius: 6px; }
+.post-step:hover { background: var(--code-bg); }
+.post-step label { flex: 1; display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
+.post-step input { margin-top: 3px; }
+.post-step .desc { display: block; color: var(--muted); font-size: 12px; }
+.post-step .tag { font-size: 11px; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; margin-left: 6px; }
+.post-step button { padding: 2px 8px; font-size: 12px; }
+.post-editor { display: flex; flex-direction: column; gap: 6px; }
+.post-editor h4 { font-size: 13px; margin: 0; }
+.post-editor textarea { font-size: 12.5px; }
+.post-report { list-style: none; margin: 0 0 10px; padding: 0; font-size: 12.5px; }
+.post-report li { padding: 2px 0; word-break: break-word; white-space: pre-line; }
+.post-report li.ok::before { content: "✓ "; color: var(--ok); }
+.post-report li.bad { color: var(--fail); }
+.post-report li.bad::before { content: "✗ "; }
 .check.ok { color: var(--ok); }
 .check.bad { color: var(--fail); }
 .caret-line { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; color: var(--fail); white-space: pre-wrap; margin-top: 4px; }

@@ -143,6 +143,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/format/preview", post(api::preview))
         .route("/api/plan", post(api::plan))
         .route("/api/apply", post(api::apply))
+        .route(
+            "/api/postprocess",
+            get(api::get_postprocess).put(api::put_postprocess),
+        )
         .route("/api/watch", get(api::watch_status))
         .route("/api/watch/start", post(api::watch_start))
         .route("/api/watch/stop", post(api::watch_stop))
@@ -465,6 +469,8 @@ mod tests {
         )
         .await;
         assert_eq!(code, StatusCode::OK, "{results}");
+        assert_eq!(results["post"], json!([]), "no steps configured");
+        let results = &results["results"];
         assert_eq!(results[0]["status"], "done");
         assert_eq!(results[1]["status"], "skipped");
         assert!(
@@ -524,7 +530,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            results.as_array().unwrap().len(),
+            results["results"].as_array().unwrap().len(),
             1,
             "extras left out: {results}"
         );
@@ -540,11 +546,78 @@ mod tests {
         )
         .await;
         assert_eq!(
-            results.as_array().unwrap().len(),
+            results["results"].as_array().unwrap().len(),
             1,
             "only the ticked row: {results}"
         );
         assert!(lib.join("Dark").join("Dark.nfo").exists());
+    }
+
+    #[tokio::test]
+    async fn post_processing_is_configured_and_runs_after_apply() {
+        let f = fixture();
+        let (code, post) = call(&f.app, Method::GET, "/api/postprocess", None).await;
+        assert_eq!(code, StatusCode::OK, "{post}");
+        assert_eq!(post["builtins"][0]["id"], "playlist");
+        assert_eq!(post["series"], json!([]));
+
+        let bad = json!({ "series": ["Nope"] });
+        let (code, err) = call(&f.app, Method::PUT, "/api/postprocess", Some(bad)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(
+            err["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown step 'Nope'"),
+            "{err}"
+        );
+        let dup = json!({ "scripts": [{ "name": "A", "command": "x" }, { "name": "a", "command": "y" }] });
+        assert_eq!(
+            call(&f.app, Method::PUT, "/api/postprocess", Some(dup))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let good = json!({
+            "series": ["playlist", "touch"],
+            "scripts": [{ "name": " Refresh ", "command": "echo hi\necho there" }]
+        });
+        let (code, post) = call(&f.app, Method::PUT, "/api/postprocess", Some(good)).await;
+        assert_eq!(code, StatusCode::OK, "{post}");
+        assert_eq!(post["series"], json!(["playlist", "touch"]));
+        assert_eq!(post["scripts"][0]["name"], "Refresh");
+        assert_eq!(post["scripts"][0]["command"], "echo hi\necho there");
+        let text = fs::read_to_string(f.dir.path().join("config.toml")).unwrap();
+        assert!(text.contains("[[postprocess.scripts]]"), "{text}");
+
+        let input = f.dir.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        fs::write(input.join("Dark.S01E02.mkv"), b"x").unwrap();
+        let lib = f.dir.path().join("lib");
+        let format = format!(
+            "{}/{{n}}/{{n}} {{s00e00}}",
+            lib.display().to_string().replace('\\', "/")
+        );
+        let req = json!({ "inputs": [input.display().to_string()], "series_format": format, "offline": true });
+        let (_, p) = call(&f.app, Method::POST, "/api/plan", Some(req)).await;
+        let (code, applied) = call(
+            &f.app,
+            Method::POST,
+            "/api/apply",
+            Some(json!({ "id": p["id"], "action": "copy" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{applied}");
+        let post = applied["post"].as_array().unwrap();
+        assert_eq!(post.len(), 2, "{applied}");
+        assert_eq!(post[0]["kind"], "series");
+        assert_eq!(post[0]["step"], "playlist");
+        assert_eq!(post[0]["label"], "Create playlist");
+        assert_eq!(post[0]["ok"], true, "{applied}");
+        assert_eq!(post[1]["step"], "touch");
+        let playlist = fs::read_to_string(lib.join("Dark").join("Dark.m3u")).unwrap();
+        assert_eq!(playlist, "#EXTM3U\nDark S01E02.mkv\n");
     }
 
     #[tokio::test]

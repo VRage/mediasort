@@ -215,8 +215,20 @@ impl Watcher {
                     *thread_folders.lock().expect("folders lock") = shown;
                     folders = changed;
                 }
-                for event in watch.tick(&folders, &setup.formats, &setup.options, action) {
-                    log.push_event(&event);
+                let events = watch.tick(&folders, &setup.formats, &setup.options, action);
+                for event in &events {
+                    log.push_event(event);
+                }
+                for r in setup
+                    .post
+                    .run(events.iter().map(|e| (&e.item, &e.result)), action)
+                {
+                    log.push(
+                        if r.ok { "info" } else { "fail" },
+                        None,
+                        None,
+                        format!("Post-processing {} · {}: {}", r.category, r.step, r.message),
+                    );
                 }
                 pending.store(watch.pending(), Ordering::SeqCst);
                 let mut waited = Duration::ZERO;

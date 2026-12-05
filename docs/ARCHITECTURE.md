@@ -51,6 +51,12 @@ files whose `FileStat` (size, mtime) changed as pending, and renames those that 
 the settle time (time from the `Clock` port, so tests use a manual clock). The CLI `watch` command
 only loops `tick` + sleep and prints the events.
 
+`PostProcessor` (application) runs after `execute`: it groups the `Done` results by the `Category`
+the plan recorded for each file (series, movie, music) and runs that category's steps – built-in
+playlist/time stamp through the `FileSystem` port, user scripts through the `ScriptRunner` port
+(infra: `ShellScriptRunner`, PowerShell via a temporary .ps1 on Windows, `sh -c` elsewhere).
+CLI, web apply and both watchers call it with the plan items and results.
+
 Settings (`infra::settings`, TOML) are read by the composition root only; use cases get plain values.
 
 ## Crates
@@ -60,9 +66,9 @@ Settings (`infra::settings`, TOML) are read by the composition root only; use ca
 | `mediasort-domain`    | Media models (Movie, Episode, Series, Track, MediaInfo, ReleaseInfo, Language …) |
 | `mediasort-format`    | FileBot-compatible format expression engine: lexer → parser (AST) → evaluator over a `Bindings` trait |
 | `mediasort-parser`    | Release-name parsing (`Show.S01E02.1080p.x265-GRP` → title, season, episode, vf, vc, group …) |
-| `mediasort-application` | Ports and use cases: preview, rename (collect → parse → resolve → inspect → render → plan → execute test/move/copy/hardlink) |
+| `mediasort-application` | Ports and use cases: preview, rename (collect → parse → resolve → inspect → render → plan → execute test/move/copy/hardlink), post-processing |
 | `mediasort-providers` | Metadata adapters: TMDb, TVDB, OMDb, AniDB/AniList, MusicBrainz, … (free APIs, keys via settings) |
-| `mediasort-infra`     | Local file system, system clock, `ffprobe` media inspector, music tags (lofty), settings (TOML) |
+| `mediasort-infra`     | Local file system, system clock, `ffprobe` media inspector, music tags (lofty), shell script runner, settings (TOML) |
 | `mediasort-bootstrap` | Composition root shared by CLI and web: builds `RenameService` from settings + overrides |
 | `mediasort-web`       | `mediasort serve`: axum JSON API (thin handlers over the use cases) + embedded HTML/JS/CSS front end; watcher on a background thread with an activity log |
 | `mediasort-cli`       | `mediasort rename|watch|serve|preview|check|config|shell` (`shell`: Explorer context menu in `HKCU\Software\Classes`) |
