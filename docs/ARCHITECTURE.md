@@ -33,7 +33,7 @@ Dependencies always point **inwards**:
 `domain`, `format` and `parser` never do I/O. That keeps them fully unit-testable and fast.
 
 The **ports** (traits the use cases depend on) live in `mediasort-application::ports`:
-`FileSystem`, `ReleaseParser`, `MediaInspector`, `EpisodeResolver`, `MovieResolver`. Use cases receive them as
+`FileSystem`, `Clock`, `ReleaseParser`, `MediaInspector`, `EpisodeResolver`, `MovieResolver`. Use cases receive them as
 `Arc<dyn Port>` in their constructor; tests inject in-memory fakes (`application::testing`).
 
 Adapters may have ports of their own: the providers talk HTTP only through
@@ -43,6 +43,11 @@ The CLI picks them when `tmdb.api_key` is set, otherwise the offline `ParsedName
 
 `RenameService` identifies each file (episode → series format, movie → movie format, else skipped)
 and renders it with `episode_bindings` or `movie_bindings`; both reuse the media and file binding sources.
+
+`WatchService` (application) wraps `RenameService`: each `tick` lists the watched folders, keeps
+files whose `FileStat` (size, mtime) changed as pending, and renames those that stayed unchanged for
+the settle time (time from the `Clock` port, so tests use a manual clock). The CLI `watch` command
+only loops `tick` + sleep and prints the events.
 
 Settings (`infra::settings`, TOML) are read by the composition root only; use cases get plain values.
 

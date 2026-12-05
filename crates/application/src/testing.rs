@@ -7,13 +7,14 @@ use std::sync::Mutex;
 
 use mediasort_domain::{MediaInfo, ReleaseInfo};
 
-use crate::ports::{FileSystem, MediaInspector, PortError, ReleaseParser};
+use crate::ports::{Clock, FileStat, FileSystem, MediaInspector, PortError, ReleaseParser};
 
 /// A file system that lives in memory. Folders exist implicitly through their files.
 #[derive(Debug, Default)]
 pub struct InMemoryFileSystem {
     files: Mutex<BTreeSet<PathBuf>>,
     dirs: Mutex<BTreeSet<PathBuf>>,
+    sizes: Mutex<HashMap<PathBuf, u64>>,
     /// Paths whose move/copy/link fails.
     pub failing: Mutex<BTreeSet<PathBuf>>,
 }
@@ -30,6 +31,16 @@ impl InMemoryFileSystem {
 
     pub fn files(&self) -> Vec<PathBuf> {
         self.files.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Adds or grows a file (simulates a download in progress).
+    pub fn set_size(&self, path: &str, size: u64) {
+        self.files.lock().unwrap().insert(PathBuf::from(path));
+        self.sizes.lock().unwrap().insert(PathBuf::from(path), size);
+    }
+
+    pub fn remove(&self, path: &str) {
+        self.files.lock().unwrap().remove(Path::new(path));
     }
 
     pub fn fail_on(&self, path: &str) {
@@ -76,6 +87,20 @@ impl FileSystem for InMemoryFileSystem {
 
     fn exists(&self, path: &Path) -> bool {
         self.files.lock().unwrap().contains(path) || self.is_dir(path)
+    }
+
+    fn stat(&self, path: &Path) -> io::Result<FileStat> {
+        if !self.files.lock().unwrap().contains(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                path.display().to_string(),
+            ));
+        }
+        let size = self.sizes.lock().unwrap().get(path).copied().unwrap_or(0);
+        Ok(FileStat {
+            size,
+            modified: None,
+        })
     }
 
     fn list_files(&self, dir: &Path, recursive: bool) -> io::Result<Vec<PathBuf>> {
@@ -140,6 +165,30 @@ impl MediaInspector for StubInspector {
             .get(path)
             .cloned()
             .ok_or_else(|| PortError(format!("cannot read {}", path.display())))
+    }
+}
+
+/// A clock that only moves when told to.
+#[derive(Debug)]
+pub struct ManualClock(Mutex<std::time::SystemTime>);
+
+impl Default for ManualClock {
+    fn default() -> Self {
+        Self(Mutex::new(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000),
+        ))
+    }
+}
+
+impl ManualClock {
+    pub fn advance(&self, seconds: u64) {
+        *self.0.lock().unwrap() += std::time::Duration::from_secs(seconds);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> std::time::SystemTime {
+        *self.0.lock().unwrap()
     }
 }
 

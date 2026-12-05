@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use mediasort_domain::{Episode, MediaInfo, Movie, ReleaseInfo};
 use thiserror::Error;
@@ -11,10 +12,23 @@ use thiserror::Error;
 #[error("{0}")]
 pub struct PortError(pub String);
 
+/// Size and modification time of a file (used to detect files that are still being written).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStat {
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+/// Current time (a port, so tests can control it).
+pub trait Clock: Send + Sync {
+    fn now(&self) -> SystemTime;
+}
+
 /// Access to files and folders.
 pub trait FileSystem: Send + Sync {
     fn is_dir(&self, path: &Path) -> bool;
     fn exists(&self, path: &Path) -> bool;
+    fn stat(&self, path: &Path) -> io::Result<FileStat>;
     /// Files in `dir` (sorted); with `recursive` also in all subfolders.
     fn list_files(&self, dir: &Path, recursive: bool) -> io::Result<Vec<PathBuf>>;
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;

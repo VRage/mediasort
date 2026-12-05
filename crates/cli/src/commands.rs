@@ -47,6 +47,8 @@ pub enum Command {
     Check(FormatSource),
     /// Rename media files (test mode by default: nothing is changed)
     Rename(crate::rename_cmd::RenameArgs),
+    /// Watch folders and rename new files once they are complete (runs until stopped)
+    Watch(crate::watch_cmd::WatchArgs),
     /// Show or edit the settings (API keys, languages, default format, ffprobe path)
     #[command(subcommand)]
     Config(crate::config_cmd::ConfigCommand),
@@ -277,6 +279,10 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<()> {
         Command::Rename(args) => {
             let settings = mediasort_infra::settings::load(&config_path)?;
             crate::rename_cmd::run(&args, &settings, out)?
+        }
+        Command::Watch(args) => {
+            let settings = mediasort_infra::settings::load(&config_path)?;
+            crate::watch_cmd::run(&args, &settings, out)?
         }
         Command::Check(source) => {
             let format = source.load()?;

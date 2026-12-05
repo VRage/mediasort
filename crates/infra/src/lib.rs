@@ -8,5 +8,5 @@ pub mod settings;
 pub use ffprobe::{
     CommandOutput, CommandRunner, FfprobeInspector, SystemCommandRunner, parse_ffprobe_json,
 };
-pub use local_fs::LocalFileSystem;
+pub use local_fs::{LocalFileSystem, SystemClock};
 pub use release_parser::ReleaseNameParser;

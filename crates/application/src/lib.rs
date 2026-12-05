@@ -8,6 +8,7 @@ pub mod ports;
 pub mod preview;
 pub mod rename;
 pub mod resolver;
+pub mod watch;
 
 #[cfg(test)]
 pub(crate) mod testing;

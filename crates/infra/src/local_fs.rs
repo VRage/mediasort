@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use mediasort_application::ports::FileSystem;
+use mediasort_application::ports::{Clock, FileStat, FileSystem};
 
 /// [`FileSystem`] port on the local disk (also network shares / UNC paths).
 #[derive(Debug, Clone, Copy, Default)]
@@ -31,6 +31,14 @@ impl FileSystem for LocalFileSystem {
 
     fn exists(&self, path: &Path) -> bool {
         path.try_exists().unwrap_or(false)
+    }
+
+    fn stat(&self, path: &Path) -> io::Result<FileStat> {
+        let meta = fs::metadata(path)?;
+        Ok(FileStat {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        })
     }
 
     fn list_files(&self, dir: &Path, recursive: bool) -> io::Result<Vec<PathBuf>> {
@@ -67,9 +75,29 @@ impl FileSystem for LocalFileSystem {
     }
 }
 
+/// [`Clock`] port on the system time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> std::time::SystemTime {
+        std::time::SystemTime::now()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stat_and_clock() {
+        let dir = setup();
+        let stat = LocalFileSystem.stat(&dir.path().join("a.mkv")).unwrap();
+        assert_eq!(stat.size, 1);
+        assert!(stat.modified.is_some());
+        assert!(LocalFileSystem.stat(&dir.path().join("none")).is_err());
+        assert!(SystemClock.now() > std::time::UNIX_EPOCH);
+    }
 
     fn setup() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

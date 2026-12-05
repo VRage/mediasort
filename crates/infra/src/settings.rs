@@ -22,6 +22,7 @@ pub struct Settings {
     pub formats: Formats,
     pub tmdb: Tmdb,
     pub ffprobe: Ffprobe,
+    pub watch: Watch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +45,29 @@ pub struct Formats {
 #[serde(default)]
 pub struct Tmdb {
     pub api_key: String,
+}
+
+/// `mediasort watch` without arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Watch {
+    pub folders: Vec<String>,
+    pub action: String,
+    /// Seconds between two checks.
+    pub interval: u64,
+    /// Seconds a file must stay unchanged before it is renamed.
+    pub settle: u64,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            folders: Vec::new(),
+            action: "move".into(),
+            interval: 30,
+            settle: 60,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +170,16 @@ api_key = ""
 [ffprobe]
 # ffprobe executable (part of FFmpeg) used to read media info
 path = "ffprobe"
+
+[watch]
+# Folders checked by `mediasort watch` (without arguments), e.g. ['D:\Downloads']
+folders = []
+# move, copy, hardlink or test
+action = "move"
+# Seconds between two checks
+interval = 30
+# Seconds a file must stay unchanged (download finished) before it is renamed
+settle = 60
 "#;
 
 /// Resolves the config file location from environment variables.
@@ -211,6 +245,10 @@ pub const KEYS: &[&str] = &[
     "formats.movie",
     "tmdb.api_key",
     "ffprobe.path",
+    "watch.folders",
+    "watch.action",
+    "watch.interval",
+    "watch.settle",
 ];
 
 /// Changes one setting, keeping comments and formatting of the file.
@@ -252,6 +290,36 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
                 array.push(l.iso2());
             }
             value(array)
+        }
+        "watch.folders" => {
+            let mut array = Array::new();
+            for folder in new_value
+                .split(',')
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+            {
+                array.push(folder);
+            }
+            value(array)
+        }
+        "watch.action" => {
+            new_value
+                .parse::<mediasort_application::rename::RenameAction>()
+                .map_err(SettingsError)?;
+            value(new_value.trim().to_ascii_lowercase())
+        }
+        "watch.interval" | "watch.settle" => {
+            let seconds: i64 = new_value
+                .trim()
+                .parse()
+                .ok()
+                .filter(|s| *s >= 0)
+                .ok_or_else(|| {
+                    SettingsError(format!(
+                        "{key} must be a number of seconds, got '{new_value}'"
+                    ))
+                })?;
+            value(seconds)
         }
         _ => value(new_value.trim()),
     };
@@ -417,6 +485,44 @@ mod tests {
                 .0
                 .contains("unknown language")
         );
+    }
+
+    #[test]
+    fn watch_settings() {
+        let s = Settings::default();
+        assert_eq!(
+            s.watch,
+            Watch {
+                folders: vec![],
+                action: "move".into(),
+                interval: 30,
+                settle: 60
+            }
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        init(&path, false).unwrap();
+        set(&path, "watch.folders", r"D:\Downloads, \NAS\in").unwrap();
+        set(&path, "watch.action", "Copy").unwrap();
+        set(&path, "watch.interval", "10").unwrap();
+        set(&path, "watch.settle", "0").unwrap();
+        let w = load(&path).unwrap().watch;
+        assert_eq!(w.folders, vec![r"D:\Downloads", r"\NAS\in"]);
+        assert_eq!(w.action, "copy");
+        assert_eq!((w.interval, w.settle), (10, 0));
+        assert!(
+            set(&path, "watch.action", "delete")
+                .unwrap_err()
+                .0
+                .contains("unknown action")
+        );
+        assert!(
+            set(&path, "watch.interval", "-1")
+                .unwrap_err()
+                .0
+                .contains("number of seconds")
+        );
+        assert!(set(&path, "watch.settle", "soon").is_err());
     }
 
     #[test]

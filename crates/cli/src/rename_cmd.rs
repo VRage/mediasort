@@ -1,4 +1,5 @@
 //! `mediasort rename`: composes the real adapters and runs the rename use case.
+//! The composition (formats, resolvers, inspector) is shared with `mediasort watch`.
 
 use std::io::Write;
 use std::path::{MAIN_SEPARATOR, PathBuf};
@@ -20,12 +21,9 @@ use mediasort_providers::tmdb_movie::TmdbMovieResolver;
 
 use crate::commands::{FormatSource, describe, read_format};
 
+/// Options shared by `rename` and `watch`.
 #[derive(Args, Debug)]
-pub struct RenameArgs {
-    /// Files or folders (folders are searched recursively)
-    #[arg(required = true)]
-    pub inputs: Vec<PathBuf>,
-
+pub struct ProcessArgs {
     #[command(flatten)]
     pub source: FormatSource,
 
@@ -36,10 +34,6 @@ pub struct RenameArgs {
     /// Read the movie format from a file
     #[arg(short = 'M', long, value_name = "FILE")]
     pub movie_format_file: Option<PathBuf>,
-
-    /// test (only show), move, copy or hardlink
-    #[arg(long, default_value = "test", value_parser = parse_action)]
-    pub action: RenameAction,
 
     /// ffprobe executable used to read media info (default: ffprobe.path from the settings)
     #[arg(long)]
@@ -62,7 +56,21 @@ pub struct RenameArgs {
     pub separator: Option<char>,
 }
 
-fn parse_action(value: &str) -> Result<RenameAction, String> {
+#[derive(Args, Debug)]
+pub struct RenameArgs {
+    /// Files or folders (folders are searched recursively)
+    #[arg(required = true)]
+    pub inputs: Vec<PathBuf>,
+
+    #[command(flatten)]
+    pub process: ProcessArgs,
+
+    /// test (only show), move, copy or hardlink
+    #[arg(long, default_value = "test", value_parser = parse_action)]
+    pub action: RenameAction,
+}
+
+pub(crate) fn parse_action(value: &str) -> Result<RenameAction, String> {
     value.parse()
 }
 
@@ -75,46 +83,23 @@ fn label(action: RenameAction) -> &'static str {
     }
 }
 
-struct Resolvers {
-    episodes: Arc<dyn EpisodeResolver>,
-    movies: Arc<dyn MovieResolver>,
-    note: Option<&'static str>,
-}
+const OFFLINE_NOTE: &str = "Offline: no TMDb API key set, titles and translations stay empty (mediasort config set tmdb.api_key <KEY>).";
 
-/// TMDb when an API key is configured (and not `--offline`), else the file name only.
-fn resolvers(args: &RenameArgs, settings: &Settings) -> Resolvers {
-    if !args.offline && settings.has_tmdb_key() {
-        let client = TmdbClient::new(
-            Arc::new(UreqHttpClient::new()),
-            settings.tmdb.api_key.clone(),
-        );
-        return Resolvers {
-            episodes: Arc::new(TmdbEpisodeResolver::new(
-                client.clone(),
-                settings.language(),
-                settings.localize(),
-            )),
-            movies: Arc::new(TmdbMovieResolver::new(
-                client,
-                settings.language(),
-                settings.localize(),
-            )),
-            note: None,
-        };
-    }
-    Resolvers {
-        episodes: Arc::new(ParsedNameResolver),
-        movies: Arc::new(ParsedNameResolver),
-        note: (!args.offline).then_some(OFFLINE_NOTE),
-    }
+/// Everything needed to plan renames, composed from arguments and settings.
+pub(crate) struct Setup {
+    pub service: RenameService,
+    pub formats: Formats,
+    pub options: RenderOptions,
+    /// Shown once when running offline without being asked to.
+    pub note: Option<&'static str>,
 }
 
 fn parse_format(source: &str) -> Result<Format> {
     Format::parse(source).map_err(|e| anyhow!(describe(source, &e)))
 }
 
-/// Formats from the command line, falling back to the settings.
-fn formats(args: &RenameArgs, settings: &Settings) -> Result<Formats> {
+/// Composition root of the rename use case: real adapters, TMDb or offline resolvers.
+pub(crate) fn compose(args: &ProcessArgs, settings: &Settings) -> Result<Setup> {
     let series = read_format(
         args.source.format.as_ref(),
         args.source.format_file.as_ref(),
@@ -122,21 +107,34 @@ fn formats(args: &RenameArgs, settings: &Settings) -> Result<Formats> {
     .unwrap_or_else(|| settings.formats.series.clone());
     let movie = read_format(args.movie_format.as_ref(), args.movie_format_file.as_ref())?
         .unwrap_or_else(|| settings.formats.movie.clone());
-    Ok(Formats::new(
-        Some(parse_format(&series)?),
-        Some(parse_format(&movie)?),
-    ))
-}
+    let formats = Formats::new(Some(parse_format(&series)?), Some(parse_format(&movie)?));
 
-const OFFLINE_NOTE: &str = "Offline: no TMDb API key set, titles and translations stay empty (mediasort config set tmdb.api_key <KEY>).";
-
-pub fn run(args: &RenameArgs, settings: &Settings, out: &mut dyn Write) -> Result<()> {
-    let formats = formats(args, settings)?;
-    let Resolvers {
-        episodes,
-        movies,
-        note,
-    } = resolvers(args, settings);
+    let (episodes, movies, note): (Arc<dyn EpisodeResolver>, Arc<dyn MovieResolver>, _) =
+        if !args.offline && settings.has_tmdb_key() {
+            let client = TmdbClient::new(
+                Arc::new(UreqHttpClient::new()),
+                settings.tmdb.api_key.clone(),
+            );
+            (
+                Arc::new(TmdbEpisodeResolver::new(
+                    client.clone(),
+                    settings.language(),
+                    settings.localize(),
+                )),
+                Arc::new(TmdbMovieResolver::new(
+                    client,
+                    settings.language(),
+                    settings.localize(),
+                )),
+                None,
+            )
+        } else {
+            (
+                Arc::new(ParsedNameResolver),
+                Arc::new(ParsedNameResolver),
+                (!args.offline).then_some(OFFLINE_NOTE),
+            )
+        };
     let mut service = RenameService::new(
         Arc::new(LocalFileSystem),
         Arc::new(ReleaseNameParser),
@@ -153,60 +151,38 @@ pub fn run(args: &RenameArgs, settings: &Settings, out: &mut dyn Write) -> Resul
     let options = RenderOptions {
         separator: args.separator.unwrap_or(MAIN_SEPARATOR),
     };
-    let plan = service.plan(&args.inputs, &formats, &options);
+    Ok(Setup {
+        service,
+        formats,
+        options,
+        note,
+    })
+}
+
+pub fn run(args: &RenameArgs, settings: &Settings, out: &mut dyn Write) -> Result<()> {
+    let setup = compose(&args.process, settings)?;
+    let plan = setup
+        .service
+        .plan(&args.inputs, &setup.formats, &setup.options);
     if plan.is_empty() {
         writeln!(out, "No media files found.")?;
         return Ok(());
     }
-    if let Some(note) = note {
+    if let Some(note) = setup.note {
         writeln!(out, "{note}")?;
     }
-    let results = service.execute(&plan, args.action);
-    report(out, &plan, &results, args)
-}
-
-fn report(
-    out: &mut dyn Write,
-    plan: &[PlanItem],
-    results: &[ExecResult],
-    args: &RenameArgs,
-) -> Result<()> {
-    let (mut renamed, mut skipped, mut failed) = (0, 0, 0);
-    for (item, result) in plan.iter().zip(results) {
-        match result {
-            ExecResult::Planned { source, target } | ExecResult::Done { source, target } => {
-                renamed += 1;
-                writeln!(out, "[{}] {}", label(args.action), source.display())?;
-                writeln!(out, "    -> {}", target.display())?;
-            }
-            ExecResult::Skipped { source, reason } => {
-                skipped += 1;
-                writeln!(out, "[SKIP] {}: {reason}", source.display())?;
-            }
-            ExecResult::Failed {
-                source,
-                target,
-                error,
-            } => {
-                failed += 1;
-                writeln!(
-                    out,
-                    "[FAIL] {} -> {}: {error}",
-                    source.display(),
-                    target.display()
-                )?;
-            }
-        }
-        for warning in &item.warnings {
-            writeln!(out, "    ! {warning}")?;
-        }
-        if args.explain {
-            if let PlanOutcome::Rename { failures, .. } = &item.outcome {
-                for failure in failures {
-                    writeln!(out, "    empty {{{}}}: {}", failure.source, failure.error)?;
-                }
-            }
-        }
+    let results = setup.service.execute(&plan, args.action);
+    let mut counts = Counts::default();
+    for (item, result) in plan.iter().zip(&results) {
+        write_item(
+            out,
+            "",
+            item,
+            result,
+            args.action,
+            args.process.explain,
+            &mut counts,
+        )?;
     }
     let verb = if args.action == RenameAction::Test {
         "to rename"
@@ -214,12 +190,70 @@ fn report(
         "renamed"
     };
     writeln!(out)?;
-    writeln!(out, "{renamed} {verb}, {skipped} skipped, {failed} failed")?;
-    if args.action == RenameAction::Test && renamed > 0 {
+    writeln!(
+        out,
+        "{} {verb}, {} skipped, {} failed",
+        counts.renamed, counts.skipped, counts.failed
+    )?;
+    if args.action == RenameAction::Test && counts.renamed > 0 {
         writeln!(
             out,
             "Test mode: nothing was changed. Use --action move|copy|hardlink to apply."
         )?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub renamed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+/// Prints one planned/executed file; `prefix` goes before the first line (e.g. a time stamp).
+pub(crate) fn write_item(
+    out: &mut dyn Write,
+    prefix: &str,
+    item: &PlanItem,
+    result: &ExecResult,
+    action: RenameAction,
+    explain: bool,
+    counts: &mut Counts,
+) -> Result<()> {
+    match result {
+        ExecResult::Planned { source, target } | ExecResult::Done { source, target } => {
+            counts.renamed += 1;
+            writeln!(out, "{prefix}[{}] {}", label(action), source.display())?;
+            writeln!(out, "    -> {}", target.display())?;
+        }
+        ExecResult::Skipped { source, reason } => {
+            counts.skipped += 1;
+            writeln!(out, "{prefix}[SKIP] {}: {reason}", source.display())?;
+        }
+        ExecResult::Failed {
+            source,
+            target,
+            error,
+        } => {
+            counts.failed += 1;
+            writeln!(
+                out,
+                "{prefix}[FAIL] {} -> {}: {error}",
+                source.display(),
+                target.display()
+            )?;
+        }
+    }
+    for warning in &item.warnings {
+        writeln!(out, "    ! {warning}")?;
+    }
+    if explain {
+        if let PlanOutcome::Rename { failures, .. } = &item.outcome {
+            for failure in failures {
+                writeln!(out, "    empty {{{}}}: {}", failure.source, failure.error)?;
+            }
+        }
     }
     Ok(())
 }

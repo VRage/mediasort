@@ -64,6 +64,10 @@ elease\mediasort.exe config show          # effective settings, API key masked
 | `formats.movie` | `{n} ({y})/{n} ({y}){" CD"+pi}` | movie format, used when `rename` gets no `-m`/`-M` |
 | `tmdb.api_key` | empty | TMDb v3 API key or v4 read access token |
 | `ffprobe.path` | `ffprobe` | ffprobe executable |
+| `watch.folders` | `[]` | folders for `watch` without arguments |
+| `watch.action` | `move` | what `watch` does: `move`, `copy`, `hardlink` or `test` |
+| `watch.interval` | `30` | seconds between two checks |
+| `watch.settle` | `60` | seconds a file must stay unchanged (download finished) before it is renamed |
 
 **TMDb key:** create a free account on themoviedb.org, then *Settings → API* and request a key.
 Put it into the file with an editor (or `config set tmdb.api_key <KEY>` – note that this ends up in
@@ -89,6 +93,31 @@ settings are used. Movie bindings: `n y ny id tmdbid imdbid collection localize.
 media and file bindings (`vf hdr ac audioLanguages pi lang` …).
 Options: `--explain` (list empty blocks), `--no-media-info`, `--ffprobe PATH`, `--offline` (no TMDb).
 Existing target files are never overwritten.
+
+## Watch folders
+
+`watch` runs until stopped (Ctrl+C) and renames new files in the background:
+
+```powershell
+.	argetelease\mediasort.exe watch D:\Downloads --action move
+```
+
+Every `interval` seconds the folders are checked. A file is renamed once its size and modification
+time stayed the same for `settle` seconds, so downloads in progress are left alone; a video waits for
+its subtitles and vice versa. Each file is handled once (unless it is replaced). Polling is used
+instead of file system events because it works the same on local disks, SMB/NFS shares (QNAP)
+and Docker volumes.
+
+Without folder arguments `watch.folders` from the settings is used, so a service only needs
+`mediasort watch`. Set it up with:
+
+```powershell
+.	argetelease\mediasort.exe config set watch.folders "D:\Downloads,E:\Torrents"
+```
+
+Options: the same as `rename` (`-f/-F`, `-m/-M`, `--offline`, `--no-media-info`, `--explain`) plus
+`--action`, `--interval SECONDS`, `--settle SECONDS` and `--once` (check once and exit, no settle wait –
+for scheduled tasks when no downloads are running).
 
 **Windows PowerShell 5.1:** double quotes inside an argument are stripped when calling programs.
 For formats containing `"` use a file (`-F my.format`) or single quotes inside the expression (`{'_'+vf}`).
