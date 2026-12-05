@@ -167,6 +167,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/format/check", post(api::check))
         .route("/api/format/preview", post(api::preview))
         .route("/api/plan", post(api::plan))
+        .route("/api/candidates", get(api::candidates))
         .route("/api/apply", post(api::apply))
         .route("/api/apply/start", post(api::apply_start))
         .route("/api/apply/{job}", get(api::apply_progress))
@@ -480,6 +481,11 @@ mod tests {
                 .ends_with("Dark S01E02.mkv")
         );
         assert_eq!(items[1]["status"], "skip");
+        assert_eq!(items[0]["matched"]["kind"], "series");
+        assert_eq!(items[0]["matched"]["title"], "Dark");
+        assert_eq!(items[0]["matched"]["query"], "Dark");
+        assert_eq!(items[0]["matched"]["id"], Value::Null, "offline: no id");
+        assert_eq!(items[1]["matched"], Value::Null);
         let id = plan["id"].as_u64().unwrap();
 
         let movies_only =
@@ -758,6 +764,44 @@ mod tests {
             call(&f.app, Method::POST, "/api/apply", Some(req)).await.0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    async fn picking_matches_needs_a_key_and_a_known_kind() {
+        let f = fixture();
+        let req = json!({ "inputs": [f.dir.path().display().to_string()],
+            "matches": [{ "kind": "books", "query": "Dark", "id": 1 }] });
+        let (code, err) = call(&f.app, Method::POST, "/api/plan", Some(req)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(
+            err["error"].as_str().unwrap().contains("unknown kind"),
+            "{err}"
+        );
+        let req = json!({ "inputs": [f.dir.path().display().to_string()], "offline": true,
+            "matches": [{ "kind": "Series", "query": "Dark", "id": 70523 }] });
+        let (code, plan) = call(&f.app, Method::POST, "/api/plan", Some(req)).await;
+        assert_eq!(code, StatusCode::OK, "{plan}");
+
+        let (code, err) = call(
+            &f.app,
+            Method::GET,
+            "/api/candidates?kind=series&query=Dark",
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(
+            err["error"].as_str().unwrap().contains("TMDb API key"),
+            "{err}"
+        );
+        let (code, _) = call(
+            &f.app,
+            Method::GET,
+            "/api/candidates?kind=movie&query=%20",
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

@@ -168,6 +168,8 @@ const Browser = {
 // ---------- rename ----------
 const Rename = {
   planId: null,
+  /** Matches picked by the user: "kind|query" → { kind, query, id }. */
+  matches: {},
 
   paths() {
     return $("#rename-input").value.split(/\r?\n/).map(p => p.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
@@ -188,7 +190,8 @@ const Rename = {
     const btn = $("#rename-preview");
     btn.disabled = true; btn.textContent = "Looking up…";
     try {
-      const plan = await api("POST", "/api/plan", { inputs, kind: $("#rename-kind").value, offline: $("#rename-offline").checked });
+      const plan = await api("POST", "/api/plan", { inputs, kind: $("#rename-kind").value, offline: $("#rename-offline").checked,
+        matches: Object.values(this.matches) });
       this.planId = plan.id;
       this.render(plan);
     } catch (e) { notify(e.message); }
@@ -254,6 +257,7 @@ const Rename = {
       const summary = h("summary", {}, groupPick,
         ...this.colored(this.tokens(dir.replace(/[\\/]+$/, "")), 0, false),
         h("span", { class: "count" }, `${files} file(s)` + (items.length > files ? `, ${items.length - files} other` : "")),
+        this.matchChips(items),
         baseText ? h("span", { class: "to" }, ...this.colored(this.tokens(baseText.replace(/[\\/]+$/, "")), 0, false)) : null);
       const rows = items.map(item => {
         const [, name] = splitPath(item.source);
@@ -284,6 +288,27 @@ const Rename = {
     }
     $("#rename-groups").replaceChildren(...sections);
     this.updateSelection();
+  },
+
+  /** One chip per series/movie a folder was matched with; a click picks another match. */
+  matchChips(items) {
+    const seen = new Map();
+    for (const item of items) {
+      const m = item.matched;
+      if (m && !item.extra && !seen.has(`${m.kind}|${m.query.toLowerCase()}`)) seen.set(`${m.kind}|${m.query.toLowerCase()}`, m);
+    }
+    if (!seen.size) return null;
+    const chip = m => {
+      const found = m.title !== "";
+      const label = found ? `${m.title}${m.year ? ` (${m.year})` : ""}` : `${m.query}${m.query_year ? ` (${m.query_year})` : ""}: no match`;
+      const tip = found
+        ? (m.id ? `TMDb ${m.id} – click to pick another match` : "Offline match – click to search TMDb")
+        : "Nothing found – click to search";
+      return h("button", { type: "button", class: "match-chip" + (found ? "" : " missing"), title: tip,
+        onclick: e => { e.preventDefault(); e.stopPropagation(); Match.open(m); } },
+        h("span", { class: "kind" }, m.kind === "movie" ? "Movie" : "Series"), label, h("span", { class: "edit" }, "✎"));
+    };
+    return h("span", { class: "match-chips" }, ...[...seen.values()].map(chip));
   },
 
   /** Ticks or unticks all selectable rows of a folder group. */
@@ -411,6 +436,61 @@ function fmtBytes(n) {
   return `${n.toFixed(i && n < 10 ? 1 : 0)} ${units[i]}`;
 }
 $("#rename-preview").addEventListener("click", () => Rename.preview());
+
+// ---- picking another match (TMDb) ----
+
+const Match = {
+  current: null,
+
+  open(m) {
+    this.current = m;
+    $("#match-title").textContent = `${m.kind === "movie" ? "Movie" : "Series"} for “${m.query}”`;
+    $("#match-query").value = m.query;
+    $("#match-year").value = m.query_year ?? "";
+    $("#match-id").value = "";
+    $("#match-list").replaceChildren();
+    $("#match-info").textContent = "";
+    $("#match-dialog").showModal();
+    this.search();
+  },
+
+  async search() {
+    const m = this.current;
+    const query = $("#match-query").value.trim();
+    if (!query) return;
+    const year = $("#match-year").value.trim();
+    const info = $("#match-info");
+    info.textContent = "Searching…";
+    $("#match-list").replaceChildren();
+    try {
+      const list = await api("GET", `/api/candidates?kind=${m.kind}&query=${encodeURIComponent(query)}${year ? `&year=${year}` : ""}`);
+      info.textContent = list.length ? "" : "Nothing found.";
+      $("#match-list").replaceChildren(...list.map(c => h("li", {
+          class: c.id === m.id ? "current" : "", title: `TMDb ${c.id}`, onclick: () => this.pick(c.id) },
+        h("strong", {}, c.title || c.original_title), c.year ? ` (${c.year})` : "",
+        c.original_title && c.original_title !== c.title ? h("span", { class: "muted" }, ` · ${c.original_title}`) : null,
+        h("span", { class: "muted id" }, `TMDb ${c.id}`),
+        c.overview ? h("div", { class: "overview muted small" }, c.overview) : null)));
+    } catch (e) { info.textContent = e.message; }
+  },
+
+  pick(id) {
+    const m = this.current;
+    if (!Number.isInteger(id) || id <= 0) { $("#match-info").textContent = "Enter a TMDb ID."; return; }
+    Rename.matches[`${m.kind}|${m.query.toLowerCase()}`] = { kind: m.kind, query: m.query, id };
+    $("#match-dialog").close();
+    Rename.preview();
+  },
+};
+
+$("#match-search").addEventListener("click", () => Match.search());
+for (const id of ["#match-query", "#match-year"]) {
+  $(id).addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); Match.search(); } });
+}
+$("#match-use-id").addEventListener("click", () => Match.pick(Number($("#match-id").value)));
+$("#match-id").addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); Match.pick(Number($("#match-id").value)); }
+});
 $("#rename-input").addEventListener("keydown", e => { if (e.key === "Enter" && e.ctrlKey) Rename.preview(); });
 $("#rename-clear").addEventListener("click", () => { Rename.add([], true); $("#rename-result").classList.add("hidden"); });
 $("#rename-apply").addEventListener("click", () => Rename.apply());

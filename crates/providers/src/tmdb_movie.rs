@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use mediasort_application::ports::{MovieResolver, PortError};
+use mediasort_application::ports::{Candidate, MovieResolver, PortError};
 use mediasort_domain::{ExternalIds, Language, Movie, ReleaseInfo};
 use serde::Deserialize;
 
@@ -18,6 +18,8 @@ pub struct MovieSearchResult {
     pub original_title: String,
     #[serde(default)]
     pub release_date: Option<String>,
+    #[serde(default)]
+    pub overview: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +86,7 @@ pub struct TmdbMovieResolver {
     language: Language,
     localize: Vec<Language>,
     cache: Mutex<MovieCache>,
+    by_id: Mutex<HashMap<u64, Option<Movie>>>,
 }
 
 impl TmdbMovieResolver {
@@ -94,15 +97,21 @@ impl TmdbMovieResolver {
             language,
             localize,
             cache: Mutex::new(HashMap::new()),
+            by_id: Mutex::new(HashMap::new()),
         }
     }
 
-    fn lookup(&self, title: &str, year: Option<i32>) -> Result<Option<Movie>, PortError> {
-        let mut results = self.client.search_movie(title, year, self.language)?;
+    fn search(&self, title: &str, year: Option<i32>) -> Result<Vec<MovieSearchResult>, PortError> {
+        let results = self.client.search_movie(title, year, self.language)?;
         if results.is_empty() && year.is_some() {
             // Release years in file names are sometimes off by one; try without.
-            results = self.client.search_movie(title, None, self.language)?;
+            return self.client.search_movie(title, None, self.language);
         }
+        Ok(results)
+    }
+
+    fn lookup(&self, title: &str, year: Option<i32>) -> Result<Option<Movie>, PortError> {
+        let results = self.search(title, year)?;
         let wanted = title.to_lowercase();
         let year_matches =
             |r: &&MovieSearchResult| year.is_none() || year_of(r.release_date.as_deref()) == year;
@@ -117,18 +126,23 @@ impl TmdbMovieResolver {
         else {
             return Ok(None);
         };
-        let Some(details) = self.client.movie_details(best.id, self.language)? else {
+        self.load(best.id, Some(best))
+    }
+
+    /// Loads the movie with this id; `hint` is its search result, if any.
+    fn load(&self, id: u64, hint: Option<&MovieSearchResult>) -> Result<Option<Movie>, PortError> {
+        let Some(details) = self.client.movie_details(id, self.language)? else {
             return Ok(None);
         };
 
         let name = if details.title.trim().is_empty() {
-            best.title.trim()
+            hint.map(|h| h.title.trim()).unwrap_or_default()
         } else {
             details.title.trim()
         };
         let mut movie = Movie::new(name);
-        movie.year =
-            year_of(details.release_date.as_deref()).or(year_of(best.release_date.as_deref()));
+        movie.year = year_of(details.release_date.as_deref())
+            .or(hint.and_then(|h| year_of(h.release_date.as_deref())));
         movie.ids = ExternalIds {
             tmdb: Some(details.id),
             imdb: details.imdb_id.filter(|i| !i.is_empty()),
@@ -166,6 +180,40 @@ impl MovieResolver for TmdbMovieResolver {
             .expect("cache lock")
             .insert(key, found.clone());
         Ok(found)
+    }
+
+    fn resolve_movie_id(
+        &self,
+        id: u64,
+        _release: &ReleaseInfo,
+    ) -> Result<Option<Movie>, PortError> {
+        if let Some(hit) = self.by_id.lock().expect("cache lock").get(&id) {
+            return Ok(hit.clone());
+        }
+        let found = self.load(id, None)?;
+        self.by_id
+            .lock()
+            .expect("cache lock")
+            .insert(id, found.clone());
+        Ok(found)
+    }
+
+    fn movie_candidates(
+        &self,
+        query: &str,
+        year: Option<i32>,
+    ) -> Result<Vec<Candidate>, PortError> {
+        Ok(self
+            .search(query.trim(), year)?
+            .into_iter()
+            .map(|r| Candidate {
+                id: r.id,
+                year: year_of(r.release_date.as_deref()),
+                title: r.title,
+                original_title: r.original_title,
+                overview: r.overview,
+            })
+            .collect())
     }
 }
 
@@ -209,6 +257,25 @@ mod tests {
             video_format: Some("1080p".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_picked_movie_is_loaded_by_id_and_candidates_are_listed() {
+        let http = Arc::new(matrix_http());
+        let r = resolver(http.clone());
+        let m = r
+            .resolve_movie_id(603, &release("Matrix Wrong Name", Some(2020)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.name_year(), "The Matrix (1999)");
+        assert_eq!(m.collection.as_deref(), Some("The Matrix Collection"));
+        assert!(!http.requests().iter().any(|q| q.starts_with("/search")));
+
+        let found = r.movie_candidates("The Matrix", Some(1999)).unwrap();
+        assert_eq!(
+            found.iter().map(|c| (c.id, c.year)).collect::<Vec<_>>(),
+            vec![(604, Some(2003)), (603, Some(1999))]
+        );
     }
 
     #[test]

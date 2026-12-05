@@ -180,6 +180,13 @@ command = 'Invoke-RestMethod -Method Post "http://localhost:8096/Library/Refresh
 
 Whoever can open the web UI can edit and run these scripts – keep the UI on localhost or set a password.
 
+## Wrong match? Pick another one
+
+In the Rename preview every folder shows what its files were matched with – e.g. `Series Dark (2017) ✎`,
+or `Inception (2010): no match` in orange. Click it to search TMDb for the title (and year) yourself,
+or enter a TMDb ID directly (the number in `themoviedb.org/tv/70523-dark`). The preview is redone
+with that series or movie for all files with the same title. Needs a TMDb API key.
+
 ## History and undo
 
 Every move, copy and hard link – from the Rename tab, the watcher and `rename` – is saved as one

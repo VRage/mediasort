@@ -14,7 +14,7 @@ use mediasort_application::media_files::media_kind;
 use mediasort_application::postprocess::{BUILTINS, PostReport, created_files};
 use mediasort_application::preview::{check_format, preview_episode, preview_movie, preview_track};
 use mediasort_application::rename::{
-    ExecProgress, ExecResult, PlanItem, PlanOutcome, RenameAction,
+    Category, ExecProgress, ExecResult, Match, PlanItem, PlanOutcome, RenameAction, match_key,
 };
 use mediasort_application::samples::{SampleOptions, sample_episode, sample_movie, sample_track};
 use mediasort_bootstrap::{Kind, Overrides, compose, online};
@@ -299,6 +299,42 @@ pub struct PlanRequest {
     /// auto (default), series or movie
     #[serde(default)]
     kind: Option<String>,
+    /// Matches the user picked instead of the search result.
+    #[serde(default)]
+    matches: Vec<MatchPick>,
+}
+
+#[derive(Deserialize)]
+pub struct MatchPick {
+    /// series or movie
+    kind: String,
+    /// The title from the file name (`matched.query` of the item).
+    query: String,
+    /// TMDb id.
+    id: u64,
+}
+
+#[derive(Serialize)]
+pub struct MatchView {
+    kind: &'static str,
+    title: String,
+    year: Option<i32>,
+    id: Option<u64>,
+    query: String,
+    query_year: Option<i32>,
+}
+
+impl From<&Match> for MatchView {
+    fn from(m: &Match) -> Self {
+        Self {
+            kind: m.category.as_str(),
+            title: m.title.clone(),
+            year: m.year,
+            id: m.id,
+            query: m.query.clone(),
+            query_year: m.query_year,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -312,6 +348,8 @@ pub struct ItemView {
     empty_blocks: Vec<BlockView>,
     /// Other file (cover, nfo …): not ticked by default.
     extra: bool,
+    /// The series or movie the file was matched with.
+    matched: Option<MatchView>,
 }
 
 #[derive(Serialize)]
@@ -353,7 +391,14 @@ pub async fn plan(
         kind,
         ..Default::default()
     };
-    let setup = compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let mut matches = HashMap::new();
+    for pick in &req.matches {
+        let category: Category = pick.kind.parse().map_err(ApiError::bad_request)?;
+        matches.insert((category, match_key(&pick.query)), pick.id);
+    }
+    let mut setup =
+        compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    setup.service = setup.service.with_matches(matches);
     let note = setup.note;
     let items = blocking(move || {
         let mut items = setup.service.plan(&inputs, &setup.formats, &setup.options);
@@ -388,6 +433,7 @@ pub async fn plan(
                 warnings: item.warnings.clone(),
                 empty_blocks,
                 extra: item.extra,
+                matched: item.matched.as_ref().map(MatchView::from),
             }
         })
         .collect();
@@ -398,6 +444,62 @@ pub async fn plan(
         note,
         items: views,
     }))
+}
+
+#[derive(Deserialize)]
+pub struct CandidatesQuery {
+    /// series or movie
+    kind: String,
+    query: String,
+    #[serde(default)]
+    year: Option<i32>,
+}
+
+#[derive(Serialize)]
+pub struct CandidateView {
+    id: u64,
+    title: String,
+    original_title: String,
+    year: Option<i32>,
+    overview: String,
+}
+
+/// Series or movies on TMDb that could be meant by `query` – for picking another match.
+pub async fn candidates(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CandidatesQuery>,
+) -> ApiResult<Vec<CandidateView>> {
+    let category: Category = q.kind.parse().map_err(ApiError::bad_request)?;
+    if q.query.trim().is_empty() {
+        return Err(ApiError::bad_request("enter a title to search for"));
+    }
+    let settings = load_settings(&state)?;
+    if !online(&settings, &Overrides::default()) {
+        return Err(ApiError::bad_request(
+            "picking a match needs a TMDb API key (Settings)",
+        ));
+    }
+    let setup = compose(&settings, &Overrides::default())
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let found = blocking(move || match category {
+        Category::Series => setup.episodes.series_candidates(&q.query, q.year),
+        Category::Movie => setup.movies.movie_candidates(&q.query, q.year),
+        Category::Music => Ok(Vec::new()),
+    })
+    .await?
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(
+        found
+            .into_iter()
+            .map(|c| CandidateView {
+                id: c.id,
+                title: c.title,
+                original_title: c.original_title,
+                year: c.year,
+                overview: c.overview,
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]

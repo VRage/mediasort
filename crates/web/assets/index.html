@@ -220,6 +220,25 @@
     </form>
   </dialog>
 
+  <dialog id="match-dialog">
+    <form method="dialog" class="browser match">
+      <h3 id="match-title">Pick a match</h3>
+      <div class="row">
+        <input id="match-query" placeholder="Title" aria-label="Title">
+        <input id="match-year" type="number" min="1870" max="2100" placeholder="Year" aria-label="Year" class="year">
+        <button type="button" id="match-search">Search</button>
+      </div>
+      <ul id="match-list" class="dirs candidates"></ul>
+      <p id="match-info" class="muted small"></p>
+      <div class="row">
+        <label class="inline">TMDb ID <input id="match-id" type="number" min="1" class="year"></label>
+        <button type="button" id="match-use-id">Use ID</button>
+        <span class="grow"></span>
+        <button value="cancel">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
   <script src="/app.js"></script>
 </body>
 </html>

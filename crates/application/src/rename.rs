@@ -168,10 +168,39 @@ impl Category {
     }
 }
 
+impl FromStr for Category {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Category::ALL
+            .into_iter()
+            .find(|c| c.as_str().eq_ignore_ascii_case(s.trim()))
+            .ok_or_else(|| format!("unknown kind {s:?} (series, movie or music)"))
+    }
+}
+
 impl fmt::Display for Category {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// What a file was matched with in the database, and the search that found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Match {
+    pub category: Category,
+    pub title: String,
+    pub year: Option<i32>,
+    /// Database id (TMDb); `None` offline.
+    pub id: Option<u64>,
+    /// Title and year taken from the file name (the key for [`RenameService::with_matches`]).
+    pub query: String,
+    pub query_year: Option<i32>,
+}
+
+/// Normalized lookup key of a title, as used by [`RenameService::with_matches`].
+pub fn match_key(title: &str) -> String {
+    title.trim().to_lowercase()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,6 +212,8 @@ pub struct PlanItem {
     pub extra: bool,
     /// What the file was recognized as (`None` when it was not recognized, and for other files).
     pub category: Option<Category>,
+    /// The series or movie it was matched with.
+    pub matched: Option<Match>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -226,6 +257,8 @@ pub struct RenameService {
     movie_resolver: Option<Arc<dyn MovieResolver>>,
     inspector: Option<Arc<dyn MediaInspector>>,
     tag_reader: Option<Arc<dyn TagReader>>,
+    /// Matches picked by the user: (category, title key) → database id.
+    matches: HashMap<(Category, String), u64>,
 }
 
 impl RenameService {
@@ -241,7 +274,14 @@ impl RenameService {
             movie_resolver: None,
             inspector: None,
             tag_reader: None,
+            matches: HashMap::new(),
         }
+    }
+
+    /// Uses these database ids instead of searching: (category, [`match_key`] of the title) → id.
+    pub fn with_matches(mut self, matches: HashMap<(Category, String), u64>) -> Self {
+        self.matches = matches;
+        self
     }
 
     /// Enables music (audio files, named from their tags).
@@ -295,13 +335,21 @@ impl RenameService {
     fn plan_file(&self, path: &Path, formats: &Formats, options: &RenderOptions) -> PlanItem {
         let mut warnings = Vec::new();
         let mut category = None;
-        let outcome = self.plan_outcome(path, formats, options, &mut warnings, &mut category);
+        let mut matched = None;
+        let outcome = self.plan_outcome(
+            path,
+            formats,
+            options,
+            &mut warnings,
+            (&mut category, &mut matched),
+        );
         PlanItem {
             source: path.to_path_buf(),
             outcome,
             warnings,
             extra: false,
             category,
+            matched,
         }
     }
 
@@ -371,6 +419,7 @@ impl RenameService {
                     warnings: vec![],
                     extra: true,
                     category: None,
+                    matched: None,
                 }
             })
             .collect()
@@ -382,7 +431,7 @@ impl RenameService {
         formats: &Formats,
         options: &RenderOptions,
         warnings: &mut Vec<String>,
-        category: &mut Option<Category>,
+        (category, matched): (&mut Option<Category>, &mut Option<Match>),
     ) -> PlanOutcome {
         let name = path
             .file_name()
@@ -397,13 +446,48 @@ impl RenameService {
         };
         let (identified, format) = match found {
             Ok(found) => found,
-            Err(reason) => return PlanOutcome::Skip(reason),
+            Err(reason) => {
+                if reason == SkipReason::NoMatch {
+                    // Nothing found: keep the search, so the user can pick a match.
+                    *matched = Some(Match {
+                        category: if release.is_episode() {
+                            Category::Series
+                        } else {
+                            Category::Movie
+                        },
+                        title: String::new(),
+                        year: None,
+                        id: None,
+                        query: release.title.trim().to_string(),
+                        query_year: release.year,
+                    });
+                }
+                return PlanOutcome::Skip(reason);
+            }
         };
         *category = Some(match identified {
             Identified::Episode(_) => Category::Series,
             Identified::Movie(_) => Category::Movie,
             Identified::Track(_) => Category::Music,
         });
+        let found = |category, title: &str, year, id| Match {
+            category,
+            title: title.to_string(),
+            year,
+            id,
+            query: release.title.trim().to_string(),
+            query_year: release.year,
+        };
+        *matched = match &identified {
+            Identified::Episode(e) => Some(found(
+                Category::Series,
+                &e.series.name,
+                e.series.year,
+                e.series.ids.tmdb,
+            )),
+            Identified::Movie(m) => Some(found(Category::Movie, &m.name, m.year, m.ids.tmdb)),
+            Identified::Track(_) => None,
+        };
         let media_path = match kind {
             Some(MediaKind::Subtitle) => companion_video(self.fs.as_ref(), path),
             _ => Some(path.to_path_buf()),
@@ -472,19 +556,28 @@ impl RenameService {
                 .series
                 .as_ref()
                 .ok_or(SkipReason::OtherKind("episode"))?;
-            let episode = self
-                .resolver
-                .resolve(release)
-                .map_err(lookup)?
-                .ok_or(SkipReason::NoMatch)?;
+            let picked = self
+                .matches
+                .get(&(Category::Series, match_key(&release.title)));
+            let episode = match picked {
+                Some(&id) => self.resolver.resolve_series(id, release),
+                None => self.resolver.resolve(release),
+            }
+            .map_err(lookup)?
+            .ok_or(SkipReason::NoMatch)?;
             return Ok((Identified::Episode(episode), format));
         }
         match (&self.movie_resolver, &formats.movie) {
             (Some(resolver), Some(format)) if release.is_movie() => {
-                let movie = resolver
-                    .resolve_movie(release)
-                    .map_err(lookup)?
-                    .ok_or(SkipReason::NoMatch)?;
+                let picked = self
+                    .matches
+                    .get(&(Category::Movie, match_key(&release.title)));
+                let movie = match picked {
+                    Some(&id) => resolver.resolve_movie_id(id, release),
+                    None => resolver.resolve_movie(release),
+                }
+                .map_err(lookup)?
+                .ok_or(SkipReason::NoMatch)?;
                 Ok((Identified::Movie(movie), format))
             }
             (Some(_), None) if release.is_movie() => Err(SkipReason::OtherKind("movie")),
@@ -785,6 +878,58 @@ mod tests {
         );
     }
 
+    /// Knows two series called "Dark"; searching finds the wrong one.
+    struct TwoDarks;
+
+    impl EpisodeResolver for TwoDarks {
+        fn resolve(&self, release: &ReleaseInfo) -> Result<Option<Episode>, PortError> {
+            self.resolve_series(1, release)
+        }
+        fn resolve_series(
+            &self,
+            id: u64,
+            release: &ReleaseInfo,
+        ) -> Result<Option<Episode>, PortError> {
+            let mut episode = ParsedNameResolver.resolve(release)?.unwrap();
+            episode.series.name = if id == 2 {
+                "Dark (DE)".into()
+            } else {
+                "Dark (US)".into()
+            };
+            episode.series.ids.tmdb = Some(id);
+            Ok(Some(episode))
+        }
+    }
+
+    #[test]
+    fn picked_matches_replace_the_search() {
+        let make = || {
+            RenameService::new(
+                fs(&["/in/Dark.S01E01.mkv"]),
+                Arc::new(parser()),
+                Arc::new(TwoDarks),
+            )
+        };
+        let format = format("/tv/{n}/{s00e00}");
+        let plan = make().plan(&[PathBuf::from("/in")], &format, &SLASH);
+        let matched = plan[0].matched.clone().unwrap();
+        assert_eq!(matched.title, "Dark (US)");
+        assert_eq!(matched.id, Some(1));
+        assert_eq!(matched.query, "Dark");
+        assert_eq!(matched.category, Category::Series);
+
+        let picked = HashMap::from([((Category::Series, match_key(" DARK ")), 2)]);
+        let plan = make()
+            .with_matches(picked)
+            .plan(&[PathBuf::from("/in")], &format, &SLASH);
+        assert_eq!(plan[0].matched.as_ref().unwrap().id, Some(2));
+        assert!(
+            format!("{:?}", plan[0].outcome).contains("Dark (DE)"),
+            "{:?}",
+            plan[0].outcome
+        );
+    }
+
     #[test]
     fn execute_reports_progress_per_item() {
         let files = fs(&["/in/Dark.S01E01.mkv", "/in/Dark.S01E02.mkv"]);
@@ -990,10 +1135,19 @@ mod tests {
         let files = ["/in/Inception.2010.1080p.mkv"];
         let none = RenameService::new(fs(&files), parser(), Arc::new(ParsedNameResolver))
             .with_movie_resolver(Arc::new(NoMovie));
+        let plan = none.plan(&input, &both("{n}", "{n}"), &SLASH);
+        assert_eq!(plan[0].outcome, PlanOutcome::Skip(SkipReason::NoMatch));
+        let search = plan[0].matched.clone().expect("the search is kept");
         assert_eq!(
-            none.plan(&input, &both("{n}", "{n}"), &SLASH)[0].outcome,
-            PlanOutcome::Skip(SkipReason::NoMatch)
+            (
+                search.category,
+                search.query.as_str(),
+                search.query_year,
+                search.id
+            ),
+            (Category::Movie, "Inception", Some(2010), None)
         );
+        assert_eq!(search.title, "");
         let broken = RenameService::new(fs(&files), parser(), Arc::new(ParsedNameResolver))
             .with_movie_resolver(Arc::new(Broken));
         assert_eq!(

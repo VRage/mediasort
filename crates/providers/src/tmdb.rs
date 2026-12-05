@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use mediasort_application::ports::{EpisodeResolver, PortError};
+use mediasort_application::ports::{Candidate, EpisodeResolver, PortError};
 use mediasort_domain::{Episode, ExternalIds, Language, ReleaseInfo, SeriesInfo};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -23,6 +23,8 @@ pub struct TvSearchResult {
     pub original_name: String,
     #[serde(default)]
     pub first_air_date: Option<String>,
+    #[serde(default)]
+    pub overview: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -297,6 +299,7 @@ pub struct TmdbEpisodeResolver {
     language: Language,
     localize: Vec<Language>,
     cache: Mutex<SeriesCache>,
+    by_id: Mutex<HashMap<u64, Option<Arc<Series>>>>,
 }
 
 impl TmdbEpisodeResolver {
@@ -307,7 +310,28 @@ impl TmdbEpisodeResolver {
             language,
             localize,
             cache: Mutex::new(HashMap::new()),
+            by_id: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn series_by_id(&self, id: u64) -> Result<Option<Arc<Series>>, PortError> {
+        if let Some(hit) = self.by_id.lock().expect("cache lock").get(&id) {
+            return Ok(hit.clone());
+        }
+        let found = self.load_series(id, None)?.map(Arc::new);
+        self.by_id
+            .lock()
+            .expect("cache lock")
+            .insert(id, found.clone());
+        Ok(found)
+    }
+
+    fn search(&self, title: &str, year: Option<i32>) -> Result<Vec<TvSearchResult>, PortError> {
+        let results = self.client.search_tv(title, year, self.language)?;
+        if results.is_empty() && year.is_some() {
+            return self.client.search_tv(title, None, self.language);
+        }
+        Ok(results)
     }
 
     fn series(&self, title: &str, year: Option<i32>) -> Result<Option<Arc<Series>>, PortError> {
@@ -324,10 +348,7 @@ impl TmdbEpisodeResolver {
     }
 
     fn lookup_series(&self, title: &str, year: Option<i32>) -> Result<Option<Series>, PortError> {
-        let mut results = self.client.search_tv(title, year, self.language)?;
-        if results.is_empty() && year.is_some() {
-            results = self.client.search_tv(title, None, self.language)?;
-        }
+        let results = self.search(title, year)?;
         let wanted = title.to_lowercase();
         let Some(best) = results
             .iter()
@@ -336,18 +357,27 @@ impl TmdbEpisodeResolver {
         else {
             return Ok(None);
         };
-        let Some(details) = self.client.tv_details(best.id, self.language)? else {
+        self.load_series(best.id, Some(best))
+    }
+
+    /// Loads the series with this id; `hint` is its search result, if any.
+    fn load_series(
+        &self,
+        id: u64,
+        hint: Option<&TvSearchResult>,
+    ) -> Result<Option<Series>, PortError> {
+        let Some(details) = self.client.tv_details(id, self.language)? else {
             return Ok(None);
         };
 
         let name = if details.name.trim().is_empty() {
-            best.name.clone()
+            hint.map(|h| h.name.clone()).unwrap_or_default()
         } else {
             details.name.clone()
         };
         let mut info = SeriesInfo::new(name);
-        info.year =
-            year_of(details.first_air_date.as_deref()).or(year_of(best.first_air_date.as_deref()));
+        info.year = year_of(details.first_air_date.as_deref())
+            .or(hint.and_then(|h| year_of(h.first_air_date.as_deref())));
         let ext = details.external_ids.clone().unwrap_or_default();
         info.ids = ExternalIds {
             tmdb: Some(details.id),
@@ -388,7 +418,44 @@ impl EpisodeResolver for TmdbEpisodeResolver {
         let Some(series) = self.series(release.title.trim(), release.year)? else {
             return Ok(None);
         };
+        self.episode_in(&series, release)
+    }
 
+    fn resolve_series(&self, id: u64, release: &ReleaseInfo) -> Result<Option<Episode>, PortError> {
+        if !release.is_episode() {
+            return Ok(None);
+        }
+        let Some(series) = self.series_by_id(id)? else {
+            return Ok(None);
+        };
+        self.episode_in(&series, release)
+    }
+
+    fn series_candidates(
+        &self,
+        query: &str,
+        year: Option<i32>,
+    ) -> Result<Vec<Candidate>, PortError> {
+        Ok(self
+            .search(query.trim(), year)?
+            .into_iter()
+            .map(|r| Candidate {
+                id: r.id,
+                year: year_of(r.first_air_date.as_deref()),
+                title: r.name,
+                original_title: r.original_name,
+                overview: r.overview,
+            })
+            .collect())
+    }
+}
+
+impl TmdbEpisodeResolver {
+    fn episode_in(
+        &self,
+        series: &Series,
+        release: &ReleaseInfo,
+    ) -> Result<Option<Episode>, PortError> {
         let mut episode = Episode::default();
         episode.series = series.info.clone();
         episode.absolute = release.absolute;
@@ -513,6 +580,38 @@ mod tests {
             "Bad"
         );
         assert_eq!(status_message("plain"), "plain");
+    }
+
+    #[test]
+    fn a_picked_series_is_loaded_by_id_and_candidates_are_listed() {
+        let http = Arc::new(dark_http().with("/search/tv?query=Dark&language=en-US", SEARCH_DARK));
+        let r = resolver(http.clone(), "k");
+        // The file says "Something Else", the user picked TMDb 70523.
+        let e = r
+            .resolve_series(70523, &release("Something Else", None, Some(1), Some(2)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.series.name, "Dark");
+        assert_eq!(e.series.ids.tmdb, Some(70523));
+        assert_eq!(e.title.as_deref(), Some("Lies"));
+        assert!(!http.requests().iter().any(|q| q.starts_with("/search")));
+        // The series is cached by id (episode titles are fetched per episode).
+        let details = |h: &FakeHttp| {
+            h.requests()
+                .iter()
+                .filter(|q| q.contains("append_to_response"))
+                .count()
+        };
+        let before = details(&http);
+        r.resolve_series(70523, &release("x", None, Some(1), Some(2)))
+            .unwrap();
+        assert_eq!(details(&http), before);
+
+        let found = r.series_candidates(" Dark ", None).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[1].id, 70523);
+        assert_eq!(found[1].title, "Dark");
+        assert_eq!(found[1].year, Some(2017));
     }
 
     #[test]

@@ -287,6 +287,7 @@ mod tests {
             warnings: vec![],
             extra: false,
             category: None,
+            matched: None,
         }
     }
 

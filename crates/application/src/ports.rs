@@ -90,6 +90,33 @@ pub trait MediaInspector: Send + Sync {
 /// Finds the episode a parsed release refers to (online database or offline).
 pub trait EpisodeResolver: Send + Sync {
     fn resolve(&self, release: &ReleaseInfo) -> Result<Option<Episode>, PortError>;
+
+    /// Like [`EpisodeResolver::resolve`], for the series with this database id (a match the
+    /// user picked). Resolvers without ids ignore it.
+    fn resolve_series(&self, id: u64, release: &ReleaseInfo) -> Result<Option<Episode>, PortError> {
+        let _ = id;
+        self.resolve(release)
+    }
+
+    /// Series that could be meant by `query` (for picking another match).
+    fn series_candidates(
+        &self,
+        query: &str,
+        year: Option<i32>,
+    ) -> Result<Vec<Candidate>, PortError> {
+        let _ = (query, year);
+        Ok(Vec::new())
+    }
+}
+
+/// A possible match in an online database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub id: u64,
+    pub title: String,
+    pub original_title: String,
+    pub year: Option<i32>,
+    pub overview: String,
 }
 
 /// Reads the music tags of an audio file (ID3, Vorbis comments, MP4 atoms …).
@@ -101,4 +128,21 @@ pub trait TagReader: Send + Sync {
 /// Finds the movie a parsed release refers to (online database or offline).
 pub trait MovieResolver: Send + Sync {
     fn resolve_movie(&self, release: &ReleaseInfo) -> Result<Option<Movie>, PortError>;
+
+    /// The movie with this database id (a match the user picked). Resolvers without ids
+    /// fall back to the file name.
+    fn resolve_movie_id(&self, id: u64, release: &ReleaseInfo) -> Result<Option<Movie>, PortError> {
+        let _ = id;
+        self.resolve_movie(release)
+    }
+
+    /// Movies that could be meant by `query`.
+    fn movie_candidates(
+        &self,
+        query: &str,
+        year: Option<i32>,
+    ) -> Result<Vec<Candidate>, PortError> {
+        let _ = (query, year);
+        Ok(Vec::new())
+    }
 }

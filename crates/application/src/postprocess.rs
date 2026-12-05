@@ -335,6 +335,7 @@ mod tests {
                 warnings: vec![],
                 extra: category.is_none(),
                 category,
+                matched: None,
             },
             ExecResult::Done {
                 source: source.into(),
@@ -470,6 +471,7 @@ mod tests {
                     warnings: vec![],
                     extra: false,
                     category: None,
+                    matched: None,
                 },
                 ExecResult::Skipped {
                     source: "/in/c.mp3".into(),

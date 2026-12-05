@@ -89,6 +89,9 @@ pub struct Setup {
     pub options: RenderOptions,
     /// Steps after renaming (playlists, user scripts …), per category.
     pub post: PostProcessor,
+    /// The lookups the service uses (also for listing other matches).
+    pub episodes: Arc<dyn EpisodeResolver>,
+    pub movies: Arc<dyn MovieResolver>,
     /// Set when running offline without being asked to (no API key).
     pub note: Option<&'static str>,
 }
@@ -169,9 +172,9 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
     let mut service = RenameService::new(
         Arc::new(LocalFileSystem),
         Arc::new(ReleaseNameParser),
-        episodes,
+        episodes.clone(),
     )
-    .with_movie_resolver(movies)
+    .with_movie_resolver(movies.clone())
     .with_tag_reader(Arc::new(LoftyTagReader));
     if !overrides.no_media_info {
         let ffprobe = overrides
@@ -190,6 +193,8 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         formats,
         options,
         post,
+        episodes,
+        movies,
         note,
     })
 }
