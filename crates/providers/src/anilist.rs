@@ -121,6 +121,8 @@ pub struct AniListResolver {
     interval: Duration,
     last: Mutex<Option<Instant>>,
     cache: Mutex<SearchCache>,
+    /// One lookup at a time, so parallel files of one title share it.
+    fetching: Mutex<()>,
 }
 
 impl AniListResolver {
@@ -133,6 +135,7 @@ impl AniListResolver {
             interval: Duration::from_millis(1000),
             last: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
+            fetching: Mutex::new(()),
         }
     }
 
@@ -154,6 +157,10 @@ impl AniListResolver {
 
     fn search(&self, title: &str, year: Option<i32>) -> Result<Vec<Media>, PortError> {
         let key = (normalize(title), year);
+        if let Some(hit) = self.cache.lock().expect("cache lock").get(&key) {
+            return Ok(hit.clone());
+        }
+        let _fetching = self.fetching.lock().expect("fetch lock");
         if let Some(hit) = self.cache.lock().expect("cache lock").get(&key) {
             return Ok(hit.clone());
         }

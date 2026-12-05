@@ -11,7 +11,9 @@ Windows, Linux, QNAP and Docker.
 Status: early development. Music is named from the files' own tags (ID3, Vorbis comments, MP4 …).
 Series episodes and movies are recognized from file names and looked up on
 [TMDb](https://www.themoviedb.org) (free API key required, see *Settings*); media info is read with
-`ffprobe` (FFmpeg must be installed).
+`ffprobe` (FFmpeg must be installed) – only when the format uses a media binding (`vf`, `ac`, …),
+since starting ffprobe for every file is slow on network shares. Files are planned in parallel, and
+MusicBrainz is asked once per album (its track list) instead of once per track.
 
 ## Build
 
@@ -36,7 +38,8 @@ Then open <http://127.0.0.1:8080>. Tabs:
   folders (cover.jpg, .nfo, .cue …) are listed too. Every row has a checkbox (and every group one for
   all of its rows): media files are ticked, other files are not, and only ticked rows are executed.
   Ticked other files move unchanged into the folder most media files of their folder go to. While applying, every
-  row shows a progress bar (bytes copied when copying or moving to another drive or share)
+  row shows a progress bar (bytes copied when copying or moving to another drive or share). After a
+  move, folders and files whose media files were all moved are removed from the input list
 - **Formats**: edit the series, movie and music format with syntax check and live preview on sample
   files (German/English audio, part, subtitle), click bindings to insert them. Each format has a
   collapsible *Post-processing* list (see below): tick built-in steps, add, edit or delete own scripts

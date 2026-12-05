@@ -13,7 +13,7 @@ mod music;
 pub use episode::EpisodeSource;
 pub use file::{FileContext, FileSource};
 pub use language::LanguageObject;
-pub use media::MediaSource;
+pub use media::{MEDIA_NAMES, MediaSource, uses_media};
 pub use movie::MovieSource;
 pub use music::MusicSource;
 

@@ -87,6 +87,8 @@ struct FoundRelease {
     status: Option<String>,
     #[serde(default, rename = "track-count")]
     track_count: Option<u32>,
+    #[serde(default, rename = "release-group")]
+    group: Option<ReleaseGroup>,
 }
 
 /// `/release/{id}?inc=recordings`: the track list, disc by disc.
@@ -182,6 +184,45 @@ impl AlbumDiscs {
         })
         .or_else(by_words)
     }
+
+    /// Disc and number of the track titled `title` (when the tags have no track number).
+    fn find_title(&self, title: &str) -> Option<(u32, u32)> {
+        let wanted = normalize(title);
+        let exact: Vec<(u32, u32)> = self
+            .discs
+            .iter()
+            .flat_map(|(disc, tracks)| {
+                tracks
+                    .iter()
+                    .filter(|(_, t)| *t == wanted)
+                    .map(move |(n, _)| (*disc, *n))
+            })
+            .collect();
+        if exact.len() == 1 {
+            return Some(exact[0]);
+        }
+        if !exact.is_empty() {
+            return None;
+        }
+        let ours = words(title);
+        let mut scored: Vec<(f32, (u32, u32))> = self
+            .words
+            .iter()
+            .map(|(place, theirs)| {
+                let common = theirs.iter().filter(|w| ours.contains(w)).count();
+                (common as f32 / theirs.len().max(1) as f32, *place)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        match scored.as_slice() {
+            [(best, place), rest @ ..]
+                if *best >= 0.75 && rest.first().is_none_or(|r| r.0 < *best) =>
+            {
+                Some(*place)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Lower-case words (letters and digits).
@@ -258,6 +299,8 @@ pub struct MusicBrainzResolver {
     years: Mutex<HashMap<String, Option<i32>>>,
     /// Discs per album (artist|album|track total).
     albums: Mutex<HashMap<String, Option<Arc<AlbumDiscs>>>>,
+    /// One lookup at a time, so parallel files of one title share it.
+    fetching: Mutex<()>,
 }
 
 impl MusicBrainzResolver {
@@ -270,6 +313,7 @@ impl MusicBrainzResolver {
             cache: Mutex::new(HashMap::new()),
             years: Mutex::new(HashMap::new()),
             albums: Mutex::new(HashMap::new()),
+            fetching: Mutex::new(()),
         }
     }
 
@@ -396,8 +440,15 @@ impl MusicBrainzResolver {
                 )
             });
         let found = match best {
-            Some(release) => self
-                .get::<TrackList>(
+            Some(release) => {
+                // The year the album first came out, not that of this edition.
+                let original = release
+                    .group
+                    .as_ref()
+                    .map(|g| g.id.as_str())
+                    .filter(|g| !g.is_empty())
+                    .and_then(|g| self.first_year(g));
+                self.get::<TrackList>(
                     &format!("/release/{}", release.id),
                     &[("inc", "recordings"), ("fmt", "json")],
                 )?
@@ -414,7 +465,7 @@ impl MusicBrainzResolver {
                     Arc::new(AlbumDiscs {
                         words: title_words,
                         title: list.title,
-                        year: year_of(list.date.as_deref()),
+                        year: original.or(year_of(list.date.as_deref())),
                         discs: list
                             .media
                             .iter()
@@ -433,7 +484,8 @@ impl MusicBrainzResolver {
                             })
                             .collect(),
                     })
-                }),
+                })
+            }
             None => None,
         };
         self.albums
@@ -444,11 +496,16 @@ impl MusicBrainzResolver {
     }
 
     fn lookup(&self, wanted: &Track) -> Result<Option<Track>, PortError> {
-        // Disc number missing on a known album: its track list says which disc.
-        if let (None, Some(number), Some(_)) = (wanted.disc, wanted.track, &wanted.album) {
+        // A known album: its track list says disc, number and year – two or three requests
+        // per album instead of several per track.
+        if wanted.album.is_some() {
             if let Some(album) = self.album_discs(wanted)? {
                 let title = wanted.title.as_deref().unwrap_or_default();
-                if let Some(disc) = album.disc_of(number, title) {
+                let place = match wanted.track {
+                    Some(number) => album.disc_of(number, title).map(|disc| (disc, number)),
+                    None => album.find_title(title),
+                };
+                if let Some((disc, number)) = place {
                     return Ok(Some(Track {
                         album: Some(album.title.clone()),
                         track: Some(number),
@@ -566,6 +623,10 @@ impl TrackResolver for MusicBrainzResolver {
         if let Some(hit) = self.cache.lock().expect("cache lock").get(&key) {
             return Ok(hit.clone());
         }
+        let _fetching = self.fetching.lock().expect("fetch lock");
+        if let Some(hit) = self.cache.lock().expect("cache lock").get(&key) {
+            return Ok(hit.clone());
+        }
         let found = self.lookup(track)?;
         self.cache
             .lock()
@@ -660,7 +721,11 @@ mod tests {
         );
         r.resolve_track(&song(Some("Greatest Hits!"))).unwrap();
         assert_eq!(t.year, Some(1981), "no release group id: the release date");
-        assert_eq!(http.requests().len(), 3, "the answer had it; then cached");
+        assert_eq!(
+            http.requests().len(),
+            4,
+            "the album search found nothing, the recording search did; then cached"
+        );
     }
 
     #[test]
@@ -728,6 +793,18 @@ mod tests {
             disc(2, "Foreword"),
             Some((Some(2), Some(3))),
             "number and title"
+        );
+        let no_number = Track {
+            artist: Some("Linkin Park".into()),
+            album: Some("Meteora 20th Anniversary Edition".into()),
+            title: Some("Lost".into()),
+            track_total: Some(89),
+            ..Default::default()
+        };
+        let found = r.resolve_track(&no_number).unwrap().unwrap();
+        assert_eq!(
+            (found.disc, found.track, found.year),
+            (Some(3), Some(1), Some(2023))
         );
         assert_eq!(
             disc(

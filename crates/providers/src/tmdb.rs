@@ -319,6 +319,8 @@ pub struct TmdbEpisodeResolver {
     localize: Vec<Language>,
     cache: Mutex<SeriesCache>,
     by_id: Mutex<HashMap<u64, Option<Arc<Series>>>>,
+    /// One lookup at a time, so parallel files of one title share it.
+    fetching: Mutex<()>,
 }
 
 impl TmdbEpisodeResolver {
@@ -330,10 +332,15 @@ impl TmdbEpisodeResolver {
             localize,
             cache: Mutex::new(HashMap::new()),
             by_id: Mutex::new(HashMap::new()),
+            fetching: Mutex::new(()),
         }
     }
 
     fn series_by_id(&self, id: u64) -> Result<Option<Arc<Series>>, PortError> {
+        if let Some(hit) = self.by_id.lock().expect("cache lock").get(&id) {
+            return Ok(hit.clone());
+        }
+        let _fetching = self.fetching.lock().expect("fetch lock");
         if let Some(hit) = self.by_id.lock().expect("cache lock").get(&id) {
             return Ok(hit.clone());
         }
@@ -355,6 +362,10 @@ impl TmdbEpisodeResolver {
 
     fn series(&self, title: &str, year: Option<i32>) -> Result<Option<Arc<Series>>, PortError> {
         let key = (title.to_lowercase(), year);
+        if let Some(hit) = self.cache.lock().expect("cache lock").get(&key) {
+            return Ok(hit.clone());
+        }
+        let _fetching = self.fetching.lock().expect("fetch lock");
         if let Some(hit) = self.cache.lock().expect("cache lock").get(&key) {
             return Ok(hit.clone());
         }

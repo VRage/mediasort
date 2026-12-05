@@ -55,6 +55,35 @@ fn text_record(t: &TextStream) -> Value {
     )
 }
 
+/// Every binding [`MediaSource`] answers – keep in step with its `get`.
+pub const MEDIA_NAMES: &[&str] = &[
+    "vf",
+    "resolution",
+    "width",
+    "height",
+    "hdr",
+    "dovi",
+    "bitdepth",
+    "vc",
+    "ac",
+    "af",
+    "channels",
+    "cf",
+    "video",
+    "audio",
+    "text",
+    "audioLanguages",
+    "textLanguages",
+];
+
+/// True when the format needs media info (ffprobe); otherwise it need not run.
+pub fn uses_media(format: &mediasort_format::Format) -> bool {
+    format
+        .binding_names()
+        .iter()
+        .any(|name| MEDIA_NAMES.contains(&name.as_str()))
+}
+
 impl Bindings for MediaSource {
     fn get(&self, name: &str) -> Option<Value> {
         let m = &self.media;
@@ -92,6 +121,20 @@ impl Bindings for MediaSource {
 mod tests {
     use super::*;
     use mediasort_domain::AudioCodec;
+    use mediasort_format::Format;
+
+    #[test]
+    fn formats_say_whether_they_need_media_info() {
+        let uses = |f: &str| uses_media(&Format::parse(f).unwrap());
+        assert!(!uses(
+            "{n}/{album} ({y}){mediumCount > 1 ? '/CD' + medium : ''}/{pi.pad(2)} - {t}"
+        ));
+        assert!(uses("{n} {s00e00}{'_'+vf}"));
+        assert!(uses("{ audio.language =~ /de/ ? localize.de.n : n }"));
+        assert!(uses("{n}{\" [\"+ac+\"]\"}"));
+        assert!(uses("{any{hdr}{''}}"));
+        assert!(!uses("{n.upper()} {t.replace('a', 'b')}"));
+    }
 
     fn lang(code: &str) -> Language {
         Language::find(code).unwrap()
@@ -213,5 +256,12 @@ mod tests {
             assert_eq!(empty.get(name), None, "{name}");
         }
         assert_eq!(empty.get("audio").unwrap(), Value::List(vec![]));
+        let full = source();
+        for name in MEDIA_NAMES {
+            assert!(
+                full.get(name).is_some(),
+                "{name} is listed but not answered"
+            );
+        }
     }
 }

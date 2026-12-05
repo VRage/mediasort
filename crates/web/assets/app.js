@@ -179,8 +179,31 @@ const Rename = {
   add(paths, replace = false) {
     const current = replace ? [] : this.paths();
     for (const p of paths) if (p && !current.includes(p)) current.push(p);
-    $("#rename-input").value = current.join("\n");
-    $("#rename-input").rows = Math.min(Math.max(current.length, 2), 8);
+    this.setPaths(current);
+  },
+
+  setPaths(paths) {
+    $("#rename-input").value = paths.join("\n");
+    $("#rename-input").rows = Math.min(Math.max(paths.length, 2), 8);
+  },
+
+  /**
+   * After a move: drops the inputs (files and folders) whose files were all moved. Extras left
+   * behind (cover.jpg, .nfo) and skipped files do not keep a folder in the list.
+   */
+  dropMoved(results) {
+    const norm = p => p.replace(/[\\/]+/g, "/").replace(/\/$/, "").toLowerCase();
+    const moved = new Set(results.filter(r => r.status === "done").map(r => norm(r.source)));
+    const sources = (this.items || []).filter(i => i.status === "rename" && !i.extra).map(i => norm(i.source));
+    const inputs = this.paths();
+    const kept = inputs.filter(input => {
+      const base = norm(input);
+      const under = sources.filter(s => s === base || s.startsWith(base + "/"));
+      return !under.length || under.some(s => !moved.has(s));
+    });
+    if (kept.length === inputs.length) return;
+    this.setPaths(kept);
+    localStorage.setItem("mediasort.lastInput", kept.join("\n"));
   },
 
   async preview() {
@@ -385,6 +408,7 @@ const Rename = {
     const done = view.results.filter(r => r.status === "done").length;
     const failed = view.results.filter(r => r.status === "failed").length;
     $("#rename-summary").textContent = `${done} renamed` + (failed ? `, ${failed} failed` : "");
+    if (action === "move") this.dropMoved(view.results);
     notify(`${done} file(s) renamed.`, failed || view.post.some(p => !p.ok) ? "error" : "ok");
   },
 

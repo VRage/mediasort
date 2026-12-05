@@ -99,6 +99,8 @@ pub struct TmdbMovieResolver {
     localize: Vec<Language>,
     cache: Mutex<MovieCache>,
     by_id: Mutex<HashMap<u64, Option<Movie>>>,
+    /// One lookup at a time, so parallel files of one title share it.
+    fetching: Mutex<()>,
 }
 
 impl TmdbMovieResolver {
@@ -110,6 +112,7 @@ impl TmdbMovieResolver {
             localize,
             cache: Mutex::new(HashMap::new()),
             by_id: Mutex::new(HashMap::new()),
+            fetching: Mutex::new(()),
         }
     }
 
@@ -186,6 +189,10 @@ impl MovieResolver for TmdbMovieResolver {
         if let Some(hit) = self.cache.lock().expect("cache lock").get(&key) {
             return Ok(hit.clone());
         }
+        let _fetching = self.fetching.lock().expect("fetch lock");
+        if let Some(hit) = self.cache.lock().expect("cache lock").get(&key) {
+            return Ok(hit.clone());
+        }
         let found = self.lookup(title, release.year)?;
         self.cache
             .lock()
@@ -199,6 +206,10 @@ impl MovieResolver for TmdbMovieResolver {
         id: u64,
         _release: &ReleaseInfo,
     ) -> Result<Option<Movie>, PortError> {
+        if let Some(hit) = self.by_id.lock().expect("cache lock").get(&id) {
+            return Ok(hit.clone());
+        }
+        let _fetching = self.fetching.lock().expect("fetch lock");
         if let Some(hit) = self.by_id.lock().expect("cache lock").get(&id) {
             return Ok(hit.clone());
         }

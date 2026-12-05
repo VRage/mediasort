@@ -335,10 +335,8 @@ impl RenameService {
     ) -> Vec<PlanItem> {
         let files = self.collect(inputs);
         let music = self.read_music_tags(&files);
-        let mut items: Vec<PlanItem> = files
-            .iter()
-            .map(|f| self.plan_file(f, formats, options, &music))
-            .collect();
+        // In parallel: ffprobe on a network share takes most of the time.
+        let mut items = parallel_map(&files, |f| self.plan_file(f, formats, options, &music));
         mark_duplicates(&mut items);
         items
     }
@@ -349,12 +347,14 @@ impl RenameService {
         let Some(reader) = &self.tag_reader else {
             return music;
         };
-        let mut numbers: HashMap<(String, String), Vec<u32>> = HashMap::new();
-        for file in files
+        let audio: Vec<PathBuf> = files
             .iter()
             .filter(|f| media_kind(f) == Some(MediaKind::Audio))
-        {
-            let tags = reader.read_tags(file).map_err(|e| e.to_string());
+            .cloned()
+            .collect();
+        let read = parallel_map(&audio, |f| reader.read_tags(f).map_err(|e| e.to_string()));
+        let mut numbers: HashMap<(String, String), Vec<u32>> = HashMap::new();
+        for (file, tags) in audio.iter().zip(read) {
             if let Ok(Some(track)) = &tags {
                 if let (None, Some(number), Some(key)) = (track.disc, track.track, album_key(track))
                 {
@@ -539,13 +539,16 @@ impl RenameService {
             _ => Some(path.to_path_buf()),
         };
         let media = match (&self.inspector, media_path) {
-            (Some(inspector), Some(media_path)) => match inspector.inspect(&media_path) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    warnings.push(format!("media info unavailable: {e}"));
-                    None
+            // ffprobe is slow to start; only when the format uses media info.
+            (Some(inspector), Some(media_path)) if crate::bindings::uses_media(format) => {
+                match inspector.inspect(&media_path) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        warnings.push(format!("media info unavailable: {e}"));
+                        None
+                    }
                 }
-            },
+            }
             _ => None,
         };
         let ext = extension(path).unwrap_or_default();
@@ -779,6 +782,40 @@ fn mark_duplicates(items: &mut [PlanItem]) {
             }
         }
     }
+}
+
+/// Most threads used for planning (each may run ffprobe or wait for a lookup).
+const MAX_WORKERS: usize = 8;
+
+/// `items.iter().map(f)` on several threads; the results keep the order of `items`.
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(2, MAX_WORKERS)
+        .min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new((0..items.len()).map(|_| None).collect::<Vec<_>>());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let result = f(item);
+                    results.lock().expect("results lock")[i] = Some(result);
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .expect("results lock")
+        .into_iter()
+        .map(|r| r.expect("every item was mapped"))
+        .collect()
 }
 
 /// Tags of the audio files of one plan, read once.
@@ -1095,6 +1132,20 @@ mod tests {
             "{plan:?}"
         );
         assert!(plan[3].warnings.is_empty());
+    }
+
+    #[test]
+    fn parallel_map_keeps_the_order_and_uses_several_threads() {
+        let items: Vec<u64> = (0..200).collect();
+        let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+        let out = parallel_map(&items, |n| {
+            threads.lock().unwrap().insert(std::thread::current().id());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            n * 2
+        });
+        assert_eq!(out, items.iter().map(|n| n * 2).collect::<Vec<_>>());
+        assert!(threads.lock().unwrap().len() > 1);
+        assert_eq!(parallel_map(&[] as &[u8], |_| 0), Vec::<i32>::new());
     }
 
     #[test]

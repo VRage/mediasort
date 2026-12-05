@@ -92,6 +92,62 @@ impl Format {
         &self.source
     }
 
+    /// Names of the top-level bindings the format uses (`{n} {audio.language}` → n, audio).
+    pub fn binding_names(&self) -> std::collections::BTreeSet<String> {
+        fn walk(expr: &Expr, names: &mut std::collections::BTreeSet<String>) {
+            match expr {
+                Expr::Binding(name) => {
+                    names.insert(name.clone());
+                }
+                Expr::Literal(_) | Expr::Regex(_) => {}
+                Expr::Interpolated(parts) => {
+                    for part in parts {
+                        if let crate::ast::InterpPart::Expr(e) = part {
+                            walk(e, names);
+                        }
+                    }
+                }
+                Expr::List(items) | Expr::FunctionCall { args: items, .. } => {
+                    items.iter().for_each(|e| walk(e, names));
+                }
+                Expr::Property { target, .. } | Expr::Closure(target) => walk(target, names),
+                Expr::Unary { operand, .. } => walk(operand, names),
+                Expr::Index { target, index } => {
+                    walk(target, names);
+                    walk(index, names);
+                }
+                Expr::MethodCall { target, args, .. } => {
+                    walk(target, names);
+                    args.iter().for_each(|e| walk(e, names));
+                }
+                Expr::Binary { left, right, .. } => {
+                    walk(left, names);
+                    walk(right, names);
+                }
+                Expr::Ternary {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    walk(cond, names);
+                    walk(then, names);
+                    walk(otherwise, names);
+                }
+                Expr::Elvis { value, fallback } => {
+                    walk(value, names);
+                    walk(fallback, names);
+                }
+            }
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for segment in &self.segments {
+            if let Segment::Block { expr, .. } = segment {
+                walk(expr, &mut names);
+            }
+        }
+        names
+    }
+
     pub fn segments(&self) -> &[Segment] {
         &self.segments
     }

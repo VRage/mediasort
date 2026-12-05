@@ -368,10 +368,8 @@ mod tests {
             .into_iter()
             .find(|e| e.kind == "move")
             .unwrap();
-        assert!(
-            moved.message.contains("media info unavailable"),
-            "{moved:?}"
-        );
+        // The format uses no media info, so ffprobe is not started (no warning about it).
+        assert_eq!(moved.message, "", "{moved:?}");
 
         // A folder added to the settings file is picked up while running.
         let second = dir.path().join("in2");
