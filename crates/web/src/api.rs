@@ -98,6 +98,7 @@ pub struct SettingsView {
     tmdb_key: String,
     has_tmdb_key: bool,
     musicbrainz: bool,
+    conflict: String,
     anime_source: String,
     anime_title: String,
     ffprobe: String,
@@ -121,6 +122,7 @@ fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
         tmdb_key: s.masked().tmdb.api_key,
         has_tmdb_key: s.has_tmdb_key(),
         musicbrainz: s.musicbrainz.enabled,
+        conflict: s.rename.conflict.clone(),
         anime_source: s.anime.source.clone(),
         anime_title: s.anime.title.clone(),
         ffprobe: s.ffprobe.path.clone(),
@@ -357,6 +359,8 @@ pub struct ItemView {
     extra: bool,
     /// The series or movie the file was matched with.
     matched: Option<MatchView>,
+    /// The target exists and is replaced: why.
+    replaces: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -429,7 +433,9 @@ fn make_plan(
 
 fn item_view(item: &PlanItem) -> ItemView {
     let (status, target, reason, empty_blocks) = match &item.outcome {
-        PlanOutcome::Rename { target, failures } => (
+        PlanOutcome::Rename {
+            target, failures, ..
+        } => (
             "rename",
             Some(target.display().to_string()),
             None,
@@ -452,6 +458,10 @@ fn item_view(item: &PlanItem) -> ItemView {
         empty_blocks,
         extra: item.extra,
         matched: item.matched.as_ref().map(MatchView::from),
+        replaces: match &item.outcome {
+            PlanOutcome::Rename { replaces, .. } => replaces.clone(),
+            PlanOutcome::Skip(_) => None,
+        },
     }
 }
 

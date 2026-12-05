@@ -44,7 +44,13 @@ fn to_json(record: &HistoryRecord) -> Value {
             "action": run.action.as_str(),
             "origin": run.origin,
             "files": run.files.iter()
-                .map(|f| json!({ "from": path_text(&f.from), "to": path_text(&f.to) }))
+                .map(|f| {
+                    let mut file = json!({ "from": path_text(&f.from), "to": path_text(&f.to) });
+                    if let Some(aside) = &f.replaced {
+                        file["replaced"] = json!(path_text(aside));
+                    }
+                    file
+                })
                 .collect::<Vec<_>>(),
             "created": run.created.iter().map(|d| path_text(d)).collect::<Vec<_>>(),
         }),
@@ -76,6 +82,7 @@ fn from_json(value: &Value) -> Option<HistoryRecord> {
                     Some(HistoryFile {
                         from: PathBuf::from(f.get("from")?.as_str()?),
                         to: PathBuf::from(f.get("to")?.as_str()?),
+                        replaced: f.get("replaced").and_then(Value::as_str).map(PathBuf::from),
                     })
                 })
                 .collect::<Option<Vec<_>>>()?,
@@ -157,6 +164,7 @@ mod tests {
             files: vec![HistoryFile {
                 from: r"D:\in\Dark ü.mkv".into(),
                 to: r"\\NAS\tv\Dark\Dark ü.mkv".into(),
+                replaced: Some(r"\\NAS\tv\Dark\.mediasort-replaced\Dark ü.mkv".into()),
             }],
             created: vec![r"\\NAS\tv\Dark".into()],
             generated: vec![],

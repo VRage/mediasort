@@ -55,6 +55,10 @@ pub struct ProcessArgs {
     /// Path separator of rendered names (default: the platform's)
     #[arg(long)]
     pub separator: Option<char>,
+    /// When the target exists: skip, better (replace it when the new file is better) or replace
+    /// (default: rename.conflict from the settings)
+    #[arg(long, value_parser = ["skip", "better", "replace"])]
+    pub conflict: Option<String>,
     /// Set from the settings file's folder, not on the command line.
     #[arg(skip)]
     pub cache_dir: Option<PathBuf>,
@@ -118,6 +122,7 @@ pub(crate) fn compose(args: &ProcessArgs, kind: Kind, settings: &Settings) -> Re
         separator: args.separator,
         kind,
         cache_dir: args.cache_dir.clone(),
+        conflict: args.conflict.clone(),
     };
     mediasort_bootstrap::compose(settings, &overrides)
         .map_err(|e| anyhow!("{} format: {}", e.kind, describe(&e.format, &e.error)))
@@ -350,10 +355,24 @@ pub(crate) fn write_item(
     counts: &mut Counts,
 ) -> Result<()> {
     match result {
-        ExecResult::Planned { source, target } | ExecResult::Done { source, target } => {
+        ExecResult::Planned { source, target } | ExecResult::Done { source, target, .. } => {
             counts.renamed += 1;
             writeln!(out, "{prefix}[{}] {}", label(action), source.display())?;
             writeln!(out, "    -> {}", target.display())?;
+            if let PlanOutcome::Rename {
+                replaces: Some(why),
+                ..
+            } = &item.outcome
+            {
+                writeln!(out, "    ! {why}")?;
+            }
+            if let ExecResult::Done {
+                replaced: Some(aside),
+                ..
+            } = result
+            {
+                writeln!(out, "    ! the old file is kept in {}", aside.display())?;
+            }
         }
         ExecResult::Skipped { source, reason } => {
             counts.skipped += 1;

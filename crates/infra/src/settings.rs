@@ -21,6 +21,7 @@ pub struct SettingsError(pub String);
 pub struct Settings {
     pub general: General,
     pub formats: Formats,
+    pub rename: Rename,
     pub tmdb: Tmdb,
     pub musicbrainz: MusicBrainz,
     pub anime: Anime,
@@ -104,6 +105,23 @@ pub struct Formats {
 #[serde(default)]
 pub struct Tmdb {
     pub api_key: String,
+}
+
+/// How files are renamed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rename {
+    /// When the target exists: "skip", "better" (replace it when the new file is better) or
+    /// "replace".
+    pub conflict: String,
+}
+
+impl Default for Rename {
+    fn default() -> Self {
+        Self {
+            conflict: "skip".into(),
+        }
+    }
 }
 
 /// Completing music tags online (no key needed).
@@ -291,6 +309,12 @@ movie = '{n} ({y})/{n} ({y}){" CD"+pi}'
 # Format for music, named from the tags (artist, album, title, track …); --music-format overrides it
 music = '{n}/{album}{" ("+y+")"}/{pi.pad(2)+" - "}{t}'
 
+[rename]
+# When the target already exists: "skip" (keep the existing file), "better" (replace it when the
+# new file has a better quality: resolution, HDR, codecs, size) or "replace" (always). Replaced
+# files go to a ".mediasort-replaced" folder next to them; undo puts them back.
+conflict = "skip"
+
 [tmdb]
 # Free API key from https://www.themoviedb.org/settings/api (v3 key or v4 read access token)
 api_key = ""
@@ -406,6 +430,7 @@ pub const KEYS: &[&str] = &[
     "formats.movie",
     "formats.music",
     "tmdb.api_key",
+    "rename.conflict",
     "musicbrainz.enabled",
     "anime.source",
     "anime.title",
@@ -488,8 +513,10 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
                 })?;
             value(seconds)
         }
-        "anime.source" | "anime.title" => {
-            let allowed: &[&str] = if key == "anime.source" {
+        "anime.source" | "anime.title" | "rename.conflict" => {
+            let allowed: &[&str] = if key == "rename.conflict" {
+                &["skip", "better", "replace"]
+            } else if key == "anime.source" {
                 &["tmdb", "anilist"]
             } else {
                 &["romaji", "english"]
@@ -749,6 +776,10 @@ mod tests {
         assert!(!load(&path).unwrap().musicbrainz.enabled);
         assert!(set(&path, "musicbrainz.enabled", "maybe").is_err());
         assert!(!s.anime.uses_anilist(), "TMDb by default");
+        assert_eq!(s.rename.conflict, "skip", "skip by default");
+        set(&path, "rename.conflict", "Better").unwrap();
+        assert_eq!(load(&path).unwrap().rename.conflict, "better");
+        assert!(set(&path, "rename.conflict", "sometimes").is_err());
         set(&path, "anime.source", "AniList").unwrap();
         set(&path, "anime.title", "english").unwrap();
         let anime = load(&path).unwrap().anime;

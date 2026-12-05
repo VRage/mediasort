@@ -128,6 +128,7 @@ Settings live in a TOML file: `%APPDATA%\mediasort\config.toml` on Windows,
 | `formats.series` | `{n} ({y})/Season {s.pad(2)}/{n} - {s00e00} - {t}` | series format, used when `rename` gets no `-f`/`-F` |
 | `formats.movie` | `{n} ({y})/{n} ({y}){" CD"+pi}` | movie format, used when `rename` gets no `-m`/`-M` |
 | `tmdb.api_key` | empty | TMDb v3 API key or v4 read access token |
+| `rename.conflict` | `skip` | when the target exists: `skip`, `better` or `replace` (see *Existing files*) |
 | `ffprobe.path` | `ffprobe` | ffprobe executable |
 | `watch.folders` | `[]` | folders for `watch` without arguments |
 | `watch.action` | `move` | what `watch` does: `move`, `copy`, `hardlink` or `test` |
@@ -251,6 +252,23 @@ Undo moves files back; copies and hard links are deleted, but only while the ori
 exists. Files that came back in the meantime are never overwritten. Folders mediasort created and
 playlists from post-processing are removed again (folders only when empty). Script effects
 (e.g. a library refresh) are not undone.
+
+## Existing files
+
+What happens when the target already exists is set in *Settings → Renaming* (`rename.conflict`),
+or per call with `rename --conflict`:
+
+- `skip` (default): the existing file stays, the new one is skipped – already in the preview.
+- `better`: the new file replaces the existing one only when it has a better quality, compared
+  in this order: resolution, HDR (Dolby Vision > HDR10+ > HDR10 > HLG), video codec
+  (AV1 > HEVC > VP9 > H.264), bit depth, audio (lossless > EAC3 > DTS > AC3 > AAC > MP3),
+  channels, then file size. Both files are read with ffprobe; the preview shows both qualities.
+- `replace`: the new file always replaces the existing one.
+
+Replaced files are never deleted: they move into a `.mediasort-replaced` folder next to them (on
+the same drive, so it is instant). Undo moves the new file back and puts the old one in its place
+again. Empty the `.mediasort-replaced` folders yourself once you are happy. Other files (cover,
+.nfo) are only replaced with `replace`.
 
 ## Rename files
 

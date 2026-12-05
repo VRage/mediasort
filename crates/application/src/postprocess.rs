@@ -578,6 +578,7 @@ mod tests {
                 outcome: PlanOutcome::Rename {
                     target: target.into(),
                     failures: vec![],
+                    replaces: None,
                 },
                 warnings: vec![],
                 extra: category.is_none(),
@@ -587,6 +588,7 @@ mod tests {
             ExecResult::Done {
                 source: source.into(),
                 target: target.into(),
+                replaced: None,
             },
         )
     }

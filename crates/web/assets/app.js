@@ -336,6 +336,7 @@ const Rename = {
           h("td", { class: "pick" }, pick),
           h("td", {}, name),
           h("td", {}, ...target,
+            item.replaces ? h("span", { class: "replace" }, "↻ " + item.replaces) : null,
             ...item.warnings.map(w => h("span", { class: "warn" }, "⚠ " + w)),
             item.empty_blocks.length ? h("details", {},
               h("summary", {}, `${item.empty_blocks.length} empty block(s)`),
@@ -938,6 +939,7 @@ const Settings = {
       f["tmdb.api_key"].placeholder = s.has_tmdb_key ? `set (${s.tmdb_key}) – leave empty to keep` : "not set";
       f["ffprobe.path"].value = s.ffprobe;
       f["musicbrainz.enabled"].checked = s.musicbrainz;
+      f["rename.conflict"].value = s.conflict;
       f["anime.source"].value = s.anime_source;
       f["anime.title"].value = s.anime_title;
       f["watch.folders"].value = s.watch_folders.join("\n");
@@ -961,6 +963,7 @@ const Settings = {
       "general.localize": [f["general.localize"].value.trim(), s.localize.join(", ")],
       "ffprobe.path": [f["ffprobe.path"].value.trim(), s.ffprobe],
       "musicbrainz.enabled": [String(f["musicbrainz.enabled"].checked), String(s.musicbrainz)],
+      "rename.conflict": [f["rename.conflict"].value, s.conflict],
       "anime.source": [f["anime.source"].value, s.anime_source],
       "anime.title": [f["anime.title"].value, s.anime_title],
       "watch.folders": [folders, s.watch_folders.join(",")],

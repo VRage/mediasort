@@ -182,6 +182,17 @@
         </div>
         <label>ffprobe <input name="ffprobe.path" type="text" placeholder="ffprobe"></label>
 
+        <h3>Renaming</h3>
+        <label>When the target already exists
+          <select name="rename.conflict">
+            <option value="skip">Keep the existing file (skip)</option>
+            <option value="better">Replace it when the new file is better</option>
+            <option value="replace">Always replace it</option>
+          </select>
+          <span class="hint">Better: resolution, then HDR, video codec, bit depth, audio, size. Replaced files go to a
+            <code>.mediasort-replaced</code> folder next to them; Undo puts them back.</span>
+        </label>
+
         <h3>Watcher</h3>
         <label>Folders (one per line)
           <textarea name="watch.folders" rows="3" spellcheck="false" placeholder="D:\Downloads"></textarea>

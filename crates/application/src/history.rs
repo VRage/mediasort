@@ -13,6 +13,8 @@ use crate::rename::{ExecResult, PlanItem, PlanOutcome, RenameAction};
 pub struct HistoryFile {
     pub from: PathBuf,
     pub to: PathBuf,
+    /// The file that was at `to` before and was set aside (undo puts it back).
+    pub replaced: Option<PathBuf>,
 }
 
 /// One executed rename run (Apply in the UI, one watcher check, one `rename` call).
@@ -130,9 +132,14 @@ impl HistoryService {
         let files: Vec<HistoryFile> = results
             .iter()
             .filter_map(|r| match r {
-                ExecResult::Done { source, target } => Some(HistoryFile {
+                ExecResult::Done {
+                    source,
+                    target,
+                    replaced,
+                } => Some(HistoryFile {
                     from: source.clone(),
                     to: target.clone(),
+                    replaced: replaced.clone(),
                 }),
                 _ => None,
             })
@@ -206,9 +213,17 @@ impl HistoryService {
             .files
             .iter()
             .rev()
-            .map(|file| UndoResult {
-                status: self.undo_file(run.action, file),
-                file: file.clone(),
+            .map(|file| {
+                let mut status = self.undo_file(run.action, file);
+                if matches!(status, UndoStatus::Restored | UndoStatus::Removed) {
+                    if let Err(e) = self.put_back(file) {
+                        status = UndoStatus::Failed(e);
+                    }
+                }
+                UndoResult {
+                    status,
+                    file: file.clone(),
+                }
             })
             .collect();
         for file in run.generated.iter().filter(|f| self.fs.exists(f)) {
@@ -224,6 +239,33 @@ impl HistoryService {
             })
             .map_err(|e| e.to_string())?;
         Ok(results)
+    }
+
+    /// Moves the file the run replaced back to its place.
+    fn put_back(&self, file: &HistoryFile) -> Result<(), String> {
+        let Some(aside) = &file.replaced else {
+            return Ok(());
+        };
+        if !self.fs.exists(aside) {
+            return Err(format!(
+                "the replaced file {} is gone, it cannot be put back",
+                aside.display()
+            ));
+        }
+        if self.fs.exists(&file.to) {
+            return Err(format!(
+                "{} exists, the replaced file stays in {}",
+                file.to.display(),
+                aside.display()
+            ));
+        }
+        self.fs
+            .move_file(aside, &file.to)
+            .map_err(|e| format!("cannot put the replaced file back: {e}"))?;
+        if let Some(dir) = aside.parent() {
+            let _ = self.fs.remove_dir(dir);
+        }
+        Ok(())
     }
 
     fn undo_file(&self, action: RenameAction, file: &HistoryFile) -> UndoStatus {
@@ -283,6 +325,7 @@ mod tests {
             outcome: PlanOutcome::Rename {
                 target: to.into(),
                 failures: vec![],
+                replaces: None,
             },
             warnings: vec![],
             extra: false,
@@ -305,7 +348,26 @@ mod tests {
         ExecResult::Done {
             source: from.into(),
             target: to.into(),
+            replaced: None,
         }
+    }
+
+    #[test]
+    fn undo_puts_a_replaced_file_back() {
+        let (fs, h) = setup(&["/tv/A/a.mkv", "/tv/A/.mediasort-replaced/a.mkv"]);
+        let result = ExecResult::Done {
+            source: "/in/a.mkv".into(),
+            target: "/tv/A/a.mkv".into(),
+            replaced: Some("/tv/A/.mediasort-replaced/a.mkv".into()),
+        };
+        let id = h
+            .record(RenameAction::Move, "rename", &[result], vec![])
+            .unwrap()
+            .unwrap();
+        let undone = h.undo(id).unwrap();
+        assert_eq!(undone[0].status, UndoStatus::Restored);
+        assert_eq!(fs.files(), ["/in/a.mkv", "/tv/A/a.mkv"].map(PathBuf::from));
+        assert!(!fs.is_dir(Path::new("/tv/A/.mediasort-replaced")));
     }
 
     #[test]
@@ -346,7 +408,8 @@ mod tests {
             runs[1].files,
             vec![HistoryFile {
                 from: "/in/a.mkv".into(),
-                to: "/tv/A/a.mkv".into()
+                to: "/tv/A/a.mkv".into(),
+                replaced: None,
             }]
         );
     }

@@ -58,15 +58,27 @@ impl Log {
     }
 
     fn push_event(&self, event: &WatchEvent) {
-        let warnings = event.item.warnings.join("; ");
+        let mut warnings = event.item.warnings.clone();
+        if let ExecResult::Done {
+            replaced: Some(aside),
+            ..
+        } = &event.result
+        {
+            warnings.push(format!(
+                "replaced the existing file (kept in {})",
+                aside.display()
+            ));
+        }
+        let warnings = warnings.join("; ");
         match &event.result {
-            ExecResult::Done { source, target } | ExecResult::Planned { source, target } => self
-                .push(
+            ExecResult::Done { source, target, .. } | ExecResult::Planned { source, target } => {
+                self.push(
                     "move",
                     Some(source.display().to_string()),
                     Some(target.display().to_string()),
                     warnings,
-                ),
+                )
+            }
             ExecResult::Skipped { source, reason } => self.push(
                 "skip",
                 Some(source.display().to_string()),

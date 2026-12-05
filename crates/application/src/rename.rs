@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use mediasort_format::{BlockFailure, Format, MethodRegistry, RenderOptions};
 
-use mediasort_domain::{Episode, Movie, ReleaseInfo, Track};
+use mediasort_domain::{Episode, Movie, Quality, ReleaseInfo, Track};
 
 use crate::bindings::{FileContext, episode_bindings, movie_bindings, music_bindings};
 use crate::media_files::{MediaKind, companion_video, extension, media_kind, subtitle_language};
@@ -74,6 +74,14 @@ pub enum SkipReason {
     NoFileName(String),
     AlreadyNamed,
     DuplicateTarget(PathBuf),
+    /// The target exists and conflicts are skipped (see [`Conflict::Skip`]).
+    TargetExists(PathBuf),
+    /// The target exists and is at least as good (see [`Conflict::Better`]).
+    ExistingIsBetter {
+        target: PathBuf,
+        existing: String,
+        new: String,
+    },
 }
 
 impl fmt::Display for SkipReason {
@@ -106,6 +114,11 @@ impl fmt::Display for SkipReason {
             SkipReason::DuplicateTarget(t) => {
                 write!(f, "another file is renamed to {}", t.display())
             }
+            SkipReason::TargetExists(t) => write!(f, "{} already exists", t.display()),
+            SkipReason::ExistingIsBetter { existing, new, .. } => write!(
+                f,
+                "the existing file is as good or better ({existing}) than this one ({new})"
+            ),
         }
     }
 }
@@ -145,9 +158,42 @@ pub enum PlanOutcome {
     Rename {
         target: PathBuf,
         failures: Vec<BlockFailure>,
+        /// The target exists and is replaced; why (shown to the user).
+        replaces: Option<String>,
     },
     Skip(SkipReason),
 }
+
+/// What happens when a target already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Conflict {
+    /// Keep the existing file, skip the new one.
+    #[default]
+    Skip,
+    /// Replace the existing file when the new one has a better quality (resolution, HDR,
+    /// codecs, size).
+    Better,
+    /// Always replace the existing file.
+    Replace,
+}
+
+impl FromStr for Conflict {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "skip" => Ok(Conflict::Skip),
+            "better" | "auto" => Ok(Conflict::Better),
+            "replace" | "override" => Ok(Conflict::Replace),
+            other => Err(format!(
+                "unknown conflict handling {other:?} (skip, better or replace)"
+            )),
+        }
+    }
+}
+
+/// Replaced files are moved into this folder next to them (undo brings them back).
+pub const REPLACED_DIR: &str = ".mediasort-replaced";
 
 /// What a media file was recognized as; each category has its own format and post-processing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -227,6 +273,8 @@ pub enum ExecResult {
     Done {
         source: PathBuf,
         target: PathBuf,
+        /// Where the file that was at `target` went (see [`REPLACED_DIR`]).
+        replaced: Option<PathBuf>,
     },
     Skipped {
         source: PathBuf,
@@ -261,6 +309,7 @@ pub struct RenameService {
     track_resolver: Option<Arc<dyn TrackResolver>>,
     /// Matches picked by the user: (category, title key) → database id.
     matches: HashMap<(Category, String), u64>,
+    conflict: Conflict,
 }
 
 impl RenameService {
@@ -278,7 +327,14 @@ impl RenameService {
             tag_reader: None,
             track_resolver: None,
             matches: HashMap::new(),
+            conflict: Conflict::Skip,
         }
+    }
+
+    /// What to do with targets that already exist.
+    pub fn with_conflict(mut self, conflict: Conflict) -> Self {
+        self.conflict = conflict;
+        self
     }
 
     /// Uses these database ids instead of searching: (category, [`match_key`] of the title) → id.
@@ -407,6 +463,7 @@ impl RenameService {
             &mut warnings,
             (&mut category, &mut matched),
         );
+        let outcome = self.check_existing(path, outcome, true);
         PlanItem {
             source: path.to_path_buf(),
             outcome,
@@ -415,6 +472,53 @@ impl RenameService {
             category,
             matched,
         }
+    }
+
+    /// Applies the conflict handling when the target already exists. Other files (`media` false)
+    /// are only replaced with [`Conflict::Replace`].
+    fn check_existing(&self, source: &Path, outcome: PlanOutcome, media: bool) -> PlanOutcome {
+        let PlanOutcome::Rename {
+            target, failures, ..
+        } = outcome
+        else {
+            return outcome;
+        };
+        let same_file =
+            target.to_string_lossy().to_lowercase() == source.to_string_lossy().to_lowercase();
+        if same_file || !self.fs.exists(&target) {
+            return PlanOutcome::Rename {
+                target,
+                failures,
+                replaces: None,
+            };
+        }
+        let replaces = match (self.conflict, media) {
+            (Conflict::Replace, _) => "replaces the existing file".to_string(),
+            (Conflict::Better, true) => {
+                let new = self.quality(source);
+                let existing = self.quality(&target);
+                if new <= existing {
+                    return PlanOutcome::Skip(SkipReason::ExistingIsBetter {
+                        target,
+                        existing: existing.to_string(),
+                        new: new.to_string(),
+                    });
+                }
+                format!("replaces the existing file: {existing} → {new}")
+            }
+            _ => return PlanOutcome::Skip(SkipReason::TargetExists(target)),
+        };
+        PlanOutcome::Rename {
+            target,
+            failures,
+            replaces: Some(replaces),
+        }
+    }
+
+    fn quality(&self, path: &Path) -> Quality {
+        let info = self.inspector.as_ref().and_then(|i| i.inspect(path).ok());
+        let size = self.fs.stat(path).map_or(0, |s| s.size);
+        Quality::of(info.as_ref(), size)
     }
 
     /// Files in the input folders that are no media files (cover.jpg, .nfo, .cue …),
@@ -437,9 +541,15 @@ impl RenameService {
         let mut votes: HashMap<PathBuf, HashMap<PathBuf, usize>> = HashMap::new();
         let mut taken = BTreeSet::new();
         for item in media {
-            if let (Some(dir), PlanOutcome::Rename { target, .. }) =
-                (item.source.parent(), &item.outcome)
-            {
+            // A media file kept out because its target exists still says where its folder goes.
+            let target = match &item.outcome {
+                PlanOutcome::Rename { target, .. } => Some(target),
+                PlanOutcome::Skip(
+                    SkipReason::TargetExists(target) | SkipReason::ExistingIsBetter { target, .. },
+                ) => Some(target),
+                PlanOutcome::Skip(_) => None,
+            };
+            if let (Some(dir), Some(target)) = (item.source.parent(), target) {
                 taken.insert(target.clone());
                 if let Some(target_dir) = target.parent() {
                     *votes
@@ -469,10 +579,12 @@ impl RenameService {
                         } else if !taken.insert(target.clone()) {
                             PlanOutcome::Skip(SkipReason::DuplicateTarget(target))
                         } else {
-                            PlanOutcome::Rename {
+                            let planned = PlanOutcome::Rename {
                                 target,
                                 failures: vec![],
-                            }
+                                replaces: None,
+                            };
+                            self.check_existing(&source, planned, false)
                         }
                     }
                     _ => PlanOutcome::Skip(SkipReason::NoMediaInFolder),
@@ -607,6 +719,7 @@ impl RenameService {
         PlanOutcome::Rename {
             target,
             failures: rendered.failures,
+            replaces: None,
         }
     }
 
@@ -749,16 +862,32 @@ impl RenameService {
                     reason: reason.to_string(),
                 };
             }
-            PlanOutcome::Rename { target, .. } => target.clone(),
+            PlanOutcome::Rename {
+                target, replaces, ..
+            } => (target.clone(), replaces.is_some()),
         };
+        let (target, replace) = target;
         if action == RenameAction::Test {
             return ExecResult::Planned { source, target };
         }
+        let mut replaced = None;
         if self.fs.exists(&target) {
-            return ExecResult::Skipped {
-                source,
-                reason: format!("{} already exists", target.display()),
-            };
+            if !replace {
+                return ExecResult::Skipped {
+                    source,
+                    reason: format!("{} already exists", target.display()),
+                };
+            }
+            match self.set_aside(&target) {
+                Ok(aside) => replaced = Some(aside),
+                Err(e) => {
+                    return ExecResult::Failed {
+                        source,
+                        target,
+                        error: format!("cannot move the existing file away: {e}"),
+                    };
+                }
+            }
         }
         let result = target
             .parent()
@@ -770,13 +899,43 @@ impl RenameService {
                 RenameAction::Test => unreachable!("handled above"),
             });
         match result {
-            Ok(()) => ExecResult::Done { source, target },
-            Err(e) => ExecResult::Failed {
+            Ok(()) => ExecResult::Done {
                 source,
                 target,
-                error: e.to_string(),
+                replaced,
             },
+            Err(e) => {
+                // Put the replaced file back.
+                if let Some(aside) = &replaced {
+                    let _ = self.fs.move_file(aside, &target);
+                }
+                ExecResult::Failed {
+                    source,
+                    target,
+                    error: e.to_string(),
+                }
+            }
         }
+    }
+
+    /// Moves an existing target into [`REPLACED_DIR`] next to it (same drive, so it is quick);
+    /// returns where it went.
+    fn set_aside(&self, target: &Path) -> std::io::Result<PathBuf> {
+        let dir = target.parent().unwrap_or(Path::new("")).join(REPLACED_DIR);
+        self.fs.create_dir_all(&dir)?;
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+            _ => (name.to_string(), String::new()),
+        };
+        let mut aside = dir.join(name.as_ref());
+        let mut n = 2;
+        while self.fs.exists(&aside) {
+            aside = dir.join(format!("{stem} ({n}){ext}"));
+            n += 1;
+        }
+        self.fs.move_file(target, &aside)?;
+        Ok(aside)
     }
 }
 
@@ -1073,6 +1232,7 @@ mod tests {
         let renamed = |target: &str| PlanOutcome::Rename {
             target: PathBuf::from(target),
             failures: vec![],
+            replaces: None,
         };
         assert_eq!(
             outcome("no album.flac"),
@@ -1306,7 +1466,8 @@ mod tests {
             extras[0].outcome,
             PlanOutcome::Rename {
                 target: PathBuf::from("/music/Queen/A Night at the Opera (1975)/cover.jpg"),
-                failures: vec![]
+                failures: vec![],
+                replaces: None,
             }
         );
         assert_eq!(
@@ -1351,7 +1512,8 @@ mod tests {
             cover.outcome,
             PlanOutcome::Rename {
                 target: PathBuf::from("/music/Two/cover.jpg"),
-                failures: vec![]
+                failures: vec![],
+                replaces: None,
             }
         );
         let again = s.plan_extras(&[PathBuf::from("/in"), PathBuf::from("/in")], &media);
@@ -1912,6 +2074,109 @@ mod tests {
         assert!(
             matches!(&results[1], ExecResult::Skipped { reason, .. } if reason == "not recognized as an episode or movie")
         );
+    }
+
+    fn hd(height: u32) -> mediasort_domain::MediaInfo {
+        mediasort_domain::MediaInfo {
+            video: vec![mediasort_domain::VideoStream::new(height * 16 / 9, height)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn existing_targets_are_skipped_replaced_or_compared() {
+        let files = ["/in/Dark.S01E01.mkv", "/tv/Dark.mkv"];
+        let inspector = || {
+            let mut stub = crate::testing::StubInspector::default();
+            stub.0.insert("/in/Dark.S01E01.mkv".into(), hd(1080));
+            stub.0.insert("/tv/Dark.mkv".into(), hd(720));
+            Arc::new(stub)
+        };
+        let plan_with = |conflict, fs: Arc<InMemoryFileSystem>| {
+            let s = service(fs)
+                .with_inspector(inspector())
+                .with_conflict(conflict);
+            s.plan(&[PathBuf::from("/in")], &format("/tv/{n}"), &SLASH)
+                .remove(0)
+                .outcome
+        };
+        assert_eq!(
+            plan_with(Conflict::Skip, fs(&files)),
+            PlanOutcome::Skip(SkipReason::TargetExists("/tv/Dark.mkv".into()))
+        );
+        let PlanOutcome::Rename {
+            replaces: Some(why),
+            ..
+        } = plan_with(Conflict::Better, fs(&files))
+        else {
+            panic!("1080p replaces 720p");
+        };
+        assert!(why.contains("720p") && why.contains("1080p"), "{why}");
+        assert!(matches!(
+            plan_with(Conflict::Replace, fs(&files)),
+            PlanOutcome::Rename {
+                replaces: Some(_),
+                ..
+            }
+        ));
+
+        // The existing file is better: kept.
+        let worse = {
+            let mut stub = crate::testing::StubInspector::default();
+            stub.0.insert("/in/Dark.S01E01.mkv".into(), hd(480));
+            stub.0.insert("/tv/Dark.mkv".into(), hd(720));
+            Arc::new(stub)
+        };
+        let s = service(fs(&files))
+            .with_inspector(worse)
+            .with_conflict(Conflict::Better);
+        let plan = s.plan(&[PathBuf::from("/in")], &format("/tv/{n}"), &SLASH);
+        assert!(
+            matches!(&plan[0].outcome, PlanOutcome::Skip(SkipReason::ExistingIsBetter { existing, .. }) if existing.starts_with("720p")),
+            "{plan:?}"
+        );
+        assert_eq!("better".parse::<Conflict>(), Ok(Conflict::Better));
+        assert!("maybe".parse::<Conflict>().is_err());
+    }
+
+    #[test]
+    fn replacing_sets_the_old_file_aside() {
+        let fs = fs(&[
+            "/in/Dark.S01E01.mkv",
+            "/tv/Dark.mkv",
+            "/tv/.mediasort-replaced/Dark.mkv",
+        ]);
+        let s = service(fs.clone()).with_conflict(Conflict::Replace);
+        let plan = s.plan(&[PathBuf::from("/in")], &format("/tv/{n}"), &SLASH);
+        let results = s.execute(&plan, RenameAction::Move);
+        assert_eq!(
+            results[0],
+            ExecResult::Done {
+                source: "/in/Dark.S01E01.mkv".into(),
+                target: "/tv/Dark.mkv".into(),
+                replaced: Some("/tv/.mediasort-replaced/Dark (2).mkv".into()),
+            }
+        );
+        assert_eq!(
+            fs.files(),
+            [
+                "/tv/.mediasort-replaced/Dark (2).mkv",
+                "/tv/.mediasort-replaced/Dark.mkv",
+                "/tv/Dark.mkv"
+            ]
+            .map(PathBuf::from)
+        );
+
+        // A failed move puts the old file back.
+        let fs2 = self::fs(&["/in/Dark.S01E01.mkv", "/tv/Dark.mkv"]);
+        fs2.fail_on("/in/Dark.S01E01.mkv");
+        let s = service(fs2.clone()).with_conflict(Conflict::Replace);
+        let plan = s.plan(&[PathBuf::from("/in")], &format("/tv/{n}"), &SLASH);
+        assert!(matches!(
+            s.execute(&plan, RenameAction::Move)[0],
+            ExecResult::Failed { .. }
+        ));
+        assert!(fs2.exists(Path::new("/tv/Dark.mkv")), "{:?}", fs2.files());
     }
 
     #[test]

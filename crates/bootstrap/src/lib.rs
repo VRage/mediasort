@@ -71,6 +71,8 @@ pub struct Overrides {
     pub kind: Kind,
     /// Folder for answers of online databases (see [`cache_dir`]); `None`: nothing is kept.
     pub cache_dir: Option<PathBuf>,
+    /// Conflict handling instead of `rename.conflict` from the settings.
+    pub conflict: Option<String>,
 }
 
 /// A format that does not parse; `kind` is "series", "movie" or "music".
@@ -210,7 +212,15 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         episodes.clone(),
     )
     .with_movie_resolver(movies.clone())
-    .with_tag_reader(Arc::new(LoftyTagReader));
+    .with_tag_reader(Arc::new(LoftyTagReader))
+    .with_conflict(
+        overrides
+            .conflict
+            .as_deref()
+            .unwrap_or(&settings.rename.conflict)
+            .parse()
+            .unwrap_or_default(),
+    );
     if settings.musicbrainz.enabled && !overrides.offline {
         let mut musicbrainz = MusicBrainzResolver::new(Arc::new(UreqHttpClient::new()));
         if let Some(dir) = &overrides.cache_dir {
