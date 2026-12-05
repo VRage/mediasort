@@ -23,7 +23,13 @@ pub trait HttpClient: Send + Sync {
         query: &[(&str, &str)],
         headers: &[(&str, &str)],
     ) -> Result<String, HttpError>;
+
+    /// GET `url` and return the raw body (pictures).
+    fn get_bytes(&self, url: &str) -> Result<Vec<u8>, HttpError>;
 }
+
+/// Downloads larger than this are refused (artwork is a few MB at most).
+const MAX_DOWNLOAD: u64 = 40 * 1024 * 1024;
 
 /// [`HttpClient`] backed by `ureq` (rustls, no OpenSSL – builds everywhere incl. Docker/QNAP).
 pub struct UreqHttpClient {
@@ -68,6 +74,32 @@ impl HttpClient for UreqHttpClient {
             Ok(response) => response
                 .into_string()
                 .map_err(|e| HttpError::Transport(e.to_string())),
+            Err(ureq::Error::Status(code, response)) => Err(HttpError::Status(
+                code,
+                response.into_string().unwrap_or_default(),
+            )),
+            Err(ureq::Error::Transport(t)) => Err(HttpError::Transport(t.to_string())),
+        }
+    }
+
+    fn get_bytes(&self, url: &str) -> Result<Vec<u8>, HttpError> {
+        use std::io::Read;
+        match self.agent.get(url).call() {
+            Ok(response) => {
+                let mut bytes = Vec::new();
+                response
+                    .into_reader()
+                    .take(MAX_DOWNLOAD + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| HttpError::Transport(e.to_string()))?;
+                if bytes.len() as u64 > MAX_DOWNLOAD {
+                    return Err(HttpError::Transport(format!(
+                        "{url} is larger than {} MB",
+                        MAX_DOWNLOAD / 1024 / 1024
+                    )));
+                }
+                Ok(bytes)
+            }
             Err(ureq::Error::Status(code, response)) => Err(HttpError::Status(
                 code,
                 response.into_string().unwrap_or_default(),
@@ -130,6 +162,23 @@ mod tests {
                 .contains("authorization: bearer x")
         );
         assert!(request.contains("mediasort/"));
+    }
+
+    #[test]
+    fn get_bytes_returns_the_raw_body() {
+        let (base, server) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\u{1}\u{2}\u{3}\u{4}",
+        );
+        let body = UreqHttpClient::new()
+            .get_bytes(&format!("{base}/t/p/original/a.jpg"))
+            .unwrap();
+        assert_eq!(body, vec![1, 2, 3, 4]);
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .starts_with("GET /t/p/original/a.jpg ")
+        );
     }
 
     #[test]

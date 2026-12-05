@@ -1,13 +1,13 @@
 //! Use case: steps that run after files were renamed – built-in ones (playlists, time stamps)
 //! and user scripts. Each category (series, movie, music) has its own list of steps.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::media_files::{MediaKind, media_kind};
-use crate::ports::{FileSystem, ScriptRunner};
-use crate::rename::{Category, ExecResult, PlanItem, RenameAction};
+use crate::ports::{FileSystem, MediaDetails, MetadataProvider, ScriptRunner};
+use crate::rename::{Category, ExecResult, Match, PlanItem, RenameAction};
 
 /// A step that comes with mediasort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +29,19 @@ pub const BUILTINS: &[Builtin] = &[
         label: "Update time stamp",
         description: "Sets the modification time of the new files to now, \
                       so media servers list them as new.",
+    },
+    Builtin {
+        id: "artwork",
+        label: "Download artwork",
+        description: "Series and movies: poster.jpg and fanart.jpg from TMDb into the movie folder \
+                      or the series folder (above Season folders). Existing pictures are kept.",
+    },
+    Builtin {
+        id: "nfo",
+        label: "Write NFO",
+        description: "Series and movies: tvshow.nfo in the series folder, <video name>.nfo next to \
+                      a movie – title, plot, genres and ids for Kodi, Jellyfin, Emby and Plex \
+                      add-ons. Existing NFO files are kept.",
     },
 ];
 
@@ -123,7 +136,14 @@ pub fn created_files(reports: &[PostReport]) -> Vec<PathBuf> {
 pub struct PostProcessor {
     fs: Arc<dyn FileSystem>,
     runner: Option<Arc<dyn ScriptRunner>>,
+    metadata: Option<Arc<dyn MetadataProvider>>,
     config: PostConfig,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MediaStep {
+    Artwork,
+    Nfo,
 }
 
 /// Script output shown in reports is cut after this many characters.
@@ -134,8 +154,15 @@ impl PostProcessor {
         Self {
             fs,
             runner: None,
+            metadata: None,
             config,
         }
+    }
+
+    /// Enables artwork and NFO files (TMDb).
+    pub fn with_metadata(mut self, metadata: Arc<dyn MetadataProvider>) -> Self {
+        self.metadata = Some(metadata);
+        self
     }
 
     /// Enables user scripts.
@@ -158,11 +185,19 @@ impl PostProcessor {
             return Vec::new();
         }
         let mut done: BTreeMap<Category, Vec<PathBuf>> = BTreeMap::new();
+        let mut matched: BTreeMap<Category, Vec<(PathBuf, &Match)>> = BTreeMap::new();
         for (item, result) in executed {
             if let (Some(category), ExecResult::Done { target, .. }) = (item.category, result) {
                 done.entry(category).or_default().push(target.clone());
+                if let Some(m) = &item.matched {
+                    matched
+                        .entry(category)
+                        .or_default()
+                        .push((target.clone(), m));
+                }
             }
         }
+        let mut details = HashMap::new();
         let mut reports = Vec::new();
         for (category, files) in done {
             for step in self.config.steps(category) {
@@ -170,6 +205,15 @@ impl PostProcessor {
                 let outcome = match step.as_str() {
                     "playlist" => self.playlists(category, &files, &mut created),
                     "touch" => self.touch(&files),
+                    "artwork" | "nfo" => {
+                        let step = if step == "nfo" {
+                            MediaStep::Nfo
+                        } else {
+                            MediaStep::Artwork
+                        };
+                        let entries = matched.get(&category).map(Vec::as_slice).unwrap_or(&[]);
+                        self.media_files(step, category, entries, &mut details, &mut created)
+                    }
                     name => self.script(name, category, action, &files),
                 };
                 let (ok, message) = match outcome {
@@ -243,6 +287,131 @@ impl PostProcessor {
         }
     }
 
+    /// Artwork or NFO files for every series/movie (by TMDb id) among the renamed files.
+    fn media_files(
+        &self,
+        step: MediaStep,
+        category: Category,
+        entries: &[(PathBuf, &Match)],
+        details: &mut HashMap<(Category, u64), Option<MediaDetails>>,
+        created: &mut Vec<PathBuf>,
+    ) -> Result<String, String> {
+        if category == Category::Music {
+            return Ok("only for series and movies".into());
+        }
+        let provider = self
+            .metadata
+            .as_ref()
+            .ok_or("needs a TMDb API key (Settings)")?;
+        let mut by_id: BTreeMap<u64, Vec<&PathBuf>> = BTreeMap::new();
+        let mut unmatched = 0;
+        for (target, m) in entries {
+            match m.id {
+                Some(id) => by_id.entry(id).or_default().push(target),
+                None => unmatched += 1,
+            }
+        }
+        let mut written = Vec::new();
+        let mut kept = 0;
+        let mut errors = Vec::new();
+        for (id, targets) in by_id {
+            let found = match details.get(&(category, id)) {
+                Some(found) => Ok(found.clone()),
+                None => {
+                    let found = if category == Category::Series {
+                        provider.series_details(id)
+                    } else {
+                        provider.movie_details(id)
+                    };
+                    if let Ok(found) = &found {
+                        details.insert((category, id), found.clone());
+                    }
+                    found
+                }
+            };
+            let info = match found {
+                Ok(Some(info)) => info,
+                Ok(None) => {
+                    errors.push(format!("TMDb {id}: not found"));
+                    continue;
+                }
+                Err(e) => {
+                    errors.push(format!("TMDb {id}: {e}"));
+                    continue;
+                }
+            };
+            let Some(first) = targets.first().and_then(|t| t.parent()) else {
+                continue;
+            };
+            let folder = if category == Category::Series {
+                series_folder(first)
+            } else {
+                first.to_path_buf()
+            };
+            let mut files: Vec<(PathBuf, Option<String>)> = Vec::new();
+            match step {
+                MediaStep::Artwork => {
+                    for (name, url) in [("poster.jpg", &info.poster), ("fanart.jpg", &info.fanart)]
+                    {
+                        if let Some(url) = url {
+                            files.push((folder.join(name), Some(url.clone())));
+                        }
+                    }
+                }
+                MediaStep::Nfo if category == Category::Series => {
+                    files.push((folder.join("tvshow.nfo"), None));
+                }
+                MediaStep::Nfo => {
+                    let videos = targets
+                        .iter()
+                        .filter(|t| media_kind(t) == Some(MediaKind::Video))
+                        .map(|t| (t.with_extension("nfo"), None));
+                    files.extend(videos);
+                }
+            }
+            for (path, url) in files {
+                if self.fs.exists(&path) {
+                    kept += 1;
+                    continue;
+                }
+                let bytes = match &url {
+                    Some(url) => match provider.download(url) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            errors.push(format!("{}: {e}", path.display()));
+                            continue;
+                        }
+                    },
+                    None => nfo(category, &info).into_bytes(),
+                };
+                match self.fs.write_file(&path, &bytes) {
+                    Ok(()) => {
+                        written.push(path.display().to_string());
+                        created.push(path);
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", path.display())),
+                }
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        let mut parts = Vec::new();
+        if !written.is_empty() {
+            parts.push(written.join("; "));
+        }
+        if kept > 0 {
+            parts.push(format!("{kept} existing file(s) kept"));
+        }
+        if unmatched > 0 {
+            parts.push(format!("{unmatched} file(s) without a TMDb match"));
+        }
+        if parts.is_empty() {
+            parts.push("nothing to do".into());
+        }
+        Ok(parts.join("; "))
+    }
+
     fn touch(&self, files: &[PathBuf]) -> Result<String, String> {
         let errors: Vec<String> = files
             .iter()
@@ -300,6 +469,83 @@ impl PostProcessor {
     }
 }
 
+/// The series folder: the folder of an episode, or the one above when that is a season folder
+/// (`Season 01`, `Staffel 1`, `S01`, `Specials`).
+fn series_folder(episode_dir: &Path) -> PathBuf {
+    let name = episode_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let number = ["season", "staffel", "saison", "temporada", "stagione", "s"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .map(|rest| rest.trim_start_matches([' ', '.', '_', '-']))
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
+    match episode_dir.parent() {
+        Some(parent) if number || name == "specials" => parent.to_path_buf(),
+        _ => episode_dir.to_path_buf(),
+    }
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Kodi-style NFO (`<tvshow>` or `<movie>`), also read by Jellyfin and Emby.
+fn nfo(category: Category, info: &MediaDetails) -> String {
+    let root = if category == Category::Series {
+        "tvshow"
+    } else {
+        "movie"
+    };
+    let mut out =
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<{root}>\n");
+    let mut tag = |name: &str, value: &str| {
+        if !value.trim().is_empty() {
+            out.push_str(&format!(
+                "  <{name}>{}</{name}>\n",
+                xml_escape(value.trim())
+            ));
+        }
+    };
+    tag("title", &info.title);
+    tag("originaltitle", &info.original_title);
+    tag(
+        "year",
+        &info.year.map(|y| y.to_string()).unwrap_or_default(),
+    );
+    tag("premiered", info.premiered.as_deref().unwrap_or_default());
+    tag("plot", &info.plot);
+    tag(
+        "rating",
+        &info.rating.map(|r| format!("{r:.1}")).unwrap_or_default(),
+    );
+    for genre in &info.genres {
+        tag("genre", genre);
+    }
+    let ids = [
+        ("tmdb", info.ids.tmdb.map(|i| i.to_string())),
+        ("imdb", info.ids.imdb.clone()),
+        ("tvdb", info.ids.tvdb.map(|i| i.to_string())),
+    ];
+    let mut first = true;
+    for (kind, id) in ids {
+        if let Some(id) = id.filter(|i| !i.is_empty()) {
+            let default = if first { " default=\"true\"" } else { "" };
+            first = false;
+            out.push_str(&format!(
+                "  <uniqueid type=\"{kind}\"{default}>{}</uniqueid>\n",
+                xml_escape(&id)
+            ));
+        }
+    }
+    out.push_str(&format!("</{root}>\n"));
+    out
+}
+
 /// Distinct parent folders, sorted.
 fn folders(files: &[PathBuf]) -> Vec<PathBuf> {
     files
@@ -321,6 +567,7 @@ fn shorten(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::PortError;
     use crate::rename::PlanOutcome;
     use crate::testing::{InMemoryFileSystem, RecordingRunner};
 
@@ -428,6 +675,197 @@ mod tests {
             text,
             "#EXTM3U\n01 - A.mp3\n02 - b.flac\n10 - older run.mp3\n"
         );
+    }
+
+    struct FakeTmdb;
+
+    impl MetadataProvider for FakeTmdb {
+        fn series_details(&self, id: u64) -> Result<Option<MediaDetails>, PortError> {
+            Ok((id == 70523).then(|| MediaDetails {
+                title: "Dark".into(),
+                year: Some(2017),
+                plot: "Kids & <secrets>".into(),
+                genres: vec!["Drama".into(), "Mystery".into()],
+                ids: mediasort_domain::ExternalIds {
+                    tmdb: Some(70523),
+                    tvdb: Some(334824),
+                    imdb: Some("tt5753856".into()),
+                    anidb: None,
+                },
+                poster: Some("https://img/poster".into()),
+                fanart: None,
+                ..Default::default()
+            }))
+        }
+        fn movie_details(&self, id: u64) -> Result<Option<MediaDetails>, PortError> {
+            Ok(Some(MediaDetails {
+                title: format!("Movie {id}"),
+                ids: mediasort_domain::ExternalIds {
+                    tmdb: Some(id),
+                    ..Default::default()
+                },
+                poster: Some("https://img/broken".into()),
+                fanart: Some("https://img/fanart".into()),
+                ..Default::default()
+            }))
+        }
+        fn download(&self, url: &str) -> Result<Vec<u8>, PortError> {
+            if url.ends_with("broken") {
+                return Err(PortError("HTTP 404".into()));
+            }
+            Ok(format!("image {url}").into_bytes())
+        }
+    }
+
+    fn matched(
+        mut entry: (PlanItem, ExecResult),
+        category: Category,
+        id: Option<u64>,
+    ) -> (PlanItem, ExecResult) {
+        entry.0.matched = Some(Match {
+            category,
+            title: "x".into(),
+            year: None,
+            id,
+            query: "x".into(),
+            query_year: None,
+        });
+        entry
+    }
+
+    #[test]
+    fn artwork_and_nfo_go_to_the_series_folder_and_existing_files_are_kept() {
+        let fs = Arc::new(InMemoryFileSystem::with_files(&[
+            "/tv/Dark/Season 01/Dark - S01E01.mkv",
+            "/tv/Dark/Season 01/Dark - S01E02.mkv",
+            "/tv/Dark/fanart.jpg",
+        ]));
+        let series = |n: u32, id| {
+            matched(
+                item(
+                    &format!("/in/{n}.mkv"),
+                    &format!("/tv/Dark/Season 01/Dark - S01E0{n}.mkv"),
+                    Some(Category::Series),
+                ),
+                Category::Series,
+                id,
+            )
+        };
+        let items = [
+            series(1, Some(70523)),
+            series(2, Some(70523)),
+            series(3, None),
+        ];
+        let mut config = config(&[], &[], &[]);
+        config.series = vec!["artwork".into(), "nfo".into()];
+        let post = PostProcessor::new(fs.clone(), config.clone()).with_metadata(Arc::new(FakeTmdb));
+        let reports = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move);
+        assert!(reports.iter().all(|r| r.ok), "{reports:?}");
+        assert_eq!(
+            created_files(&reports),
+            vec![
+                PathBuf::from("/tv/Dark/poster.jpg"),
+                PathBuf::from("/tv/Dark/tvshow.nfo")
+            ]
+        );
+        assert!(
+            reports[1]
+                .message
+                .contains("1 file(s) without a TMDb match"),
+            "{reports:?}"
+        );
+        let contents = fs.contents.lock().unwrap();
+        assert_eq!(
+            contents[&PathBuf::from("/tv/Dark/poster.jpg")],
+            b"image https://img/poster"
+        );
+        let nfo =
+            String::from_utf8(contents[&PathBuf::from("/tv/Dark/tvshow.nfo")].clone()).unwrap();
+        assert!(
+            nfo.contains("<tvshow>\n  <title>Dark</title>\n  <year>2017</year>\n"),
+            "{nfo}"
+        );
+        assert!(
+            nfo.contains("<plot>Kids &amp; &lt;secrets&gt;</plot>"),
+            "{nfo}"
+        );
+        assert!(nfo.contains("<genre>Mystery</genre>"), "{nfo}");
+        assert!(
+            nfo.contains("<uniqueid type=\"tmdb\" default=\"true\">70523</uniqueid>"),
+            "{nfo}"
+        );
+        assert!(
+            nfo.contains("<uniqueid type=\"tvdb\">334824</uniqueid>"),
+            "{nfo}"
+        );
+        drop(contents);
+
+        let again = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move);
+        assert!(created_files(&again).is_empty());
+        assert!(
+            again[0].message.contains("1 existing file(s) kept"),
+            "{again:?}"
+        );
+
+        let offline = PostProcessor::new(fs.clone(), config);
+        let reports = offline.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move);
+        assert!(!reports[0].ok && reports[0].message.contains("TMDb API key"));
+    }
+
+    #[test]
+    fn movie_nfo_sits_next_to_each_video_and_download_errors_are_reported() {
+        let fs = Arc::new(InMemoryFileSystem::with_files(&[
+            "/movies/M (2000)/M (2000) CD1.mkv",
+            "/movies/M (2000)/M (2000) CD1.en.srt",
+        ]));
+        let movie = |name: &str| {
+            matched(
+                item(
+                    "/in/x",
+                    &format!("/movies/M (2000)/{name}"),
+                    Some(Category::Movie),
+                ),
+                Category::Movie,
+                Some(7),
+            )
+        };
+        let items = [movie("M (2000) CD1.mkv"), movie("M (2000) CD1.en.srt")];
+        let post = PostProcessor::new(fs.clone(), config(&[], &["nfo", "artwork"], &[]))
+            .with_metadata(Arc::new(FakeTmdb));
+        let reports = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Copy);
+        assert!(reports[0].ok, "{reports:?}");
+        assert_eq!(
+            reports[0].created,
+            vec![PathBuf::from("/movies/M (2000)/M (2000) CD1.nfo")]
+        );
+        assert!(!reports[1].ok, "poster failed: {reports:?}");
+        assert!(
+            reports[1].message.contains("poster.jpg: HTTP 404"),
+            "{reports:?}"
+        );
+        assert_eq!(
+            reports[1].created,
+            vec![PathBuf::from("/movies/M (2000)/fanart.jpg")]
+        );
+    }
+
+    #[test]
+    fn season_folders_are_recognized() {
+        for dir in [
+            "/tv/X/Season 1",
+            "/tv/X/staffel_02",
+            "/tv/X/S01",
+            "/tv/X/Specials",
+        ] {
+            assert_eq!(
+                series_folder(Path::new(dir)),
+                PathBuf::from("/tv/X"),
+                "{dir}"
+            );
+        }
+        for dir in ["/tv/X", "/tv/Seasons", "/tv/X/Season"] {
+            assert_eq!(series_folder(Path::new(dir)), PathBuf::from(dir), "{dir}");
+        }
     }
 
     #[test]

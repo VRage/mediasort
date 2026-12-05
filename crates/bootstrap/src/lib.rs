@@ -6,7 +6,7 @@ use std::path::{MAIN_SEPARATOR, PathBuf};
 use std::sync::Arc;
 
 use mediasort_application::history::HistoryService;
-use mediasort_application::ports::{EpisodeResolver, MovieResolver};
+use mediasort_application::ports::{EpisodeResolver, MetadataProvider, MovieResolver};
 use mediasort_application::postprocess::PostProcessor;
 use mediasort_application::rename::{Formats, RenameService};
 use mediasort_application::resolver::ParsedNameResolver;
@@ -18,6 +18,7 @@ use mediasort_infra::{
 };
 use mediasort_providers::http::UreqHttpClient;
 use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
+use mediasort_providers::tmdb_meta::TmdbMetadata;
 use mediasort_providers::tmdb_movie::TmdbMovieResolver;
 
 pub const OFFLINE_NOTE: &str = "Offline: no TMDb API key set, titles and translations stay empty (mediasort config set tmdb.api_key <KEY>).";
@@ -143,12 +144,17 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         Kind::Music => Formats::new(None, None).with_music(Some(music)),
     };
 
+    let mut metadata: Option<Arc<dyn MetadataProvider>> = None;
     let (episodes, movies, note): (Arc<dyn EpisodeResolver>, Arc<dyn MovieResolver>, _) =
         if online(settings, overrides) {
             let client = TmdbClient::new(
                 Arc::new(UreqHttpClient::new()),
                 settings.tmdb.api_key.clone(),
             );
+            metadata = Some(Arc::new(TmdbMetadata::new(
+                client.clone(),
+                settings.language(),
+            )));
             (
                 Arc::new(TmdbEpisodeResolver::new(
                     client.clone(),
@@ -186,8 +192,11 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
     let options = RenderOptions {
         separator: overrides.separator.unwrap_or(MAIN_SEPARATOR),
     };
-    let post = PostProcessor::new(Arc::new(LocalFileSystem), settings.postprocess.to_config())
+    let mut post = PostProcessor::new(Arc::new(LocalFileSystem), settings.postprocess.to_config())
         .with_runner(Arc::new(ShellScriptRunner));
+    if let Some(metadata) = metadata {
+        post = post.with_metadata(metadata);
+    }
     Ok(Setup {
         service,
         formats,

@@ -40,6 +40,18 @@ pub struct MovieDetails {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
+    pub original_title: String,
+    #[serde(default)]
+    pub overview: String,
+    #[serde(default)]
+    pub poster_path: Option<String>,
+    #[serde(default)]
+    pub backdrop_path: Option<String>,
+    #[serde(default)]
+    pub vote_average: Option<f32>,
+    #[serde(default)]
+    pub genres: Vec<crate::tmdb::Genre>,
+    #[serde(default)]
     pub release_date: Option<String>,
     #[serde(default)]
     pub imdb_id: Option<String>,

@@ -3,6 +3,7 @@
 
 pub mod http;
 pub mod tmdb;
+pub mod tmdb_meta;
 pub mod tmdb_movie;
 
 #[cfg(test)]

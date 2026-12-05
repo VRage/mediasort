@@ -12,6 +12,8 @@ pub struct FakeHttp {
     pub answers: HashMap<String, Result<String, HttpError>>,
     pub requests: Mutex<Vec<String>>,
     pub headers: Mutex<Vec<String>>,
+    /// Bodies for `get_bytes`, keyed by the full URL.
+    pub files: HashMap<String, Vec<u8>>,
 }
 
 impl FakeHttp {
@@ -22,6 +24,11 @@ impl FakeHttp {
 
     pub fn with_error(mut self, key: &str, error: HttpError) -> Self {
         self.answers.insert(key.into(), Err(error));
+        self
+    }
+
+    pub fn with_file(mut self, url: &str, body: &[u8]) -> Self {
+        self.files.insert(url.into(), body.to_vec());
         self
     }
 
@@ -61,5 +68,13 @@ impl HttpClient for FakeHttp {
             .get(&key)
             .cloned()
             .unwrap_or(Err(HttpError::Status(404, String::new())))
+    }
+
+    fn get_bytes(&self, url: &str) -> Result<Vec<u8>, HttpError> {
+        self.requests.lock().unwrap().push(url.to_string());
+        self.files
+            .get(url)
+            .cloned()
+            .ok_or(HttpError::Status(404, String::new()))
     }
 }

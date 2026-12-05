@@ -28,7 +28,8 @@ pub struct Settings {
     pub postprocess: PostProcess,
 }
 
-/// Steps after renaming, per kind: a built-in id ("playlist", "touch") or a script name.
+/// Steps after renaming, per kind: a built-in id ("playlist", "touch", "artwork", "nfo") or a
+/// script name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PostProcess {
@@ -276,7 +277,8 @@ password = ""
 
 [postprocess]
 # Steps after renaming, per kind: "playlist" (an .m3u per target folder), "touch" (update the
-# time stamp) or the name of a script below. They run after move/copy/hardlink, not in test mode.
+# time stamp), "artwork" (poster.jpg/fanart.jpg from TMDb), "nfo" (tvshow.nfo / <movie>.nfo) or
+# the name of a script below. They run after move/copy/hardlink, not in test mode.
 series = []
 movie = []
 music = []

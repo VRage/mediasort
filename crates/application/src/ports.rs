@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use mediasort_domain::{Episode, MediaInfo, Movie, ReleaseInfo, Track};
+use mediasort_domain::{Episode, ExternalIds, MediaInfo, Movie, ReleaseInfo, Track};
 use thiserror::Error;
 
 /// Error reported by an adapter (external tool, web service …).
@@ -107,6 +107,31 @@ pub trait EpisodeResolver: Send + Sync {
         let _ = (query, year);
         Ok(Vec::new())
     }
+}
+
+/// Description and pictures of a series or movie, for NFO files and artwork.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MediaDetails {
+    pub title: String,
+    pub original_title: String,
+    pub year: Option<i32>,
+    /// First air date / release date (`2017-12-01`).
+    pub premiered: Option<String>,
+    pub plot: String,
+    pub genres: Vec<String>,
+    /// Average user rating, 0–10.
+    pub rating: Option<f32>,
+    pub ids: ExternalIds,
+    /// Picture URLs.
+    pub poster: Option<String>,
+    pub fanart: Option<String>,
+}
+
+/// Details of series and movies by database id, and picture downloads.
+pub trait MetadataProvider: Send + Sync {
+    fn series_details(&self, id: u64) -> Result<Option<MediaDetails>, PortError>;
+    fn movie_details(&self, id: u64) -> Result<Option<MediaDetails>, PortError>;
+    fn download(&self, url: &str) -> Result<Vec<u8>, PortError>;
 }
 
 /// A possible match in an online database.

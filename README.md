@@ -159,6 +159,14 @@ the renamed files – series, movie and music each have their own list (Formats 
 - **Create playlist** (`playlist`): `<folder>.m3u` in every target folder, listing all its audio files
   (video files for series and movies), also those of earlier runs
 - **Update time stamp** (`touch`): sets the modification time of the new files to now
+- **Download artwork** (`artwork`, series and movies, needs a TMDb key): `poster.jpg` and
+  `fanart.jpg` into the movie folder or the series folder (the folder above `Season 01`, `Staffel 1`,
+  `S01`, `Specials`)
+- **Write NFO** (`nfo`, series and movies, needs a TMDb key): `tvshow.nfo` in the series folder,
+  `<video name>.nfo` next to each movie file – title, original title, year, plot, genres, rating and
+  TMDb/IMDb/TVDB ids in the Kodi format, also read by Jellyfin and Emby. Episodes get no NFO (media
+  servers look them up by the show). Existing pictures and NFO files are never replaced; undo
+  removes the ones mediasort wrote
 - **Own scripts**: run on PowerShell (Windows) or `sh` (Linux, Docker) once per apply. They get
   `MEDIASORT_FILES` and `MEDIASORT_FOLDERS` (one path per line), `MEDIASORT_KIND`
   (`series`/`movie`/`music`) and `MEDIASORT_ACTION`. A script that fails (error, exit code) is

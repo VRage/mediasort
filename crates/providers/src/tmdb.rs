@@ -36,6 +36,8 @@ struct SearchPage {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Genre {
     pub id: u32,
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -58,6 +60,16 @@ pub struct TvDetails {
     pub id: u64,
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub original_name: String,
+    #[serde(default)]
+    pub overview: String,
+    #[serde(default)]
+    pub poster_path: Option<String>,
+    #[serde(default)]
+    pub backdrop_path: Option<String>,
+    #[serde(default)]
+    pub vote_average: Option<f32>,
     #[serde(default)]
     pub first_air_date: Option<String>,
     #[serde(default)]
@@ -184,6 +196,13 @@ impl TmdbClient {
     }
 
     /// Series details incl. seasons and external ids.
+    /// Downloads a file (a picture from the image server).
+    pub fn download(&self, url: &str) -> Result<Vec<u8>, PortError> {
+        self.http
+            .get_bytes(url)
+            .map_err(|e| PortError(format!("{url}: {e}")))
+    }
+
     pub fn tv_details(&self, id: u64, language: Language) -> Result<Option<TvDetails>, PortError> {
         let tag = language_tag(language);
         self.get(
