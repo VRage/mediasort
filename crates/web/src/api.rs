@@ -2,17 +2,19 @@
 
 use std::collections::HashMap;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mediasort_application::media_files::media_kind;
 use mediasort_application::postprocess::{BUILTINS, PostReport};
 use mediasort_application::preview::{check_format, preview_episode, preview_movie, preview_track};
-use mediasort_application::rename::{ExecResult, PlanOutcome, RenameAction};
+use mediasort_application::rename::{
+    ExecProgress, ExecResult, PlanItem, PlanOutcome, RenameAction,
+};
 use mediasort_application::samples::{SampleOptions, sample_episode, sample_movie, sample_track};
 use mediasort_bootstrap::{Kind, Overrides, compose, online};
 use mediasort_domain::Language;
@@ -406,16 +408,19 @@ pub struct ApplyRequest {
     selected: Option<Vec<String>>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct ResultView {
     source: String,
     target: Option<String>,
-    /// done, planned, skipped or failed
+    /// waiting, running, done, planned, skipped or failed
     status: &'static str,
     message: Option<String>,
+    /// Bytes copied so far and the file size (0 when unknown).
+    done: u64,
+    total: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct PostView {
     kind: &'static str,
     step: String,
@@ -441,18 +446,27 @@ impl From<PostReport> for PostView {
     }
 }
 
-#[derive(Serialize)]
+/// State of an apply run: one entry per executed file, then the post-processing reports.
+#[derive(Serialize, Clone, Default)]
 pub struct ApplyView {
+    /// True once all files and the post-processing steps are done.
+    finished: bool,
     results: Vec<ResultView>,
     /// What the post-processing steps did.
     post: Vec<PostView>,
 }
 
-/// Executes a stored plan exactly as it was shown, then the post-processing steps.
-pub async fn apply(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ApplyRequest>,
-) -> ApiResult<ApplyView> {
+impl ApplyView {
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+}
+
+/// Takes the stored plan (once) and keeps the ticked rows.
+fn prepare_apply(
+    state: &AppState,
+    req: ApplyRequest,
+) -> Result<(Vec<PlanItem>, RenameAction, mediasort_bootstrap::Setup), ApiError> {
     let action: RenameAction = req.action.parse().map_err(ApiError::bad_request)?;
     let items = state
         .plans
@@ -471,55 +485,117 @@ pub async fn apply(
             None => !item.extra,
         })
         .collect();
-    let settings = load_settings(&state)?;
+    let settings = load_settings(state)?;
     let overrides = Overrides {
         offline: true,
         no_media_info: true,
         ..Default::default()
     };
     let setup = compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let (results, post) = blocking(move || {
-        let results = setup.service.execute(&items, action);
-        let post = setup.post.run(items.iter().zip(&results), action);
-        (results, post)
-    })
-    .await?;
-    Ok(Json(ApplyView {
-        post: post.into_iter().map(PostView::from).collect(),
-        results: results
-            .into_iter()
-            .map(|r| match r {
-                ExecResult::Done { source, target } => ResultView {
-                    source: source.display().to_string(),
-                    target: Some(target.display().to_string()),
-                    status: "done",
-                    message: None,
-                },
-                ExecResult::Planned { source, target } => ResultView {
-                    source: source.display().to_string(),
-                    target: Some(target.display().to_string()),
-                    status: "planned",
-                    message: None,
-                },
-                ExecResult::Skipped { source, reason } => ResultView {
-                    source: source.display().to_string(),
-                    target: None,
-                    status: "skipped",
-                    message: Some(reason),
-                },
-                ExecResult::Failed {
-                    source,
-                    target,
-                    error,
-                } => ResultView {
-                    source: source.display().to_string(),
-                    target: Some(target.display().to_string()),
-                    status: "failed",
-                    message: Some(error),
-                },
-            })
-            .collect(),
-    }))
+    Ok((items, action, setup))
+}
+
+fn waiting(item: &PlanItem) -> ResultView {
+    ResultView {
+        source: item.source.display().to_string(),
+        target: match &item.outcome {
+            PlanOutcome::Rename { target, .. } => Some(target.display().to_string()),
+            PlanOutcome::Skip(_) => None,
+        },
+        status: "waiting",
+        message: None,
+        done: 0,
+        total: std::fs::metadata(&item.source).map_or(0, |m| m.len()),
+    }
+}
+
+/// Puts a finished result into its row; a finished copy counts as fully copied.
+fn finish(view: &mut ResultView, result: &ExecResult) {
+    let (status, target, message) = match result {
+        ExecResult::Done { target, .. } => ("done", Some(target), None),
+        ExecResult::Planned { target, .. } => ("planned", Some(target), None),
+        ExecResult::Skipped { reason, .. } => ("skipped", None, Some(reason.clone())),
+        ExecResult::Failed { target, error, .. } => ("failed", Some(target), Some(error.clone())),
+    };
+    view.status = status;
+    view.target = target.map(|t| t.display().to_string());
+    view.message = message;
+    if status == "done" {
+        view.done = view.total;
+    }
+}
+
+/// Executes the files one by one, then the post-processing; `job` always shows the current state.
+fn run_apply(
+    items: Vec<PlanItem>,
+    action: RenameAction,
+    setup: mediasort_bootstrap::Setup,
+    job: &Mutex<ApplyView>,
+) {
+    let lock = || job.lock().expect("job lock");
+    lock().results = items.iter().map(waiting).collect();
+    let results = setup
+        .service
+        .execute_with_progress(&items, action, &mut |index, progress| {
+            let mut view = lock();
+            let row = &mut view.results[index];
+            match progress {
+                ExecProgress::Started => row.status = "running",
+                ExecProgress::Bytes { done, total } => {
+                    row.done = done;
+                    if total > 0 {
+                        row.total = total;
+                    }
+                }
+                ExecProgress::Finished(result) => finish(row, result),
+            }
+        });
+    let post = setup.post.run(items.iter().zip(&results), action);
+    let mut view = lock();
+    view.post = post.into_iter().map(PostView::from).collect();
+    view.finished = true;
+}
+
+/// Executes a stored plan exactly as it was shown, then the post-processing steps; answers when
+/// everything is done. The UI uses [`apply_start`] + [`apply_progress`] instead.
+pub async fn apply(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ApplyRequest>,
+) -> ApiResult<ApplyView> {
+    let (items, action, setup) = prepare_apply(&state, req)?;
+    let job = Arc::new(Mutex::new(ApplyView::default()));
+    let shared = job.clone();
+    blocking(move || run_apply(items, action, setup, &shared)).await?;
+    let view = job.lock().expect("job lock").clone();
+    Ok(Json(view))
+}
+
+#[derive(Serialize)]
+pub struct JobView {
+    job: u64,
+}
+
+/// Starts executing a stored plan in the background; poll `GET /api/apply/{job}` for progress.
+pub async fn apply_start(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ApplyRequest>,
+) -> ApiResult<JobView> {
+    let (items, action, setup) = prepare_apply(&state, req)?;
+    let (id, job) = state.new_job();
+    job.lock().expect("job lock").results = items.iter().map(waiting).collect();
+    std::thread::spawn(move || run_apply(items, action, setup, &job));
+    Ok(Json(JobView { job: id }))
+}
+
+pub async fn apply_progress(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<u64>,
+) -> ApiResult<ApplyView> {
+    let job = state
+        .job(id)
+        .ok_or_else(|| ApiError::bad_request(format!("unknown apply job {id}")))?;
+    let view = job.lock().expect("job lock").clone();
+    Ok(Json(view))
 }
 
 // ---- post-processing ----

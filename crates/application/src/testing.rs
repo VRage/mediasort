@@ -8,7 +8,8 @@ use std::sync::Mutex;
 use mediasort_domain::{MediaInfo, ReleaseInfo, Track};
 
 use crate::ports::{
-    Clock, FileStat, FileSystem, MediaInspector, PortError, ReleaseParser, ScriptRunner, TagReader,
+    Clock, FileStat, FileSystem, MediaInspector, PortError, ProgressFn, ReleaseParser,
+    ScriptRunner, TagReader,
 };
 
 /// A file system that lives in memory. Folders exist implicitly through their files.
@@ -150,6 +151,20 @@ impl FileSystem for InMemoryFileSystem {
             .lock()
             .unwrap()
             .insert(path.to_path_buf(), contents.to_vec());
+        Ok(())
+    }
+
+    /// Reports the start and the end of the copy (sizes from `set_size`).
+    fn copy_file_with_progress(
+        &self,
+        from: &Path,
+        to: &Path,
+        progress: ProgressFn<'_>,
+    ) -> io::Result<()> {
+        let total = self.sizes.lock().unwrap().get(from).copied().unwrap_or(0);
+        progress(0, total);
+        self.insert(from, to, false)?;
+        progress(total, total);
         Ok(())
     }
 

@@ -196,6 +196,17 @@ pub enum ExecResult {
     },
 }
 
+/// What happens to one plan item while a plan is executed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExecProgress<'a> {
+    /// The item is being worked on now.
+    Started,
+    /// File data copied so far (copy, or a move to another drive or share).
+    Bytes { done: u64, total: u64 },
+    /// The item is finished.
+    Finished(&'a ExecResult),
+}
+
 /// Plans and executes renames. All dependencies are ports, injected at construction.
 pub struct RenameService {
     fs: Arc<dyn FileSystem>,
@@ -493,12 +504,35 @@ impl RenameService {
     }
 
     pub fn execute(&self, plan: &[PlanItem], action: RenameAction) -> Vec<ExecResult> {
+        self.execute_with_progress(plan, action, &mut |_, _| {})
+    }
+
+    /// Executes the plan item by item and reports each step as `(index in plan, progress)`.
+    pub fn execute_with_progress(
+        &self,
+        plan: &[PlanItem],
+        action: RenameAction,
+        on_progress: &mut dyn FnMut(usize, ExecProgress<'_>),
+    ) -> Vec<ExecResult> {
         plan.iter()
-            .map(|item| self.execute_item(item, action))
+            .enumerate()
+            .map(|(index, item)| {
+                on_progress(index, ExecProgress::Started);
+                let result = self.execute_item(item, action, &mut |done, total| {
+                    on_progress(index, ExecProgress::Bytes { done, total })
+                });
+                on_progress(index, ExecProgress::Finished(&result));
+                result
+            })
             .collect()
     }
 
-    fn execute_item(&self, item: &PlanItem, action: RenameAction) -> ExecResult {
+    fn execute_item(
+        &self,
+        item: &PlanItem,
+        action: RenameAction,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> ExecResult {
         let source = item.source.clone();
         let target = match &item.outcome {
             PlanOutcome::Skip(reason) => {
@@ -522,8 +556,8 @@ impl RenameService {
             .parent()
             .map_or(Ok(()), |parent| self.fs.create_dir_all(parent))
             .and_then(|()| match action {
-                RenameAction::Move => self.fs.move_file(&source, &target),
-                RenameAction::Copy => self.fs.copy_file(&source, &target),
+                RenameAction::Move => self.fs.move_file_with_progress(&source, &target, progress),
+                RenameAction::Copy => self.fs.copy_file_with_progress(&source, &target, progress),
                 RenameAction::HardLink => self.fs.hard_link(&source, &target),
                 RenameAction::Test => unreachable!("handled above"),
             });
@@ -738,6 +772,44 @@ mod tests {
             SkipReason::NoMediaInFolder.to_string(),
             "no media file of this folder is renamed"
         );
+    }
+
+    #[test]
+    fn execute_reports_progress_per_item() {
+        let files = fs(&["/in/Dark.S01E01.mkv", "/in/Dark.S01E02.mkv"]);
+        files.set_size("/in/Dark.S01E01.mkv", 700);
+        files.fail_on("/in/Dark.S01E02.mkv");
+        let s = service(files.clone());
+        let plan = s.plan(&[PathBuf::from("/in")], &format("/tv/{n} {s00e00}"), &SLASH);
+        let mut events = Vec::new();
+        let results = s.execute_with_progress(&plan, RenameAction::Copy, &mut |i, p| {
+            events.push(match p {
+                ExecProgress::Started => format!("{i} start"),
+                ExecProgress::Bytes { done, total } => format!("{i} {done}/{total}"),
+                ExecProgress::Finished(r) => format!(
+                    "{i} {}",
+                    match r {
+                        ExecResult::Done { .. } => "done",
+                        ExecResult::Failed { .. } => "failed",
+                        _ => "other",
+                    }
+                ),
+            })
+        });
+        assert_eq!(
+            events,
+            [
+                "0 start",
+                "0 0/700",
+                "0 700/700",
+                "0 done",
+                "1 start",
+                "1 0/0",
+                "1 failed"
+            ]
+        );
+        assert_eq!(results.len(), 2);
+        assert_eq!(s.execute(&plan, RenameAction::Test).len(), 2);
     }
 
     #[test]

@@ -328,34 +328,83 @@ const Rename = {
     btn.disabled = true;
     $$("#rename-groups input").forEach(p => { p.disabled = true; });
     this.applied = true;
+    let view;
     try {
-      const { results, post } = await api("POST", "/api/apply", { id: this.planId, action, selected });
-      const report = $("#rename-post");
-      report.replaceChildren(...post.map(p => h("li", { class: p.ok ? "ok" : "bad" },
-        `Post-processing ${p.kind} · ${p.label}` + (p.message ? `: ${p.message}` : ""))));
-      report.classList.toggle("hidden", !post.length);
+      const { job } = await api("POST", "/api/apply/start", { id: this.planId, action, selected });
       const rows = new Map($$("#rename-groups tr").map(tr => [tr.dataset.source, tr]));
-      results.forEach(r => {
-        const status = rows.get(r.source) && rows.get(r.source).querySelector(".status");
-        if (!status) return;
-        status.textContent = r.status === "done" ? "✓ done" : r.status;
-        status.className = `status ${r.status}`;
-        if (r.message && r.status !== "done") status.after(" " + r.message + " ");
-      });
-      const done = results.filter(r => r.status === "done").length;
-      const failed = results.filter(r => r.status === "failed").length;
-      $("#rename-summary").textContent = `${done} renamed` + (failed ? `, ${failed} failed` : "");
-      notify(`${done} file(s) renamed.`, failed ? "error" : "ok");
+      do {
+        view = await api("GET", `/api/apply/${job}`);
+        this.showProgress(view, rows, action);
+        if (!view.finished) await new Promise(r => setTimeout(r, 250));
+      } while (!view.finished);
     } catch (e) {
       notify(e.message);
-      this.applied = false;
-      btn.disabled = false;
-      $$("#rename-groups input").forEach(p => {
-        p.disabled = p.classList.contains("pick") && p.closest("tr").classList.contains("skip");
-      });
+      if (!view) {
+        this.applied = false;
+        btn.disabled = false;
+        $$("#rename-groups input").forEach(p => {
+          p.disabled = p.classList.contains("pick") && p.closest("tr").classList.contains("skip");
+        });
+      }
+      return;
+    }
+    const report = $("#rename-post");
+    report.replaceChildren(...view.post.map(p => h("li", { class: p.ok ? "ok" : "bad" },
+      `Post-processing ${p.kind} · ${p.label}` + (p.message ? `: ${p.message}` : ""))));
+    report.classList.toggle("hidden", !view.post.length);
+    const done = view.results.filter(r => r.status === "done").length;
+    const failed = view.results.filter(r => r.status === "failed").length;
+    $("#rename-summary").textContent = `${done} renamed` + (failed ? `, ${failed} failed` : "");
+    notify(`${done} file(s) renamed.`, failed || view.post.some(p => !p.ok) ? "error" : "ok");
+  },
+
+  /** Updates the progress bar and status of every executed row, and the overall summary. */
+  showProgress(view, rows, action) {
+    const verb = { move: "moving", copy: "copying", hardlink: "linking", test: "checking" }[action] || action;
+    for (const r of view.results) {
+      const tr = rows.get(r.source);
+      if (!tr) continue;
+      const cell = tr.cells[tr.cells.length - 1];
+      let bar = $(".progress", cell);
+      if (!bar) {
+        bar = h("div", { class: "progress" }, h("div", { class: "fill" }));
+        cell.append(bar);
+      }
+      const pct = r.status === "done" ? 100 : r.total > 0 ? Math.min(100, (100 * r.done) / r.total) : 0;
+      bar.className = `progress ${r.status}` + (r.status === "running" && r.total === 0 ? " indeterminate" : "");
+      $(".fill", bar).style.width = `${pct}%`;
+      bar.title = r.total ? `${fmtBytes(r.done)} of ${fmtBytes(r.total)}` : "";
+      const status = $(".status", tr);
+      if (!status) continue;
+      const text = {
+        waiting: "waiting",
+        running: r.total ? `${verb} ${Math.floor(pct)}%` : `${verb}…`,
+        done: "✓ done",
+      }[r.status] || r.status;
+      status.textContent = text;
+      status.className = `status ${r.status}`;
+      if (r.message && ["failed", "skipped"].includes(r.status) && !$(".status-message", tr)) {
+        status.after(h("span", { class: "status-message" }, " " + r.message + " "));
+      }
+    }
+    const finished = view.results.filter(r => !["waiting", "running"].includes(r.status)).length;
+    const total = view.results.reduce((n, r) => n + r.total, 0);
+    const done = view.results.reduce((n, r) => n + (r.status === "done" ? r.total : r.done), 0);
+    if (!view.finished) {
+      $("#rename-summary").textContent = `${finished} of ${view.results.length} file(s)`
+        + (total ? ` · ${fmtBytes(done)} of ${fmtBytes(total)}` : "")
+        + (finished === view.results.length ? " · post-processing…" : "");
     }
   },
 };
+
+/** 1536 → "1.5 KB" */
+function fmtBytes(n) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i && n < 10 ? 1 : 0)} ${units[i]}`;
+}
 $("#rename-preview").addEventListener("click", () => Rename.preview());
 $("#rename-input").addEventListener("keydown", e => { if (e.key === "Enter" && e.ctrlKey) Rename.preview(); });
 $("#rename-clear").addEventListener("click", () => { Rename.add([], true); $("#rename-result").classList.add("hidden"); });

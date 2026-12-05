@@ -9,7 +9,7 @@ mod watcher;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -81,6 +81,9 @@ pub struct AppState {
     pub watcher: Watcher,
     plans: Mutex<HashMap<u64, Vec<PlanItem>>>,
     next_plan: AtomicU64,
+    /// Running and recently finished apply runs (see `api::apply_start`).
+    jobs: Mutex<HashMap<u64, Arc<Mutex<api::ApplyView>>>>,
+    next_job: AtomicU64,
     opener: Mutex<Option<Opener>>,
 }
 
@@ -91,6 +94,8 @@ impl AppState {
             watcher: Watcher::default(),
             plans: Mutex::new(HashMap::new()),
             next_plan: AtomicU64::new(0),
+            jobs: Mutex::new(HashMap::new()),
+            next_job: AtomicU64::new(0),
             opener: Mutex::new(None),
         })
     }
@@ -100,10 +105,27 @@ impl AppState {
         *self.opener.lock().expect("opener lock") = Some(opener);
     }
 
+    /// Registers a new apply job; only the latest few finished jobs are kept.
+    fn new_job(&self) -> (u64, Arc<Mutex<api::ApplyView>>) {
+        let id = self.next_job.fetch_add(1, Ordering::SeqCst) + 1;
+        let job = Arc::new(Mutex::new(api::ApplyView::default()));
+        let mut jobs = self.jobs.lock().expect("jobs lock");
+        jobs.retain(|old, j| *old + KEPT_JOBS > id || !j.lock().expect("job lock").is_finished());
+        jobs.insert(id, job.clone());
+        (id, job)
+    }
+
+    fn job(&self, id: u64) -> Option<Arc<Mutex<api::ApplyView>>> {
+        self.jobs.lock().expect("jobs lock").get(&id).cloned()
+    }
+
     fn opener(&self) -> Option<Opener> {
         self.opener.lock().expect("opener lock").clone()
     }
 }
+
+/// Finished apply jobs that stay available for polling.
+const KEPT_JOBS: u64 = 10;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -143,6 +165,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/format/preview", post(api::preview))
         .route("/api/plan", post(api::plan))
         .route("/api/apply", post(api::apply))
+        .route("/api/apply/start", post(api::apply_start))
+        .route("/api/apply/{job}", get(api::apply_progress))
         .route(
             "/api/postprocess",
             get(api::get_postprocess).put(api::put_postprocess),
@@ -618,6 +642,55 @@ mod tests {
         assert_eq!(post[1]["step"], "touch");
         let playlist = fs::read_to_string(lib.join("Dark").join("Dark.m3u")).unwrap();
         assert_eq!(playlist, "#EXTM3U\nDark S01E02.mkv\n");
+    }
+
+    #[tokio::test]
+    async fn apply_runs_as_a_job_with_progress_per_file() {
+        let f = fixture();
+        let input = f.dir.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        fs::write(input.join("Dark.S01E02.mkv"), vec![7u8; 300_000]).unwrap();
+        let lib = f.dir.path().join("lib");
+        let format = format!(
+            "{}/{{n}}/{{n}} {{s00e00}}",
+            lib.display().to_string().replace('\\', "/")
+        );
+        let req = json!({ "inputs": [input.display().to_string()], "series_format": format, "offline": true });
+        let (_, p) = call(&f.app, Method::POST, "/api/plan", Some(req)).await;
+        let (code, started) = call(
+            &f.app,
+            Method::POST,
+            "/api/apply/start",
+            Some(json!({ "id": p["id"], "action": "copy" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{started}");
+        let uri = format!("/api/apply/{}", started["job"]);
+        let mut view = json!(null);
+        for _ in 0..100 {
+            view = call(&f.app, Method::GET, &uri, None).await.1;
+            if view["finished"] == true {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(view["finished"], true, "{view}");
+        let row = &view["results"][0];
+        assert_eq!(row["status"], "done", "{view}");
+        assert_eq!(row["total"], 300_000);
+        assert_eq!(row["done"], 300_000);
+        assert!(lib.join("Dark").join("Dark S01E02.mkv").exists());
+
+        let (code, _) = call(&f.app, Method::GET, "/api/apply/999", None).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (code, _) = call(
+            &f.app,
+            Method::POST,
+            "/api/apply/start",
+            Some(json!({ "id": p["id"], "action": "copy" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "a plan runs once");
     }
 
     #[tokio::test]

@@ -24,6 +24,9 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> SystemTime;
 }
 
+/// Called with (bytes copied, total bytes) while file data is copied.
+pub type ProgressFn<'a> = &'a mut dyn FnMut(u64, u64);
+
 /// Access to files and folders.
 pub trait FileSystem: Send + Sync {
     fn is_dir(&self, path: &Path) -> bool;
@@ -39,6 +42,29 @@ pub trait FileSystem: Send + Sync {
     fn write_file(&self, path: &Path, contents: &[u8]) -> io::Result<()>;
     /// Sets the modification time of a file to now.
     fn touch(&self, path: &Path) -> io::Result<()>;
+
+    /// Like [`FileSystem::move_file`], reporting progress while data is copied
+    /// (to another drive or share; a plain rename may report nothing).
+    fn move_file_with_progress(
+        &self,
+        from: &Path,
+        to: &Path,
+        progress: ProgressFn<'_>,
+    ) -> io::Result<()> {
+        let _ = progress;
+        self.move_file(from, to)
+    }
+
+    /// Like [`FileSystem::copy_file`], reporting progress.
+    fn copy_file_with_progress(
+        &self,
+        from: &Path,
+        to: &Path,
+        progress: ProgressFn<'_>,
+    ) -> io::Result<()> {
+        let _ = progress;
+        self.copy_file(from, to)
+    }
 }
 
 /// Runs a user script on the system shell (PowerShell on Windows, `sh` elsewhere).

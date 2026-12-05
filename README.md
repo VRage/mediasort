@@ -35,7 +35,8 @@ Then open <http://127.0.0.1:8080>. Tabs:
   (collapsible, target folder in the group header, path parts colored by depth). Other files in the
   folders (cover.jpg, .nfo, .cue …) are listed too. Every row has a checkbox (and every group one for
   all of its rows): media files are ticked, other files are not, and only ticked rows are executed.
-  Ticked other files move unchanged into the folder most media files of their folder go to
+  Ticked other files move unchanged into the folder most media files of their folder go to. While applying, every
+  row shows a progress bar (bytes copied when copying or moving to another drive or share)
 - **Formats**: edit the series, movie and music format with syntax check and live preview on sample
   files (German/English audio, part, subtitle), click bindings to insert them. Each format has a
   collapsible *Post-processing* list (see below): tick built-in steps, add, edit or delete own scripts
