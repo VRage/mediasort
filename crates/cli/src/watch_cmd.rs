@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -81,21 +82,56 @@ pub(crate) fn config(args: &WatchArgs, settings: &Settings) -> Result<WatchConfi
     })
 }
 
+/// An unattended watcher must not run on built-in defaults (relative formats would rename files
+/// inside the watched folders): it needs a settings file, or both formats on the command line.
+pub(crate) fn require_settings(args: &WatchArgs, config_path: &std::path::Path) -> Result<()> {
+    let p = &args.process;
+    let formats_given = (p.source.format.is_some() || p.source.format_file.is_some())
+        && (p.movie_format.is_some() || p.movie_format_file.is_some());
+    if config_path.exists() || formats_given {
+        return Ok(());
+    }
+    bail!(
+        "no settings file at {path}
+         Create it with `mediasort config init`, set formats.series / formats.movie (and tmdb.api_key),          or pass both formats (-f/-F and -m/-M).",
+        path = config_path.display()
+    )
+}
+
 fn timestamp() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+/// Set by Ctrl+C / SIGTERM (`docker stop`); the loop finishes the current check and exits.
+static STOP: AtomicBool = AtomicBool::new(false);
+
 pub fn run(args: &WatchArgs, settings: &Settings, out: &mut dyn Write) -> Result<()> {
-    run_loop(args, settings, out, &mut std::thread::sleep, None)
+    // A second handler cannot be installed (only matters in tests); then Ctrl+C just kills.
+    let _ = ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst));
+    run_loop(args, settings, out, &mut |d| wait_unless_stopped(d, &STOP))
 }
 
-/// The watch loop; `sleep` and `max_checks` make it testable.
+/// Sleeps `duration` in small steps; false as soon as `stop` is set.
+pub(crate) fn wait_unless_stopped(duration: Duration, stop: &AtomicBool) -> bool {
+    let step = Duration::from_millis(200);
+    let mut waited = Duration::ZERO;
+    while waited < duration {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let chunk = step.min(duration - waited);
+        std::thread::sleep(chunk);
+        waited += chunk;
+    }
+    !stop.load(Ordering::SeqCst)
+}
+
+/// The watch loop. `wait` sleeps between checks and returns false to stop (Ctrl+C, tests).
 pub(crate) fn run_loop(
     args: &WatchArgs,
     settings: &Settings,
     out: &mut dyn Write,
-    sleep: &mut dyn FnMut(Duration),
-    max_checks: Option<u64>,
+    wait: &mut dyn FnMut(Duration) -> bool,
 ) -> Result<()> {
     let config = config(args, settings)?;
     let setup = compose(&args.process, settings)?;
@@ -140,8 +176,6 @@ pub(crate) fn run_loop(
     }
     out.flush()?;
 
-    let max_checks = if args.once { Some(1) } else { max_checks };
-    let mut checks = 0;
     loop {
         let events = watch.tick(
             &config.folders,
@@ -163,11 +197,14 @@ pub(crate) fn run_loop(
             )?;
         }
         out.flush()?;
-        checks += 1;
-        if max_checks.is_some_and(|max| checks >= max) {
+        if args.once {
             return Ok(());
         }
-        sleep(config.interval);
+        if !wait(config.interval) {
+            writeln!(out, "{}Stopped.", prefix)?;
+            out.flush()?;
+            return Ok(());
+        }
     }
 }
 
@@ -269,19 +306,17 @@ mod tests {
 
         let mut out = Vec::new();
         let mut sleeps = Vec::new();
-        run_loop(
-            &a,
-            &Settings::default(),
-            &mut out,
-            &mut |d| sleeps.push(d),
-            Some(3),
-        )
+        run_loop(&a, &Settings::default(), &mut out, &mut |d| {
+            sleeps.push(d);
+            sleeps.len() < 3
+        })
         .unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with("Watching "), "{out}");
         assert_eq!(out.matches("[MOVE] ").count(), 1, "{out}");
         assert!(lib.join("Dark").join("Dark S01E01.mkv").exists());
-        assert_eq!(sleeps, vec![Duration::from_secs(30); 2]);
+        assert_eq!(sleeps, vec![Duration::from_secs(30); 3]);
+        assert!(out.trim_end().ends_with("Stopped."), "{out}");
     }
 
     #[test]
@@ -298,17 +333,49 @@ mod tests {
             "{n}",
         ]);
         let mut out = Vec::new();
-        run_loop(
-            &a,
-            &Settings::default(),
-            &mut out,
-            &mut |_| panic!("no sleep with --once"),
-            None,
-        )
+        run_loop(&a, &Settings::default(), &mut out, &mut |_| {
+            panic!("no sleep with --once")
+        })
         .unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with("Checking "), "{out}");
         assert!(out.contains("does not exist (yet)"), "{out}");
         assert!(out.contains("Test mode"), "{out}");
+    }
+
+    #[test]
+    fn watch_requires_settings_or_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("config.toml");
+        let err = require_settings(&args(&["D:/in"]), &missing).unwrap_err();
+        assert!(err.to_string().contains("no settings file"), "{err}");
+        assert!(
+            require_settings(&args(&["D:/in", "-f", "{n}"]), &missing).is_err(),
+            "movie format missing"
+        );
+        assert!(require_settings(&args(&["D:/in", "-f", "{n}", "-m", "{ny}"]), &missing).is_ok());
+        fs::write(&missing, "").unwrap();
+        assert!(require_settings(&args(&["D:/in"]), &missing).is_ok());
+
+        let cli = Cli::try_parse_from([
+            "mediasort",
+            "--config",
+            s(&dir.path().join("none.toml")),
+            "watch",
+            "D:/in",
+        ])
+        .unwrap();
+        let err = crate::commands::run(cli, &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("config init"), "{err}");
+    }
+
+    #[test]
+    fn wait_stops_early_when_flag_is_set() {
+        let flag = AtomicBool::new(false);
+        let start = std::time::Instant::now();
+        assert!(wait_unless_stopped(Duration::from_millis(50), &flag));
+        flag.store(true, Ordering::SeqCst);
+        assert!(!wait_unless_stopped(Duration::from_secs(60), &flag));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

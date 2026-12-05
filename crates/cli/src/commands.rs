@@ -281,6 +281,7 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<()> {
             crate::rename_cmd::run(&args, &settings, out)?
         }
         Command::Watch(args) => {
+            crate::watch_cmd::require_settings(&args, &config_path)?;
             let settings = mediasort_infra::settings::load(&config_path)?;
             crate::watch_cmd::run(&args, &settings, out)?
         }

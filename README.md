@@ -6,6 +6,7 @@ Windows, Linux, QNAP and Docker.
 
 - Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Format binding coverage: [docs/FORMAT-BINDINGS.md](docs/FORMAT-BINDINGS.md)
+- Docker / QNAP: [docs/DOCKER-QNAP.md](docs/DOCKER-QNAP.md)
 
 Status: early development. Series episodes and movies are recognized from file names and looked up on
 [TMDb](https://www.themoviedb.org) (free API key required, see *Settings*); media info is read with
@@ -99,7 +100,8 @@ Existing target files are never overwritten.
 `watch` runs until stopped (Ctrl+C) and renames new files in the background:
 
 ```powershell
-.	argetelease\mediasort.exe watch D:\Downloads --action move
+.	arget
+elease\mediasort.exe watch D:\Downloads --action move
 ```
 
 Every `interval` seconds the folders are checked. A file is renamed once its size and modification
@@ -112,12 +114,19 @@ Without folder arguments `watch.folders` from the settings is used, so a service
 `mediasort watch`. Set it up with:
 
 ```powershell
-.	argetelease\mediasort.exe config set watch.folders "D:\Downloads,E:\Torrents"
+.	arget
+elease\mediasort.exe config set watch.folders "D:\Downloads,E:\Torrents"
 ```
 
 Options: the same as `rename` (`-f/-F`, `-m/-M`, `--offline`, `--no-media-info`, `--explain`) plus
 `--action`, `--interval SECONDS`, `--settle SECONDS` and `--once` (check once and exit, no settle wait –
 for scheduled tasks when no downloads are running).
+
+Ctrl+C (or `docker stop`) lets the watcher finish the current file before it exits. Without a
+settings file `watch` refuses to start (unless both formats are given), so it never renames with the
+built-in defaults.
+
+For Docker and QNAP see [docs/DOCKER-QNAP.md](docs/DOCKER-QNAP.md).
 
 **Windows PowerShell 5.1:** double quotes inside an argument are stripped when calling programs.
 For formats containing `"` use a file (`-F my.format`) or single quotes inside the expression (`{'_'+vf}`).

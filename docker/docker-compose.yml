@@ -1,0 +1,27 @@
+# mediasort on a QNAP NAS (Container Station) or any Docker host.
+#
+# 1. Copy the project to the NAS, e.g. /share/Container/mediasort
+# 2. cd /share/Container/mediasort/docker && docker compose up -d --build
+# 3. Edit ./config/config.toml (TMDb key, formats with /share/... paths), then
+#    docker compose restart
+#
+# The whole /share tree is mounted as ONE volume so that moving from the download share into the
+# media share is a fast rename on the same volume. (Two separate mounts, e.g. /downloads and
+# /movies, force a full copy + delete for every file.)
+
+services:
+  mediasort:
+    build:
+      context: ..
+    image: mediasort:latest
+    container_name: mediasort
+    restart: unless-stopped
+    # Owner of the renamed files. QNAP: `id <user>` over SSH shows uid/gid (often 1000:100).
+    user: "1000:100"
+    environment:
+      TZ: Europe/Berlin
+    volumes:
+      - ./config:/config
+      - /share:/share
+    # Folders to watch (also possible via watch.folders in config.toml).
+    command: ["watch", "/share/Download"]
