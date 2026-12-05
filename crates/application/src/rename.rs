@@ -58,6 +58,8 @@ pub enum SkipReason {
     NoMatch,
     LookupFailed(String),
     EmptyName,
+    /// The last part of the format (the file name) rendered empty.
+    NoFileName(String),
     AlreadyNamed,
     DuplicateTarget(PathBuf),
 }
@@ -79,6 +81,15 @@ impl fmt::Display for SkipReason {
             SkipReason::NoMatch => f.write_str("no match found in the database"),
             SkipReason::LookupFailed(e) => write!(f, "lookup failed: {e}"),
             SkipReason::EmptyName => f.write_str("format produced an empty name"),
+            SkipReason::NoFileName(blocks) => write!(
+                f,
+                "the format gives no file name: the part after the last / or \\ is empty{}",
+                if blocks.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({blocks})")
+                }
+            ),
             SkipReason::AlreadyNamed => f.write_str("already named correctly"),
             SkipReason::DuplicateTarget(t) => {
                 write!(f, "another file is renamed to {}", t.display())
@@ -405,6 +416,15 @@ impl RenameService {
         if rendered.path.trim().is_empty() {
             return PlanOutcome::Skip(SkipReason::EmptyName);
         }
+        if rendered.missing_file_name {
+            let blocks = rendered
+                .failures
+                .iter()
+                .map(|b| format!("{{{}}}: {}", b.source, b.error))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return PlanOutcome::Skip(SkipReason::NoFileName(blocks));
+        }
         let mut target = PathBuf::from(format!("{}.{ext}", rendered.path));
         if !target.has_root() {
             target = path.parent().map(|p| p.join(&target)).unwrap_or(target);
@@ -718,6 +738,23 @@ mod tests {
             SkipReason::NoMediaInFolder.to_string(),
             "no media file of this folder is renamed"
         );
+    }
+
+    #[test]
+    fn an_empty_file_name_part_skips_instead_of_naming_the_file_after_its_folder() {
+        let reader = StubTagReader::default().with("/in/track11.mp3", queen());
+        let s = service(fs(&["/in/track11.mp3"])).with_tag_reader(Arc::new(reader));
+        let format = format("/tv/{n}").with_music(Some(
+            Format::parse("/music/{artist}/{album} ({y})/{name}").unwrap(),
+        ));
+        let plan = s.plan(&[PathBuf::from("/in")], &format, &SLASH);
+        let PlanOutcome::Skip(reason) = &plan[0].outcome else {
+            panic!("must not become '/music/Queen/A Night at the Opera (1975).mp3': {plan:?}");
+        };
+        assert!(matches!(reason, SkipReason::NoFileName(_)), "{reason:?}");
+        let text = reason.to_string();
+        assert!(text.starts_with("the format gives no file name"), "{text}");
+        assert!(text.contains("{name}"), "names the empty block: {text}");
     }
 
     #[test]

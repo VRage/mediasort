@@ -23,7 +23,7 @@ pub fn sanitize_value(value: &str) -> String {
     out
 }
 
-fn is_separator(c: char) -> bool {
+pub(crate) fn is_separator(c: char) -> bool {
     c == '/' || c == '\\'
 }
 

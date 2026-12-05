@@ -461,8 +461,8 @@ const Formats = {
         return;
       }
       const changed = format !== this.saved[card.dataset.key];
-      check.textContent = changed ? "✓ valid · not saved" : "✓ valid";
-      check.className = "check ok";
+      check.textContent = (p.warning ? "⚠ " + p.warning : "✓ valid") + (changed ? " · not saved" : "");
+      check.className = p.warning ? "check bad" : "check ok";
       caret.classList.add("hidden");
       $(".path", card).textContent = p.path || "(empty)";
       $(".empty-blocks", card).replaceChildren(...p.empty_blocks.map(b =>

@@ -10,7 +10,7 @@ use crate::eval::Evaluator;
 use crate::lexer::lex_block;
 use crate::methods::MethodRegistry;
 use crate::parser::parse_tokens;
-use crate::sanitize::{normalize_path, sanitize_value};
+use crate::sanitize::{is_separator, normalize_path, sanitize_value};
 
 /// One piece of a template.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +45,9 @@ pub struct BlockFailure {
 pub struct Rendered {
     pub path: String,
     pub failures: Vec<BlockFailure>,
+    /// The part after the last `/` or `\` rendered empty (e.g. `{artist}/{album}/{unknown}`).
+    /// Empty folders are dropped, so `path` would end with a folder name: never use it as is.
+    pub missing_file_name: bool,
 }
 
 /// A parsed, reusable format template such as `{n} - {s00e00} - {t}`.
@@ -125,9 +128,15 @@ impl Format {
                 },
             }
         }
+        let missing_file_name = raw.contains(is_separator)
+            && raw
+                .rsplit(is_separator)
+                .next()
+                .is_some_and(|last| last.trim().trim_end_matches('.').trim().is_empty());
         Rendered {
             path: normalize_path(&raw, options.separator),
             failures,
+            missing_file_name,
         }
     }
 }
@@ -159,6 +168,20 @@ mod tests {
                 "audio",
                 Value::List(vec![Value::object(Record::new().with("language", "en"))]),
             )
+    }
+
+    #[test]
+    fn an_empty_last_part_is_reported() {
+        let r = render("{n}/{y}/{nope}");
+        assert!(r.missing_file_name);
+        assert_eq!(r.path, "Firefly/2002", "empty folders are still dropped");
+        assert!(render("{n}/ {nope} ./").missing_file_name);
+        assert!(!render("{n}/{nope}/{t}").missing_file_name);
+        assert!(!render("{n}/{t}").missing_file_name);
+        assert!(
+            !render("{nope}").missing_file_name,
+            "no folders: just an empty name"
+        );
     }
 
     fn render(template: &str) -> Rendered {

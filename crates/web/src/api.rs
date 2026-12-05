@@ -201,6 +201,8 @@ pub struct PreviewView {
     check: CheckView,
     path: Option<String>,
     empty_blocks: Vec<BlockView>,
+    /// Set when the file name part renders empty (files would be skipped).
+    warning: Option<String>,
 }
 
 fn blocks(rendered: &Rendered) -> Vec<BlockView> {
@@ -265,11 +267,17 @@ pub async fn preview(Json(req): Json<PreviewRequest>) -> ApiResult<PreviewView> 
                 p => format!("{p}.{extension}"),
             }),
             empty_blocks: blocks(&r),
+            warning: r.missing_file_name.then(|| {
+                "No file name: the part after the last / or \\ is empty, files are skipped. \
+                 Music titles are {t}, the original name is {fn}."
+                    .to_string()
+            }),
         },
         Err(e) => PreviewView {
             check: check_view(&req.format, &e),
             path: None,
             empty_blocks: vec![],
+            warning: None,
         },
     }))
 }
