@@ -19,6 +19,8 @@ mediasort-bootstrap.workspace = true
 mediasort-domain.workspace = true
 mediasort-format.workspace = true
 mediasort-infra.workspace = true
+mediasort-web.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

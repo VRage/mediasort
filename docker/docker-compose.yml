@@ -23,5 +23,9 @@ services:
     volumes:
       - ./config:/config
       - /share:/share
-    # Folders to watch (also possible via watch.folders in config.toml).
-    command: ["watch", "/share/Download"]
+    # Web UI on port 8080 with the watcher started right away (folders: watch.folders in the
+    # settings, editable in the UI). SET A PASSWORD: mediasort config set web.password <PASSWORD>
+    # Without the UI use instead: command: ["watch", "/share/Download"]
+    command: ["serve", "--listen", "0.0.0.0:8080", "--watch"]
+    ports:
+      - "8080:8080"

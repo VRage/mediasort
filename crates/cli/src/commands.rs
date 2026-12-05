@@ -49,6 +49,8 @@ pub enum Command {
     Rename(crate::rename_cmd::RenameArgs),
     /// Watch folders and rename new files once they are complete (runs until stopped)
     Watch(crate::watch_cmd::WatchArgs),
+    /// Start the web UI (and optionally the watcher) – open the shown address in a browser
+    Serve(crate::serve_cmd::ServeArgs),
     /// Show or edit the settings (API keys, languages, default format, ffprobe path)
     #[command(subcommand)]
     Config(crate::config_cmd::ConfigCommand),
@@ -280,6 +282,7 @@ pub fn run(cli: Cli, out: &mut dyn Write) -> Result<()> {
             let settings = mediasort_infra::settings::load(&config_path)?;
             crate::rename_cmd::run(&args, &settings, out)?
         }
+        Command::Serve(args) => crate::serve_cmd::run(&args, config_path, out)?,
         Command::Watch(args) => {
             crate::watch_cmd::require_settings(&args, &config_path)?;
             let settings = mediasort_infra::settings::load(&config_path)?;

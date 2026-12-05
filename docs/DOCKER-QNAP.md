@@ -1,7 +1,7 @@
 # mediasort in Docker / on a QNAP NAS
 
-The image runs `mediasort watch`: it checks a download folder and moves finished files into the
-library. It contains ffprobe (FFmpeg) and works on any Linux x86_64 or arm64 Docker host,
+The image runs `mediasort serve --watch`: the web UI on port 8080 plus the watcher, which checks
+the download folders and moves finished files into the library. It contains ffprobe (FFmpeg) and works on any Linux x86_64 or arm64 Docker host,
 including the QNAP TS-253D (Container Station).
 
 Files: [`Dockerfile`](../Dockerfile), [`docker/docker-compose.yml`](../docker/docker-compose.yml).
@@ -71,16 +71,25 @@ movie = '''/share/Movies/Filme/{ audio.language =~ /de/ ? localize.de.n : n } ({
    docker compose run --rm mediasort rename /share/Download
    ```
 
-7. **Start the watcher.** Without a settings file the watcher refuses to start, so it never renames
-   with the built-in defaults.
+7. **Set a password for the web UI.** It is reachable from your network:
+
+   ```sh
+   docker compose run --rm mediasort config set web.password <PASSWORD>
+   ```
+
+8. **Start it** and open `http://NAS:8080` (any user name, your password):
 
    ```sh
    docker compose up -d
    docker compose logs -f
    ```
 
-The watched folder is set in `command:` in the compose file (`/share/Download`). To use
-`watch.folders` from `config.toml` instead, change it to `command: ["watch"]`.
+   Under Settings → Watcher, enter `/share/Download` as the folder and save. Then click Start on the
+   Watcher tab (after a restart of the container it starts by itself). Formats, the TMDb key and
+   all other settings can be changed in the UI too.
+
+Without the UI: `command: ["watch", "/share/Download"]` in the compose file (no `ports:` needed).
+Plain `watch` refuses to start without a settings file, so it never renames with the built-in defaults.
 
 **Stop:** `docker compose stop`. The watcher finishes the file it is moving and exits. After a
 reboot of the NAS it starts again by itself (`restart: unless-stopped`).
@@ -102,9 +111,9 @@ without the `build:` section (Applications → Create), or run the steps from op
 ## Plain `docker run`
 
 ```sh
-docker run -d --name mediasort --restart unless-stopped --user 1000:100 \
+docker run -d --name mediasort --restart unless-stopped --user 1000:100 -p 8080:8080 \
   -e TZ=Europe/Berlin -v /share/Container/mediasort/config:/config -v /share:/share \
-  mediasort:latest watch /share/Download
+  mediasort:latest
 ```
 
 ## Troubleshooting

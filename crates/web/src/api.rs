@@ -1,0 +1,551 @@
+//! JSON API: thin handlers that translate HTTP to the use cases (the "view model" layer).
+
+use std::collections::HashMap;
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use axum::Json;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use mediasort_application::media_files::media_kind;
+use mediasort_application::preview::{check_format, preview_episode, preview_movie};
+use mediasort_application::rename::{ExecResult, PlanOutcome, RenameAction};
+use mediasort_application::samples::{SampleOptions, sample_episode, sample_movie};
+use mediasort_bootstrap::{Overrides, compose, online};
+use mediasort_domain::Language;
+use mediasort_format::{ParseError, RenderOptions, Rendered};
+use mediasort_infra::settings::{self, Settings};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::AppState;
+use crate::watcher::{LogEntry, WatcherStatus};
+
+pub struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, message.into())
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, message.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+pub(crate) fn load_settings(state: &AppState) -> Result<Settings, ApiError> {
+    settings::load(&state.config_path).map_err(|e| ApiError::internal(e.to_string()))
+}
+
+/// Runs blocking work (file system, ffprobe, TMDb) off the async executor.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))
+}
+
+// ---- status ----
+
+#[derive(Serialize)]
+pub struct StatusView {
+    version: &'static str,
+    config_path: String,
+    config_exists: bool,
+    online: bool,
+    watcher: WatcherStatus,
+}
+
+pub async fn status(State(state): State<Arc<AppState>>) -> ApiResult<StatusView> {
+    let settings = load_settings(&state)?;
+    Ok(Json(StatusView {
+        version: env!("CARGO_PKG_VERSION"),
+        config_path: state.config_path.display().to_string(),
+        config_exists: state.config_path.exists(),
+        online: online(&settings, &Overrides::default()),
+        watcher: state.watcher.status(),
+    }))
+}
+
+// ---- settings ----
+
+#[derive(Serialize)]
+pub struct SettingsView {
+    config_path: String,
+    exists: bool,
+    language: String,
+    localize: Vec<String>,
+    series_format: String,
+    movie_format: String,
+    /// Masked (`****1234`); the key itself never leaves the server.
+    tmdb_key: String,
+    has_tmdb_key: bool,
+    ffprobe: String,
+    watch_folders: Vec<String>,
+    watch_action: String,
+    watch_interval: u64,
+    watch_settle: u64,
+    has_password: bool,
+}
+
+fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
+    SettingsView {
+        config_path: state.config_path.display().to_string(),
+        exists: state.config_path.exists(),
+        language: s.general.language.clone(),
+        localize: s.general.localize.clone(),
+        series_format: s.formats.series.clone(),
+        movie_format: s.formats.movie.clone(),
+        tmdb_key: s.masked().tmdb.api_key,
+        has_tmdb_key: s.has_tmdb_key(),
+        ffprobe: s.ffprobe.path.clone(),
+        watch_folders: s.watch.folders.clone(),
+        watch_action: s.watch.action.clone(),
+        watch_interval: s.watch.interval,
+        watch_settle: s.watch.settle,
+        has_password: !s.web.password.is_empty(),
+    }
+}
+
+pub async fn get_settings(State(state): State<Arc<AppState>>) -> ApiResult<SettingsView> {
+    let s = load_settings(&state)?;
+    Ok(Json(settings_view(&state, &s)))
+}
+
+/// Changes settings: `{ "tmdb.api_key": "...", "watch.folders": "D:\\a,E:\\b", ... }`.
+pub async fn put_settings(
+    State(state): State<Arc<AppState>>,
+    Json(changes): Json<HashMap<String, String>>,
+) -> ApiResult<SettingsView> {
+    let mut keys: Vec<_> = changes.keys().cloned().collect();
+    keys.sort();
+    for key in keys {
+        settings::set(&state.config_path, &key, &changes[&key])
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
+    get_settings(State(state)).await
+}
+
+// ---- formats ----
+
+#[derive(Deserialize)]
+pub struct FormatRequest {
+    format: String,
+}
+
+#[derive(Serialize, Default)]
+pub struct CheckView {
+    ok: bool,
+    error: Option<String>,
+    /// Character column of the error.
+    column: Option<usize>,
+}
+
+fn check_view(format: &str, error: &ParseError) -> CheckView {
+    CheckView {
+        ok: false,
+        error: Some(error.to_string()),
+        column: error
+            .position()
+            .map(|p| format[..p.min(format.len())].chars().count()),
+    }
+}
+
+pub async fn check(Json(req): Json<FormatRequest>) -> Json<CheckView> {
+    Json(match check_format(&req.format) {
+        Ok(()) => CheckView {
+            ok: true,
+            ..Default::default()
+        },
+        Err(e) => check_view(&req.format, &e),
+    })
+}
+
+#[derive(Deserialize)]
+pub struct PreviewRequest {
+    format: String,
+    /// "episode" or "movie"
+    kind: String,
+    #[serde(default)]
+    german_audio: bool,
+    #[serde(default)]
+    part: Option<u32>,
+    #[serde(default)]
+    subtitle: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct BlockView {
+    block: String,
+    error: String,
+}
+
+#[derive(Serialize)]
+pub struct PreviewView {
+    check: CheckView,
+    path: Option<String>,
+    empty_blocks: Vec<BlockView>,
+}
+
+fn blocks(rendered: &Rendered) -> Vec<BlockView> {
+    rendered
+        .failures
+        .iter()
+        .map(|f| BlockView {
+            block: format!("{{{}}}", f.source),
+            error: f.error.to_string(),
+        })
+        .collect()
+}
+
+pub async fn preview(Json(req): Json<PreviewRequest>) -> ApiResult<PreviewView> {
+    let subtitle = match req.subtitle.as_deref().filter(|s| !s.is_empty()) {
+        Some(code) => Some(
+            Language::find(code)
+                .ok_or_else(|| ApiError::bad_request(format!("unknown language '{code}'")))?,
+        ),
+        None => None,
+    };
+    let options = SampleOptions {
+        german_audio: req.german_audio,
+        part: req.part,
+        subtitle,
+    };
+    let render = RenderOptions {
+        separator: MAIN_SEPARATOR,
+    };
+    let rendered = match req.kind.as_str() {
+        "episode" => {
+            let (e, m, f) = sample_episode(options);
+            preview_episode(&req.format, e, Some(m), f, &render)
+        }
+        "movie" => {
+            let (mv, m, f) = sample_movie(options);
+            preview_movie(&req.format, mv, Some(m), f, &render)
+        }
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unknown kind '{other}' (episode or movie)"
+            )));
+        }
+    };
+    Ok(Json(match rendered {
+        Ok(r) => PreviewView {
+            check: CheckView {
+                ok: true,
+                ..Default::default()
+            },
+            path: Some(match &r.path {
+                p if p.is_empty() => String::new(),
+                p => format!("{p}.{}", if subtitle.is_some() { "srt" } else { "mkv" }),
+            }),
+            empty_blocks: blocks(&r),
+        },
+        Err(e) => PreviewView {
+            check: check_view(&req.format, &e),
+            path: None,
+            empty_blocks: vec![],
+        },
+    }))
+}
+
+// ---- rename: plan, then apply ----
+
+#[derive(Deserialize)]
+pub struct PlanRequest {
+    inputs: Vec<String>,
+    #[serde(default)]
+    series_format: Option<String>,
+    #[serde(default)]
+    movie_format: Option<String>,
+    #[serde(default)]
+    offline: bool,
+}
+
+#[derive(Serialize)]
+pub struct ItemView {
+    source: String,
+    target: Option<String>,
+    /// rename or skip
+    status: &'static str,
+    reason: Option<String>,
+    warnings: Vec<String>,
+    empty_blocks: Vec<BlockView>,
+}
+
+#[derive(Serialize)]
+pub struct PlanView {
+    id: u64,
+    note: Option<&'static str>,
+    items: Vec<ItemView>,
+}
+
+pub async fn plan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PlanRequest>,
+) -> ApiResult<PlanView> {
+    let inputs: Vec<PathBuf> = req
+        .inputs
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if inputs.is_empty() {
+        return Err(ApiError::bad_request("no folder or file given"));
+    }
+    if let Some(missing) = inputs.iter().find(|p| !p.exists()) {
+        return Err(ApiError::bad_request(format!(
+            "{} does not exist",
+            missing.display()
+        )));
+    }
+    let settings = load_settings(&state)?;
+    let overrides = Overrides {
+        series_format: req.series_format.filter(|f| !f.trim().is_empty()),
+        movie_format: req.movie_format.filter(|f| !f.trim().is_empty()),
+        offline: req.offline,
+        ..Default::default()
+    };
+    let setup = compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let note = setup.note;
+    let items =
+        blocking(move || setup.service.plan(&inputs, &setup.formats, &setup.options)).await?;
+    let views = items
+        .iter()
+        .map(|item| {
+            let (status, target, reason, empty_blocks) = match &item.outcome {
+                PlanOutcome::Rename { target, failures } => (
+                    "rename",
+                    Some(target.display().to_string()),
+                    None,
+                    failures
+                        .iter()
+                        .map(|f| BlockView {
+                            block: format!("{{{}}}", f.source),
+                            error: f.error.to_string(),
+                        })
+                        .collect(),
+                ),
+                PlanOutcome::Skip(reason) => ("skip", None, Some(reason.to_string()), vec![]),
+            };
+            ItemView {
+                source: item.source.display().to_string(),
+                target,
+                status,
+                reason,
+                warnings: item.warnings.clone(),
+                empty_blocks,
+            }
+        })
+        .collect();
+    let id = state.next_plan.fetch_add(1, Ordering::SeqCst) + 1;
+    state.plans.lock().expect("plans lock").insert(id, items);
+    Ok(Json(PlanView {
+        id,
+        note,
+        items: views,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct ApplyRequest {
+    id: u64,
+    action: String,
+}
+
+#[derive(Serialize)]
+pub struct ResultView {
+    source: String,
+    target: Option<String>,
+    /// done, planned, skipped or failed
+    status: &'static str,
+    message: Option<String>,
+}
+
+/// Executes a stored plan exactly as it was shown.
+pub async fn apply(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ApplyRequest>,
+) -> ApiResult<Vec<ResultView>> {
+    let action: RenameAction = req.action.parse().map_err(ApiError::bad_request)?;
+    let items = state
+        .plans
+        .lock()
+        .expect("plans lock")
+        .remove(&req.id)
+        .ok_or_else(|| {
+            ApiError::bad_request("this preview is no longer available, create a new one")
+        })?;
+    let settings = load_settings(&state)?;
+    let overrides = Overrides {
+        offline: true,
+        no_media_info: true,
+        ..Default::default()
+    };
+    let setup = compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let results = blocking(move || setup.service.execute(&items, action)).await?;
+    Ok(Json(
+        results
+            .into_iter()
+            .map(|r| match r {
+                ExecResult::Done { source, target } => ResultView {
+                    source: source.display().to_string(),
+                    target: Some(target.display().to_string()),
+                    status: "done",
+                    message: None,
+                },
+                ExecResult::Planned { source, target } => ResultView {
+                    source: source.display().to_string(),
+                    target: Some(target.display().to_string()),
+                    status: "planned",
+                    message: None,
+                },
+                ExecResult::Skipped { source, reason } => ResultView {
+                    source: source.display().to_string(),
+                    target: None,
+                    status: "skipped",
+                    message: Some(reason),
+                },
+                ExecResult::Failed {
+                    source,
+                    target,
+                    error,
+                } => ResultView {
+                    source: source.display().to_string(),
+                    target: Some(target.display().to_string()),
+                    status: "failed",
+                    message: Some(error),
+                },
+            })
+            .collect(),
+    ))
+}
+
+// ---- watcher ----
+
+pub async fn watch_status(State(state): State<Arc<AppState>>) -> Json<WatcherStatus> {
+    Json(state.watcher.status())
+}
+
+pub async fn watch_start(State(state): State<Arc<AppState>>) -> ApiResult<WatcherStatus> {
+    let settings = load_settings(&state)?;
+    state
+        .watcher
+        .start(&settings)
+        .map(Json)
+        .map_err(ApiError::bad_request)
+}
+
+pub async fn watch_stop(State(state): State<Arc<AppState>>) -> ApiResult<WatcherStatus> {
+    let s = state.clone();
+    Ok(Json(blocking(move || s.watcher.stop()).await?))
+}
+
+#[derive(Deserialize)]
+pub struct LogQuery {
+    #[serde(default)]
+    after: u64,
+}
+
+pub async fn watch_log(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LogQuery>,
+) -> Json<Vec<LogEntry>> {
+    Json(state.watcher.log.since(q.after))
+}
+
+// ---- folder browser ----
+
+#[derive(Deserialize)]
+pub struct BrowseQuery {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct DirView {
+    name: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+pub struct BrowseView {
+    path: Option<String>,
+    parent: Option<String>,
+    dirs: Vec<DirView>,
+    media_files: usize,
+}
+
+fn roots() -> Vec<DirView> {
+    if cfg!(windows) {
+        (b'A'..=b'Z')
+            .map(|d| format!("{}:\\", d as char))
+            .filter(|p| Path::new(p).is_dir())
+            .map(|p| DirView {
+                name: p.clone(),
+                path: p,
+            })
+            .collect()
+    } else {
+        vec![DirView {
+            name: "/".into(),
+            path: "/".into(),
+        }]
+    }
+}
+
+/// Subfolders of `path` (drives / root without path) and how many media files it contains.
+pub async fn browse(Query(q): Query<BrowseQuery>) -> ApiResult<BrowseView> {
+    let Some(path) = q.path.filter(|p| !p.trim().is_empty()) else {
+        return Ok(Json(BrowseView {
+            path: None,
+            parent: None,
+            dirs: roots(),
+            media_files: 0,
+        }));
+    };
+    blocking(move || {
+        let dir = PathBuf::from(&path);
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| ApiError::bad_request(format!("cannot open {path}: {e}")))?;
+        let (mut dirs, mut media_files) = (Vec::new(), 0);
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with('.') {
+                    dirs.push(DirView {
+                        name,
+                        path: p.display().to_string(),
+                    });
+                }
+            } else if media_kind(&p).is_some() {
+                media_files += 1;
+            }
+        }
+        dirs.sort_by_key(|d| d.name.to_lowercase());
+        let parent = dir
+            .parent()
+            .map(|p| p.display().to_string())
+            .filter(|p| !p.is_empty());
+        Ok(Json(BrowseView {
+            path: Some(dir.display().to_string()),
+            parent,
+            dirs,
+            media_files,
+        }))
+    })
+    .await?
+}

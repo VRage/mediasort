@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mediasort</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h6" /></svg>
+      <span>mediasort</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="watch" class="active">Watcher</button>
+      <button role="tab" data-tab="rename">Rename</button>
+      <button role="tab" data-tab="formats">Formats</button>
+      <button role="tab" data-tab="settings">Settings</button>
+    </nav>
+    <div class="badges">
+      <span id="badge-online" class="badge">…</span>
+      <span id="badge-watch" class="badge">…</span>
+    </div>
+  </header>
+
+  <main>
+    <div id="notice" class="notice hidden"></div>
+
+    <!-- Watcher -->
+    <section id="tab-watch" class="tab active">
+      <div class="card status-card">
+        <div class="status-main">
+          <span id="watch-dot" class="dot"></span>
+          <div>
+            <h2 id="watch-title">Watcher stopped</h2>
+            <p id="watch-detail" class="muted">Watches folders and renames new files once they are complete.</p>
+          </div>
+        </div>
+        <div class="actions">
+          <button id="watch-start" class="primary">Start</button>
+          <button id="watch-stop" class="hidden">Stop</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3>Activity</h3>
+          <label class="inline"><input type="checkbox" id="log-hide-skips"> Hide skipped</label>
+        </div>
+        <ul id="log" class="log"><li class="empty">No activity yet.</li></ul>
+      </div>
+    </section>
+
+    <!-- Rename -->
+    <section id="tab-rename" class="tab">
+      <div class="card">
+        <h3>Folder or file</h3>
+        <div class="row">
+          <input id="rename-input" type="text" placeholder="D:\Downloads" spellcheck="false">
+          <button id="rename-browse">Browse…</button>
+          <button id="rename-preview" class="primary">Preview</button>
+        </div>
+        <label class="inline"><input type="checkbox" id="rename-offline"> Offline (no TMDb lookup)</label>
+        <p class="muted small">Uses the formats from the Formats tab (saved). Nothing is changed until you click Apply.</p>
+      </div>
+      <div id="rename-result" class="card hidden">
+        <div class="card-head">
+          <h3 id="rename-summary">Preview</h3>
+          <div class="row tight">
+            <select id="rename-action">
+              <option value="move">Move</option>
+              <option value="copy">Copy</option>
+              <option value="hardlink">Hard link</option>
+            </select>
+            <button id="rename-apply" class="primary">Apply</button>
+          </div>
+        </div>
+        <p id="rename-note" class="muted small hidden"></p>
+        <div class="table-wrap">
+          <table class="plan">
+            <thead><tr><th>File</th><th>New name</th></tr></thead>
+            <tbody id="rename-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Formats -->
+    <section id="tab-formats" class="tab">
+      <div class="card">
+        <div class="card-head">
+          <h3>Sample</h3>
+        </div>
+        <div class="row wrap">
+          <label class="inline"><input type="checkbox" id="sample-german" checked> German audio track</label>
+          <label class="inline">Part <input type="number" id="sample-part" min="1" max="9" placeholder="–" class="narrow"></label>
+          <label class="inline">Subtitle <select id="sample-subtitle"><option value="">none</option><option value="de">German</option><option value="en">English</option></select></label>
+        </div>
+        <p class="muted small">Episode: Avatar: The Last Airbender S01E01 (1080p, EAC3). Movie: Dune: Part Two (2160p, Dolby Vision, TrueHD).</p>
+      </div>
+
+      <div class="card format-card" data-kind="episode" data-key="formats.series">
+        <div class="card-head"><h3>Series format</h3><span class="check"></span></div>
+        <textarea spellcheck="false" rows="3"></textarea>
+        <div class="caret-line hidden"></div>
+        <div class="preview"><span class="label">Preview</span><code class="path"></code></div>
+        <ul class="empty-blocks"></ul>
+      </div>
+
+      <div class="card format-card" data-kind="movie" data-key="formats.movie">
+        <div class="card-head"><h3>Movie format</h3><span class="check"></span></div>
+        <textarea spellcheck="false" rows="3"></textarea>
+        <div class="caret-line hidden"></div>
+        <div class="preview"><span class="label">Preview</span><code class="path"></code></div>
+        <ul class="empty-blocks"></ul>
+      </div>
+
+      <div class="row end">
+        <button id="formats-reset">Undo changes</button>
+        <button id="formats-save" class="primary">Save formats</button>
+      </div>
+
+      <details class="card cheatsheet">
+        <summary>Bindings (click to insert)</summary>
+        <div id="bindings" class="chips"></div>
+      </details>
+    </section>
+
+    <!-- Settings -->
+    <section id="tab-settings" class="tab">
+      <form id="settings-form" class="card form" autocomplete="off">
+        <h3>Metadata</h3>
+        <label>Language of names and titles <input name="general.language" type="text" class="narrow" placeholder="en"></label>
+        <label>Translations for <code>localize.&lt;lang&gt;</code> <input name="general.localize" type="text" placeholder="de, fr"></label>
+        <label>TMDb API key
+          <input name="tmdb.api_key" type="password" placeholder="not set">
+          <span class="hint">Free key from themoviedb.org → Settings → API. Leave empty to keep the current key.</span>
+        </label>
+        <label>ffprobe <input name="ffprobe.path" type="text" placeholder="ffprobe"></label>
+
+        <h3>Watcher</h3>
+        <label>Folders (one per line)
+          <textarea name="watch.folders" rows="3" spellcheck="false" placeholder="D:\Downloads"></textarea>
+        </label>
+        <div class="grid3">
+          <label>Action
+            <select name="watch.action">
+              <option value="move">Move</option>
+              <option value="copy">Copy</option>
+              <option value="hardlink">Hard link</option>
+              <option value="test">Test (only log)</option>
+            </select>
+          </label>
+          <label>Check every (s) <input name="watch.interval" type="number" min="1"></label>
+          <label>Wait unchanged (s) <input name="watch.settle" type="number" min="0"></label>
+        </div>
+
+        <h3>Web UI</h3>
+        <label>Password
+          <input name="web.password" type="password" placeholder="none">
+          <span class="hint">Set one before opening the UI to other devices (NAS, Docker). Leave empty to keep.</span>
+        </label>
+
+        <div class="row end">
+          <span id="settings-path" class="muted small grow"></span>
+          <button type="submit" class="primary">Save settings</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <dialog id="browser">
+    <form method="dialog" class="browser">
+      <h3>Choose a folder</h3>
+      <div class="crumb"><code id="browser-path">Drives</code></div>
+      <ul id="browser-list" class="dirs"></ul>
+      <p id="browser-info" class="muted small"></p>
+      <div class="row end">
+        <button value="cancel">Cancel</button>
+        <button id="browser-select" value="select" class="primary">Select this folder</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>

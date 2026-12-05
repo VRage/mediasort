@@ -23,6 +23,7 @@ pub struct Settings {
     pub tmdb: Tmdb,
     pub ffprobe: Ffprobe,
     pub watch: Watch,
+    pub web: Web,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +46,14 @@ pub struct Formats {
 #[serde(default)]
 pub struct Tmdb {
     pub api_key: String,
+}
+
+/// `mediasort serve` (web UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Web {
+    /// When set, the web UI asks for this password (HTTP Basic, any user name).
+    pub password: String,
 }
 
 /// `mediasort watch` without arguments.
@@ -125,11 +134,17 @@ impl Settings {
         !self.tmdb.api_key.trim().is_empty()
     }
 
-    /// TOML for display, with the API key masked.
-    pub fn to_masked_toml(&self) -> String {
+    /// Copy with secrets (API key, password) masked as `****1234`.
+    pub fn masked(&self) -> Settings {
         let mut copy = self.clone();
         copy.tmdb.api_key = mask(&copy.tmdb.api_key);
-        toml::to_string_pretty(&copy).expect("settings serialize")
+        copy.web.password = mask(&copy.web.password);
+        copy
+    }
+
+    /// TOML for display, with secrets masked.
+    pub fn to_masked_toml(&self) -> String {
+        toml::to_string_pretty(&self.masked()).expect("settings serialize")
     }
 }
 
@@ -180,6 +195,10 @@ action = "move"
 interval = 30
 # Seconds a file must stay unchanged (download finished) before it is renamed
 settle = 60
+
+[web]
+# Password for the web UI (`mediasort serve`); empty = no password (only safe on localhost)
+password = ""
 "#;
 
 /// Resolves the config file location from environment variables.
@@ -249,6 +268,7 @@ pub const KEYS: &[&str] = &[
     "watch.action",
     "watch.interval",
     "watch.settle",
+    "web.password",
 ];
 
 /// Changes one setting, keeping comments and formatting of the file.

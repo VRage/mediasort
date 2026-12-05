@@ -4,6 +4,7 @@ mod commands;
 mod config_cmd;
 mod parse;
 mod rename_cmd;
+mod serve_cmd;
 mod watch_cmd;
 
 use std::process::ExitCode;

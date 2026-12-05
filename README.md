@@ -20,6 +20,24 @@ cargo build --release
 
 The binary is `target/release/mediasort` (`mediasort.exe` on Windows).
 
+## Web UI
+
+```powershell
+.	argetelease\mediasort.exe serve
+```
+
+Then open <http://127.0.0.1:8080>. Tabs:
+
+- **Watcher**: start/stop the folder watcher, live activity log
+- **Rename**: pick a folder (or browse), preview the new names, then move/copy/hard-link
+- **Formats**: edit the series and movie format with syntax check and live preview on sample
+  files (German/English audio, part, subtitle), click bindings to insert them
+- **Settings**: language, translations, TMDb key, ffprobe, watcher folders/timing, UI password
+
+`serve --watch` also starts the watcher right away. By default the UI only listens on this
+machine; `--listen 0.0.0.0:8080` opens it to the network – set a password first
+(`config set web.password <PASSWORD>` or in the Settings tab).
+
 ## Try a format
 
 Render a format for a sample episode (Avatar: The Last Airbender S01E01, 1080p, German + English audio):

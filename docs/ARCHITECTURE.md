@@ -20,8 +20,10 @@ The Rust equivalent of the C# "MVVM + interfaces + DI" approach:
 Dependencies always point **inwards**:
 
 ```
-   cli ─┐   daemon ─┐   web ─┐          (presentation / composition roots)
-        ▼           ▼        ▼
+   cli ──────┬──── web                  (presentation: CLI commands, JSON API + single-page UI)
+             ▼
+         bootstrap                      (composition root: settings → adapters → use cases)
+             │
             application                 (use cases, orchestration)
                  │
                  ▼
@@ -60,8 +62,10 @@ Settings (`infra::settings`, TOML) are read by the composition root only; use ca
 | `mediasort-parser`    | Release-name parsing (`Show.S01E02.1080p.x265-GRP` → title, season, episode, vf, vc, group …) |
 | `mediasort-application` | Ports and use cases: preview, rename (collect → parse → resolve → inspect → render → plan → execute test/move/copy/hardlink) |
 | `mediasort-providers` | Metadata adapters: TMDb, TVDB, OMDb, AniDB/AniList, MusicBrainz, … (free APIs, keys via settings) |
-| `mediasort-infra`     | File system ops, folder watcher (`notify`), `ffprobe` media inspector, settings (TOML) |
-| `mediasort-cli`       | `mediasort rename …`, `mediasort watch …`, `mediasort config …` |
+| `mediasort-infra`     | Local file system, system clock, `ffprobe` media inspector, settings (TOML) |
+| `mediasort-bootstrap` | Composition root shared by CLI and web: builds `RenameService` from settings + overrides |
+| `mediasort-web`       | `mediasort serve`: axum JSON API (thin handlers over the use cases) + embedded HTML/JS/CSS front end; watcher on a background thread with an activity log |
+| `mediasort-cli`       | `mediasort rename|watch|serve|preview|check|config` |
 
 ## Format engine
 
