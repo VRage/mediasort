@@ -354,7 +354,8 @@ impl MusicBrainzResolver {
             .unwrap_or_default())
     }
 
-    /// One request (throttled); "busy" answers are retried once. `None` for 404.
+    /// One request (throttled); "busy" answers are retried three times, waiting longer each time
+    /// (2, 4 and 8 intervals). `None` for 404.
     fn get<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -362,9 +363,9 @@ impl MusicBrainzResolver {
     ) -> Result<Option<T>, PortError> {
         let url = format!("{}{path}", self.base_url);
         let mut answer = Err(HttpError::Status(503, String::new()));
-        for attempt in 0..2 {
+        for attempt in 0..4u32 {
             if attempt > 0 {
-                std::thread::sleep(self.interval * 2);
+                std::thread::sleep(self.interval * (1 << attempt));
             }
             self.throttle();
             answer = self
@@ -734,7 +735,7 @@ mod tests {
             &query("x \"y\"", "Queen", true),
             HttpError::Status(503, String::new()),
         ));
-        let r = resolver(http);
+        let r = resolver(http.clone());
         let mut other = song(None);
         other.artist = Some("ABBA".into());
         other.title = Some("Bohemian Rhapsody".into());
@@ -748,6 +749,7 @@ mod tests {
         quoted.title = Some("x \"y\"".into());
         let err = r.resolve_track(&quoted).unwrap_err();
         assert!(err.0.contains("busy"), "{err}");
+        assert_eq!(http.requests().len(), 4, "busy: asked again three times");
         assert_eq!(r.resolve_track(&Track::default()).unwrap(), None);
     }
 
