@@ -61,6 +61,7 @@ pub fn sample_episode(options: SampleOptions) -> (Episode, MediaInfo, FileContex
         tvdb: Some(74852),
         imdb: Some("tt0417299".into()),
         anidb: None,
+        ..Default::default()
     };
     let episode = Episode::new(series, 1, 1)
         .with_title("The Boy in the Iceberg")

@@ -878,6 +878,8 @@ const Settings = {
       f["tmdb.api_key"].placeholder = s.has_tmdb_key ? `set (${s.tmdb_key}) – leave empty to keep` : "not set";
       f["ffprobe.path"].value = s.ffprobe;
       f["musicbrainz.enabled"].checked = s.musicbrainz;
+      f["anime.source"].value = s.anime_source;
+      f["anime.title"].value = s.anime_title;
       f["watch.folders"].value = s.watch_folders.join("\n");
       f["watch.action"].value = s.watch_action;
       f["watch.interval"].value = s.watch_interval;
@@ -899,6 +901,8 @@ const Settings = {
       "general.localize": [f["general.localize"].value.trim(), s.localize.join(", ")],
       "ffprobe.path": [f["ffprobe.path"].value.trim(), s.ffprobe],
       "musicbrainz.enabled": [String(f["musicbrainz.enabled"].checked), String(s.musicbrainz)],
+      "anime.source": [f["anime.source"].value, s.anime_source],
+      "anime.title": [f["anime.title"].value, s.anime_title],
       "watch.folders": [folders, s.watch_folders.join(",")],
       "watch.action": [f["watch.action"].value, s.watch_action],
       "watch.interval": [f["watch.interval"].value, String(s.watch_interval)],

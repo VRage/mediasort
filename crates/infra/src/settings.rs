@@ -23,6 +23,7 @@ pub struct Settings {
     pub formats: Formats,
     pub tmdb: Tmdb,
     pub musicbrainz: MusicBrainz,
+    pub anime: Anime,
     pub ffprobe: Ffprobe,
     pub watch: Watch,
     pub web: Web,
@@ -110,6 +111,31 @@ pub struct Tmdb {
 #[serde(default)]
 pub struct MusicBrainz {
     pub enabled: bool,
+}
+
+/// Where anime-style names (`[Group] Show - 12`) are looked up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Anime {
+    /// "tmdb" or "anilist".
+    pub source: String,
+    /// AniList title for `{n}`: "romaji" or "english".
+    pub title: String,
+}
+
+impl Default for Anime {
+    fn default() -> Self {
+        Self {
+            source: "tmdb".into(),
+            title: "romaji".into(),
+        }
+    }
+}
+
+impl Anime {
+    pub fn uses_anilist(&self) -> bool {
+        self.source.eq_ignore_ascii_case("anilist")
+    }
 }
 
 impl Default for MusicBrainz {
@@ -274,6 +300,14 @@ api_key = ""
 # "Artist - Title" file name) from MusicBrainz. Free, no key; one request per second.
 enabled = true
 
+[anime]
+# Where anime-style names ("[Group] Show - 12": absolute number, no season) are looked up:
+# "tmdb" (episode titles, needs the key) or "anilist" (romaji titles, AniList/MAL ids, no episode
+# titles; free, no key). Anime AniList does not know fall back to TMDb.
+source = "tmdb"
+# AniList title for {n}: "romaji" or "english"
+title = "romaji"
+
 [ffprobe]
 # ffprobe executable (part of FFmpeg) used to read media info
 path = "ffprobe"
@@ -373,6 +407,8 @@ pub const KEYS: &[&str] = &[
     "formats.music",
     "tmdb.api_key",
     "musicbrainz.enabled",
+    "anime.source",
+    "anime.title",
     "ffprobe.path",
     "watch.folders",
     "watch.action",
@@ -451,6 +487,21 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
                     ))
                 })?;
             value(seconds)
+        }
+        "anime.source" | "anime.title" => {
+            let allowed: &[&str] = if key == "anime.source" {
+                &["tmdb", "anilist"]
+            } else {
+                &["romaji", "english"]
+            };
+            let wanted = new_value.trim().to_ascii_lowercase();
+            if !allowed.contains(&wanted.as_str()) {
+                return Err(SettingsError(format!(
+                    "{key} must be {}, got '{new_value}'",
+                    allowed.join(" or ")
+                )));
+            }
+            value(wanted)
         }
         "musicbrainz.enabled" => match new_value.trim().to_ascii_lowercase().as_str() {
             "true" | "yes" | "on" | "1" => value(true),
@@ -697,6 +748,13 @@ mod tests {
         set(&path, "musicbrainz.enabled", "Off").unwrap();
         assert!(!load(&path).unwrap().musicbrainz.enabled);
         assert!(set(&path, "musicbrainz.enabled", "maybe").is_err());
+        assert!(!s.anime.uses_anilist(), "TMDb by default");
+        set(&path, "anime.source", "AniList").unwrap();
+        set(&path, "anime.title", "english").unwrap();
+        let anime = load(&path).unwrap().anime;
+        assert!(anime.uses_anilist());
+        assert_eq!(anime.title, "english");
+        assert!(set(&path, "anime.title", "native").is_err());
 
         assert!(
             set(&path, "tmdb.secret", "x")

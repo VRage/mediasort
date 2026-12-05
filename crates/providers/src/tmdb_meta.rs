@@ -62,6 +62,7 @@ impl MetadataProvider for TmdbMetadata {
                 tvdb: ext.tvdb_id,
                 imdb: ext.imdb_id.filter(|i| !i.is_empty()),
                 anidb: None,
+                ..Default::default()
             },
             poster: image(tv.poster_path),
             fanart: image(tv.backdrop_path),

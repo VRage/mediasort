@@ -156,6 +156,26 @@ artist), `artist`, `albumArtist`, `album`, `t`, `pi` (track), `pn` (track count)
 `mediumCount`, `y`, `genre`, plus the media bindings from ffprobe (`ac`, `channels`, …) and the file
 bindings. Empty folder parts (no album tag) are left out. `rename --as music` sorts only music.
 
+## Anime
+
+Anime-style names – an absolute episode number and no season, like
+`[SubsPlease] Frieren - 12 (1080p).mkv` – are looked up on TMDb by default (episode titles,
+absolute numbers mapped to seasons). With `anime.source = "anilist"` (Settings → Anime names) they
+are looked up on [AniList](https://anilist.co) first – free, no key:
+
+- `{n}` is the romaji title (`Sousou no Frieren`), or the English one with `anime.title = "english"`;
+  `{localize.en.n}` and `{localize.ja.n}` give the English and native titles
+- `{anilistid}` and `{malid}` (MyAnimeList); `{anime}` is true
+- each AniList entry is one season: `{e}` and `{absolute}` are the number from the file name, `{s}` is 1
+- AniList has no episode titles: `{t}` stays empty
+
+```
+/anime/{n} ({y})/{n} - {absolute.pad(2)}{" - "+t}
+```
+
+→ `/anime/Sousou no Frieren (2023)/Sousou no Frieren - 12.mkv`. Anime AniList does not know, and
+names with a season (`S01E12`), go to TMDb as before. Picking another match uses TMDb.
+
 ## Post-processing
 
 After a move/copy/hard-link (never in test mode) mediasort runs the steps ticked for the kind of

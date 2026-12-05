@@ -9,6 +9,7 @@ use mediasort_application::history::HistoryService;
 use mediasort_application::ports::{EpisodeResolver, MetadataProvider, MovieResolver};
 use mediasort_application::postprocess::PostProcessor;
 use mediasort_application::rename::{Formats, RenameService};
+use mediasort_application::resolver::AnimeFirst;
 use mediasort_application::resolver::ParsedNameResolver;
 use mediasort_format::{Format, ParseError, RenderOptions};
 use mediasort_infra::settings::Settings;
@@ -16,6 +17,7 @@ use mediasort_infra::{
     FfprobeInspector, JsonlHistoryStore, LocalFileSystem, LoftyTagReader, ReleaseNameParser,
     ShellScriptRunner, SystemClock,
 };
+use mediasort_providers::anilist::{AniListResolver, TitleLanguage};
 use mediasort_providers::http::UreqHttpClient;
 use mediasort_providers::musicbrainz::MusicBrainzResolver;
 use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
@@ -176,6 +178,18 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
                 (!overrides.offline).then_some(OFFLINE_NOTE),
             )
         };
+    let episodes: Arc<dyn EpisodeResolver> = if settings.anime.uses_anilist() && !overrides.offline
+    {
+        let title = if settings.anime.title.eq_ignore_ascii_case("english") {
+            TitleLanguage::English
+        } else {
+            TitleLanguage::Romaji
+        };
+        let anilist = AniListResolver::new(Arc::new(UreqHttpClient::new()), title);
+        Arc::new(AnimeFirst::new(Arc::new(anilist), episodes))
+    } else {
+        episodes
+    };
     let mut service = RenameService::new(
         Arc::new(LocalFileSystem),
         Arc::new(ReleaseNameParser),

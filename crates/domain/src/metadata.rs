@@ -11,6 +11,9 @@ pub struct ExternalIds {
     pub tvdb: Option<u64>,
     pub imdb: Option<String>,
     pub anidb: Option<u64>,
+    pub anilist: Option<u64>,
+    /// MyAnimeList.
+    pub mal: Option<u64>,
 }
 
 /// A TV series (or anime).

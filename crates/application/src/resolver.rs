@@ -1,8 +1,10 @@
 //! Offline resolver: trusts the parsed file name (no episode titles, no translations, no ids).
 
+use std::sync::Arc;
+
 use mediasort_domain::{Episode, Movie, ReleaseInfo, SeriesInfo};
 
-use crate::ports::{EpisodeResolver, MovieResolver, PortError};
+use crate::ports::{Candidate, EpisodeResolver, MovieResolver, PortError};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ParsedNameResolver;
@@ -34,9 +36,120 @@ impl MovieResolver for ParsedNameResolver {
     }
 }
 
+/// Looks anime-style names (`[Group] Show - 12`: an absolute number, no season) up in an anime
+/// database first, everything else – and anime it does not know – in the general one.
+pub struct AnimeFirst {
+    anime: Arc<dyn EpisodeResolver>,
+    general: Arc<dyn EpisodeResolver>,
+}
+
+impl AnimeFirst {
+    pub fn new(anime: Arc<dyn EpisodeResolver>, general: Arc<dyn EpisodeResolver>) -> Self {
+        Self { anime, general }
+    }
+
+    pub fn is_anime_name(release: &ReleaseInfo) -> bool {
+        release.season.is_none() && release.absolute.is_some()
+    }
+}
+
+impl EpisodeResolver for AnimeFirst {
+    fn resolve(&self, release: &ReleaseInfo) -> Result<Option<Episode>, PortError> {
+        if !Self::is_anime_name(release) {
+            return self.general.resolve(release);
+        }
+        match self.anime.resolve(release) {
+            Ok(Some(episode)) => Ok(Some(episode)),
+            Ok(None) => self.general.resolve(release),
+            // The anime database failed: the general one may still know it.
+            Err(e) => match self.general.resolve(release) {
+                Ok(Some(episode)) => Ok(Some(episode)),
+                _ => Err(e),
+            },
+        }
+    }
+
+    /// Picked matches are ids of the general database.
+    fn resolve_series(&self, id: u64, release: &ReleaseInfo) -> Result<Option<Episode>, PortError> {
+        self.general.resolve_series(id, release)
+    }
+
+    fn series_candidates(
+        &self,
+        query: &str,
+        year: Option<i32>,
+    ) -> Result<Vec<Candidate>, PortError> {
+        self.general.series_candidates(query, year)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers with a fixed series name, or fails.
+    struct Named(&'static str, bool);
+
+    impl EpisodeResolver for Named {
+        fn resolve(&self, release: &ReleaseInfo) -> Result<Option<Episode>, PortError> {
+            if self.1 {
+                return Err(PortError(format!("{} down", self.0)));
+            }
+            let mut episode = ParsedNameResolver.resolve(release)?;
+            if let Some(e) = &mut episode {
+                e.series.name = self.0.into();
+            }
+            Ok(episode.filter(|_| release.title != "unknown"))
+        }
+    }
+
+    #[test]
+    fn anime_names_go_to_the_anime_database_first() {
+        let anime = |release: ReleaseInfo, anilist: Named, tmdb: Named| {
+            AnimeFirst::new(Arc::new(anilist), Arc::new(tmdb))
+                .resolve(&release)
+                .map(|e| e.map(|e| e.series.name))
+        };
+        let fansub = ReleaseInfo {
+            title: "Frieren".into(),
+            absolute: Some(12),
+            ..Default::default()
+        };
+        let regular = ReleaseInfo {
+            title: "Dark".into(),
+            season: Some(1),
+            episodes: vec![2],
+            ..Default::default()
+        };
+        let unknown = ReleaseInfo {
+            title: "unknown".into(),
+            ..fansub.clone()
+        };
+        let al = || Named("AniList", false);
+        let tmdb = || Named("TMDb", false);
+        assert_eq!(
+            anime(fansub.clone(), al(), tmdb()).unwrap().as_deref(),
+            Some("AniList")
+        );
+        assert_eq!(
+            anime(regular, al(), tmdb()).unwrap().as_deref(),
+            Some("TMDb")
+        );
+        assert_eq!(
+            anime(fansub.clone(), Named("AniList", true), tmdb())
+                .unwrap()
+                .as_deref(),
+            Some("TMDb"),
+            "AniList down: TMDb"
+        );
+        assert_eq!(anime(unknown.clone(), al(), tmdb()).unwrap(), None);
+        assert_eq!(
+            anime(unknown, Named("AniList", true), tmdb())
+                .unwrap_err()
+                .0,
+            "AniList down"
+        );
+    }
 
     #[test]
     fn resolves_movies_from_title_and_year() {

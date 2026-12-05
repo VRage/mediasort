@@ -35,10 +35,17 @@ impl Bindings for EpisodeSource {
             "regular" => Some(Value::Bool(!e.is_special())),
             "anime" => Some(Value::Bool(series.anime)),
             "type" => Some(Value::from("Episode")),
-            "id" => series.ids.tmdb.or(series.ids.tvdb).map(Value::from),
+            "id" => series
+                .ids
+                .tmdb
+                .or(series.ids.tvdb)
+                .or(series.ids.anilist)
+                .map(Value::from),
             "tmdbid" => series.ids.tmdb.map(Value::from),
             "tvdbid" => series.ids.tvdb.map(Value::from),
             "imdbid" => series.ids.imdb.clone().map(Value::from),
+            "anilistid" => series.ids.anilist.map(Value::from),
+            "malid" => series.ids.mal.map(Value::from),
             "localize" => Some(Value::object(Localize { episode: e.clone() })),
             _ => None,
         }
@@ -85,6 +92,7 @@ mod tests {
             tvdb: Some(2),
             imdb: Some("tt3".into()),
             anidb: None,
+            ..Default::default()
         };
         EpisodeSource::new(
             Episode::new(series, season, 4)
@@ -129,6 +137,7 @@ mod tests {
         assert_eq!(get("tmdbid").unwrap(), Value::Int(1));
         assert_eq!(get("tvdbid").unwrap(), Value::Int(2));
         assert_eq!(get("imdbid").unwrap(), Value::from("tt3"));
+        assert!(get("anilistid").is_none());
     }
 
     #[test]

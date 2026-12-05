@@ -403,6 +403,7 @@ impl TmdbEpisodeResolver {
             tvdb: ext.tvdb_id,
             imdb: ext.imdb_id.filter(|i| !i.is_empty()),
             anidb: None,
+            ..Default::default()
         };
         info.anime = details.genres.iter().any(|g| g.id == ANIMATION_GENRE)
             && details.origin_country.iter().any(|c| c == "JP");

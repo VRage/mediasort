@@ -26,6 +26,9 @@ pub trait HttpClient: Send + Sync {
 
     /// GET `url` and return the raw body (pictures).
     fn get_bytes(&self, url: &str) -> Result<Vec<u8>, HttpError>;
+
+    /// POST a JSON body (GraphQL); returns the body of the answer.
+    fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError>;
 }
 
 /// Downloads larger than this are refused (artwork is a few MB at most).
@@ -71,6 +74,24 @@ impl HttpClient for UreqHttpClient {
             request = request.set(name, value);
         }
         match request.call() {
+            Ok(response) => response
+                .into_string()
+                .map_err(|e| HttpError::Transport(e.to_string())),
+            Err(ureq::Error::Status(code, response)) => Err(HttpError::Status(
+                code,
+                response.into_string().unwrap_or_default(),
+            )),
+            Err(ureq::Error::Transport(t)) => Err(HttpError::Transport(t.to_string())),
+        }
+    }
+
+    fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError> {
+        let request = self
+            .agent
+            .post(url)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json");
+        match request.send_string(body) {
             Ok(response) => response
                 .into_string()
                 .map_err(|e| HttpError::Transport(e.to_string())),
@@ -162,6 +183,23 @@ mod tests {
                 .contains("authorization: bearer x")
         );
         assert!(request.contains("mediasort/"));
+    }
+
+    #[test]
+    fn post_json_sends_the_body() {
+        let (base, server) =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        let body = UreqHttpClient::new()
+            .post_json(&base, r#"{"query":"q"}"#)
+            .unwrap();
+        assert_eq!(body, "{}");
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST / "), "{request}");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("content-type: application/json")
+        );
     }
 
     #[test]

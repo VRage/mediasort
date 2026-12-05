@@ -691,6 +691,7 @@ mod tests {
                     tvdb: Some(334824),
                     imdb: Some("tt5753856".into()),
                     anidb: None,
+                    ..Default::default()
                 },
                 poster: Some("https://img/poster".into()),
                 fanart: None,

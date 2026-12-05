@@ -36,7 +36,7 @@ Done (☑): n, y, ny, type, id, tmdbid, imdbid, primaryTitle, collection, locali
 plus all media and file bindings.
 
 ## Priority 2 – general / episode / movie
-Done (☑): e, sxe, ny, absolute, special, regular, anime, type, id, tmdbid, tvdbid, imdbid, primaryTitle
+Done (☑): e, sxe, ny, absolute, special, regular, anime, type, id, tmdbid, tvdbid, imdbid, anilistid, malid, primaryTitle
 Open: d, startdate, es, sn, sy, sc, di, dc, age, alias, pc, subt, az, actors, director, collection,
 ci, cy, decade, genre, genres, language, languages, country, runtime, certification, rating, votes,
 plex, kodi, emby, jellyfin

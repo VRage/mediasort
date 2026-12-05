@@ -14,6 +14,8 @@ pub struct FakeHttp {
     pub headers: Mutex<Vec<String>>,
     /// Bodies for `get_bytes`, keyed by the full URL.
     pub files: HashMap<String, Vec<u8>>,
+    /// Answers to `post_json`, keyed by the `variables` of the GraphQL body (compact JSON).
+    pub posts: HashMap<String, Result<String, HttpError>>,
 }
 
 impl FakeHttp {
@@ -24,6 +26,16 @@ impl FakeHttp {
 
     pub fn with_error(mut self, key: &str, error: HttpError) -> Self {
         self.answers.insert(key.into(), Err(error));
+        self
+    }
+
+    pub fn with_post(mut self, variables: &str, body: &str) -> Self {
+        self.posts.insert(variables.into(), Ok(body.into()));
+        self
+    }
+
+    pub fn with_post_error(mut self, variables: &str, error: HttpError) -> Self {
+        self.posts.insert(variables.into(), Err(error));
         self
     }
 
@@ -68,6 +80,16 @@ impl HttpClient for FakeHttp {
         );
         self.headers.lock().unwrap().extend(h);
         self.answers
+            .get(&key)
+            .cloned()
+            .unwrap_or(Err(HttpError::Status(404, String::new())))
+    }
+
+    fn post_json(&self, _url: &str, body: &str) -> Result<String, HttpError> {
+        let body: serde_json::Value = serde_json::from_str(body).expect("JSON body");
+        let key = body["variables"].to_string();
+        self.requests.lock().unwrap().push(format!("POST {key}"));
+        self.posts
             .get(&key)
             .cloned()
             .unwrap_or(Err(HttpError::Status(404, String::new())))
