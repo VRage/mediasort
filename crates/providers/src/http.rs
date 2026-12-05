@@ -145,10 +145,20 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let mut buf = [0u8; 4096];
+            // Headers, then the whole body: closing with unread data resets the connection.
             loop {
                 let n = stream.read(&mut buf).unwrap();
                 request.extend_from_slice(&buf[..n]);
-                if n == 0 || request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let text = String::from_utf8_lossy(&request).to_lowercase();
+                let complete = text.find("\r\n\r\n").is_some_and(|end| {
+                    let length = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    request.len() >= end + 4 + length
+                });
+                if n == 0 || complete {
                     break;
                 }
             }
