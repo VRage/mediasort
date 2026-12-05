@@ -490,10 +490,19 @@ mod tests {
         assert_eq!(code, StatusCode::OK, "{started}");
         let job = started["job"].as_u64().unwrap();
         let mut seen = Vec::new();
+        let mut listed = None;
         let plan = loop {
             let url = format!("/api/plan/{job}?since={}", seen.len());
             let (code, view) = call(&f.app, Method::GET, &url, None).await;
             assert_eq!(code, StatusCode::OK, "{view}");
+            if seen.is_empty() && view["files"].is_array() {
+                listed = Some(view["files"].as_array().unwrap().len());
+            } else if !seen.is_empty() {
+                assert!(
+                    view["files"].is_null(),
+                    "the paths are only sent once: {view}"
+                );
+            }
             for item in view["items"].as_array().unwrap() {
                 seen.push(item["index"].as_u64().unwrap());
                 assert_eq!(item["status"], "rename", "{item}");
@@ -507,6 +516,7 @@ mod tests {
         };
         seen.sort_unstable();
         assert_eq!(seen, vec![0, 1], "each media file once");
+        assert_eq!(listed, Some(2), "the paths came before or with the items");
         let items = plan["items"].as_array().unwrap();
         assert_eq!(
             items.len(),

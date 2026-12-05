@@ -480,7 +480,8 @@ pub async fn plan(
 /// A preview being made: the items arrive one by one, the whole plan at the end.
 #[derive(Default)]
 pub struct PlanJob {
-    total: Option<usize>,
+    /// The media files found, in plan order.
+    files: Option<Vec<String>>,
     /// (position in the plan, item) in the order they were ready.
     arrived: Vec<(usize, ItemView)>,
     plan: Option<PlanView>,
@@ -504,6 +505,9 @@ pub struct ArrivedView {
 pub struct PlanJobView {
     /// Media files found (`null` while they are still being listed).
     total: Option<usize>,
+    /// Their paths in plan order, so the list can be shown before anything is looked up; only
+    /// in answers to `since=0`.
+    files: Option<Vec<String>>,
     /// Items ready so far: all with index ≥ `since` of the request, in arrival order.
     items: Vec<ArrivedView>,
     /// How many items are ready; the next request's `since`.
@@ -525,7 +529,9 @@ pub async fn plan_start(
     std::thread::spawn(move || {
         let lock = || job.lock().expect("plan job lock");
         let progress = |p: PlanProgress<'_>| match p {
-            PlanProgress::Files(n) => lock().total = Some(n),
+            PlanProgress::Files(files) => {
+                lock().files = Some(files.iter().map(|f| f.display().to_string()).collect());
+            }
             PlanProgress::Item(index, item) => lock().arrived.push((index, item_view(item))),
         };
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -558,7 +564,12 @@ pub async fn plan_progress(
         .ok_or_else(|| ApiError::bad_request(format!("unknown preview {id}")))?;
     let job = job.lock().expect("plan job lock");
     Ok(Json(PlanJobView {
-        total: job.total,
+        total: job.files.as_ref().map(Vec::len),
+        files: if query.since == 0 {
+            job.files.clone()
+        } else {
+            None
+        },
         items: job
             .arrived
             .iter()

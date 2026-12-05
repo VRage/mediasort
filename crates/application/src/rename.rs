@@ -346,7 +346,7 @@ impl RenameService {
         progress: &(dyn Fn(PlanProgress<'_>) + Sync),
     ) -> Vec<PlanItem> {
         let files = self.collect(inputs);
-        progress(PlanProgress::Files(files.len()));
+        progress(PlanProgress::Files(&files));
         let music = self.read_music_tags(&files);
         // In parallel: lookups and ffprobe on a network share take most of the time.
         let mut items = parallel_map_with(
@@ -856,8 +856,8 @@ fn parallel_map_with<T: Sync, R: Send>(
 /// What [`RenameService::plan_with_progress`] reports while it works.
 #[derive(Debug)]
 pub enum PlanProgress<'a> {
-    /// The number of media files found.
-    Files(usize),
+    /// The media files found, in plan order (before anything is looked up).
+    Files(&'a [PathBuf]),
     /// The item of the file at this position of the plan is ready.
     Item(usize, &'a PlanItem),
 }
@@ -1207,7 +1207,7 @@ mod tests {
             &SLASH,
             &|p| {
                 let entry = match p {
-                    PlanProgress::Files(n) => format!("files {n}"),
+                    PlanProgress::Files(files) => format!("files {}", files.len()),
                     PlanProgress::Item(i, item) => format!("{i} {}", item.source.display()),
                 };
                 seen.lock().unwrap().push(entry);

@@ -220,10 +220,14 @@ const Rename = {
         offline: $("#rename-offline").checked, matches: Object.values(this.matches) });
       // The list grows while the files are looked up; the whole plan replaces it at the end.
       const items = [];
-      let since = 0, shown = 0;
+      let since = 0, shown = -1, files = null;
+      // A file not looked up yet: shown with its name only.
+      const pending = source => ({ source, status: "pending", target: null, reason: null, warnings: [],
+        empty_blocks: [], extra: false, matched: null });
       for (;;) {
         const view = await api("GET", `/api/plan/${job}?since=${since}`);
         if (view.error) throw new Error(view.error);
+        if (view.files && !files) files = view.files;
         for (const item of view.items) items[item.index] = item;
         since = view.ready;
         if (view.finished) {
@@ -234,11 +238,11 @@ const Rename = {
         const progress = view.total == null ? "Finding files…"
           : since === 0 ? `Reading ${view.total} files…` : `Looking up ${since} of ${view.total}…`;
         btn.textContent = progress;
-        if (since > shown) {
+        if (files && since > shown) {
           shown = since;
-          this.render({ note: null, items: items.filter(Boolean) }, true);
+          this.render({ note: null, items: files.map((source, i) => items[i] || pending(source)) }, true);
         }
-        if (shown) $("#rename-summary").textContent = progress;
+        if (files) $("#rename-summary").textContent = progress;
         await new Promise(r => setTimeout(r, 300));
       }
     } catch (e) { notify(e.message); }
@@ -318,10 +322,13 @@ const Rename = {
             ? item.target.slice(baseText.length) : item.target;
           const shown = this.colored(this.tokens(rest), rest === item.target ? 0 : baseDepth, true);
           target = [h("span", { class: "status" }), h("span", { class: "target" }, ...shown)];
+        } else if (item.status === "pending") {
+          target = [h("span", { class: "status pending" }, "looking up…")];
         } else {
           target = [h("span", { class: "status skipped" }, "skip"), item.reason];
         }
-        const cls = [item.status === "skip" ? "skip" : "", item.extra ? "extra" : ""].join(" ").trim();
+        const cls = [["skip", "pending"].includes(item.status) ? item.status : "", item.extra ? "extra" : ""]
+          .join(" ").trim();
         const pick = h("input", { type: "checkbox", class: "pick", onchange: () => this.updateSelection() });
         pick.checked = item.status === "rename" && !item.extra;
         pick.disabled = item.status !== "rename" || loading;
