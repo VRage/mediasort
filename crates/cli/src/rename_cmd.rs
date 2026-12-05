@@ -55,6 +55,9 @@ pub struct ProcessArgs {
     /// Path separator of rendered names (default: the platform's)
     #[arg(long)]
     pub separator: Option<char>,
+    /// Set from the settings file's folder, not on the command line.
+    #[arg(skip)]
+    pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -114,6 +117,7 @@ pub(crate) fn compose(args: &ProcessArgs, kind: Kind, settings: &Settings) -> Re
         no_media_info: args.no_media_info,
         separator: args.separator,
         kind,
+        cache_dir: args.cache_dir.clone(),
     };
     mediasort_bootstrap::compose(settings, &overrides)
         .map_err(|e| anyhow!("{} format: {}", e.kind, describe(&e.format, &e.error)))

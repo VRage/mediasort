@@ -18,6 +18,7 @@ use mediasort_infra::{
     ShellScriptRunner, SystemClock,
 };
 use mediasort_providers::anilist::{AniListResolver, TitleLanguage};
+use mediasort_providers::cache::FileResponseCache;
 use mediasort_providers::http::UreqHttpClient;
 use mediasort_providers::musicbrainz::MusicBrainzResolver;
 use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
@@ -68,6 +69,8 @@ pub struct Overrides {
     pub no_media_info: bool,
     pub separator: Option<char>,
     pub kind: Kind,
+    /// Folder for answers of online databases (see [`cache_dir`]); `None`: nothing is kept.
+    pub cache_dir: Option<PathBuf>,
 }
 
 /// A format that does not parse; `kind` is "series", "movie" or "music".
@@ -116,6 +119,17 @@ pub fn history(config_path: &std::path::Path) -> HistoryService {
         Arc::new(SystemClock),
     )
 }
+
+/// Where answers of online databases are kept: `cache` next to the settings file.
+pub fn cache_dir(config_path: &std::path::Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("cache")
+}
+
+/// MusicBrainz answers rarely change; a month keeps repeated previews fast.
+const MUSICBRAINZ_CACHE_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
 
 /// True if a TMDb lookup will be used.
 pub fn online(settings: &Settings, overrides: &Overrides) -> bool {
@@ -198,9 +212,14 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
     .with_movie_resolver(movies.clone())
     .with_tag_reader(Arc::new(LoftyTagReader));
     if settings.musicbrainz.enabled && !overrides.offline {
-        service = service.with_track_resolver(Arc::new(MusicBrainzResolver::new(Arc::new(
-            UreqHttpClient::new(),
-        ))));
+        let mut musicbrainz = MusicBrainzResolver::new(Arc::new(UreqHttpClient::new()));
+        if let Some(dir) = &overrides.cache_dir {
+            musicbrainz = musicbrainz.with_cache(Arc::new(FileResponseCache::new(
+                dir.join("musicbrainz"),
+                MUSICBRAINZ_CACHE_AGE,
+            )));
+        }
+        service = service.with_track_resolver(Arc::new(musicbrainz));
     }
     if !overrides.no_media_info {
         let ffprobe = overrides

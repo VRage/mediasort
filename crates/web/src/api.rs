@@ -395,6 +395,7 @@ pub async fn plan(
         movie_format: req.movie_format.filter(|f| !f.trim().is_empty()),
         offline: req.offline,
         kind,
+        cache_dir: Some(mediasort_bootstrap::cache_dir(&state.config_path)),
         ..Default::default()
     };
     let mut matches = HashMap::new();

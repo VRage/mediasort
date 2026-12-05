@@ -297,13 +297,15 @@ pub fn run_io(cli: Cli, input: &mut dyn std::io::BufRead, out: &mut dyn Write) -
             crate::shell_cmd::run(&command, explicit_config.as_deref(), out)?
         }
         Command::Config(command) => crate::config_cmd::run(&command, &config_path, out)?,
-        Command::Rename(args) => {
+        Command::Rename(mut args) => {
+            args.process.cache_dir = Some(mediasort_bootstrap::cache_dir(&config_path));
             let settings = mediasort_infra::settings::load(&config_path)?;
             let history = mediasort_bootstrap::history(&config_path);
             crate::rename_cmd::run(&args, &settings, Some(&history), input, out)?
         }
         Command::Serve(args) => crate::serve_cmd::run(&args, config_path, out)?,
-        Command::Watch(args) => {
+        Command::Watch(mut args) => {
+            args.process.cache_dir = Some(mediasort_bootstrap::cache_dir(&config_path));
             crate::watch_cmd::require_settings(&args, &config_path)?;
             let settings = mediasort_infra::settings::load(&config_path)?;
             let history = std::sync::Arc::new(mediasort_bootstrap::history(&config_path));

@@ -10,6 +10,7 @@ use mediasort_domain::Track;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::cache::ResponseCache;
 use crate::http::{HttpClient, HttpError};
 
 pub const API_URL: &str = "https://musicbrainz.org/ws/2";
@@ -301,6 +302,8 @@ pub struct MusicBrainzResolver {
     albums: Mutex<HashMap<String, Option<Arc<AlbumDiscs>>>>,
     /// One lookup at a time, so parallel files of one title share it.
     fetching: Mutex<()>,
+    /// Answers kept from earlier runs.
+    stored: Option<Arc<dyn ResponseCache>>,
 }
 
 impl MusicBrainzResolver {
@@ -314,7 +317,14 @@ impl MusicBrainzResolver {
             years: Mutex::new(HashMap::new()),
             albums: Mutex::new(HashMap::new()),
             fetching: Mutex::new(()),
+            stored: None,
         }
+    }
+
+    /// Keeps answers in `cache`, so a second preview of the same files asks nothing.
+    pub fn with_cache(mut self, cache: Arc<dyn ResponseCache>) -> Self {
+        self.stored = Some(cache);
+        self
     }
 
     /// Time between two requests (MusicBrainz allows one per second).
@@ -362,6 +372,15 @@ impl MusicBrainzResolver {
         params: &[(&str, &str)],
     ) -> Result<Option<T>, PortError> {
         let url = format!("{}{path}", self.base_url);
+        let key = std::iter::once(path.to_string())
+            .chain(params.iter().map(|(k, v)| format!("{k}={v}")))
+            .collect::<Vec<_>>()
+            .join("&");
+        if let Some(body) = self.stored.as_ref().and_then(|c| c.load(&key)) {
+            if let Ok(value) = serde_json::from_str(&body) {
+                return Ok(Some(value));
+            }
+        }
         let mut answer = Err(HttpError::Status(503, String::new()));
         for attempt in 0..4u32 {
             if attempt > 0 {
@@ -376,9 +395,14 @@ impl MusicBrainzResolver {
             }
         }
         match answer {
-            Ok(body) => serde_json::from_str(&body)
-                .map(Some)
-                .map_err(|e| PortError(format!("unexpected MusicBrainz answer: {e}"))),
+            Ok(body) => {
+                let value = serde_json::from_str(&body)
+                    .map_err(|e| PortError(format!("unexpected MusicBrainz answer: {e}")))?;
+                if let Some(cache) = &self.stored {
+                    cache.store(&key, &body);
+                }
+                Ok(Some(value))
+            }
             Err(HttpError::Status(404, _)) => Ok(None),
             Err(HttpError::Status(503, _)) => Err(PortError(
                 "MusicBrainz is busy (rate limit), try again later".into(),
@@ -727,6 +751,39 @@ mod tests {
             4,
             "the album search found nothing, the recording search did; then cached"
         );
+    }
+
+    #[derive(Default)]
+    struct MemoryCache(Mutex<HashMap<String, String>>);
+
+    impl ResponseCache for MemoryCache {
+        fn load(&self, key: &str) -> Option<String> {
+            self.0.lock().unwrap().get(key).cloned()
+        }
+        fn store(&self, key: &str, body: &str) {
+            self.0.lock().unwrap().insert(key.into(), body.into());
+        }
+    }
+
+    #[test]
+    fn answers_are_kept_for_the_next_run() {
+        let http = Arc::new(
+            FakeHttp::default()
+                .with(&query("Bohemian Rhapsody", "Queen", true), ANSWER)
+                .with(
+                    "/release-group/g-opera?fmt=json",
+                    r#"{"first-release-date":"1975-11-21"}"#,
+                ),
+        );
+        let cache = Arc::new(MemoryCache::default());
+        let first = resolver(http.clone()).with_cache(cache.clone());
+        let found = first.resolve_track(&song(None)).unwrap();
+        assert_eq!(http.requests().len(), 2);
+        // A new resolver (the next preview) with the same cache: same answer, no request.
+        let second = resolver(http.clone()).with_cache(cache.clone());
+        assert_eq!(second.resolve_track(&song(None)).unwrap(), found);
+        assert_eq!(http.requests().len(), 2, "answered from the cache");
+        assert!(cache.load("/release-group/g-opera&fmt=json").is_some());
     }
 
     #[test]

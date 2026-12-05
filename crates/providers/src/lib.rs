@@ -2,6 +2,7 @@
 //! `mediasort-application`; HTTP goes through the [`http::HttpClient`] port so tests never hit the network.
 
 pub mod anilist;
+pub mod cache;
 pub mod http;
 pub mod musicbrainz;
 pub mod tmdb;

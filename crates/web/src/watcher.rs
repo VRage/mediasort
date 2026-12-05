@@ -160,7 +160,11 @@ impl Watcher {
             return Err("no folders to watch: add them in the settings (Watch folders)".into());
         }
         let action: RenameAction = settings.watch.action.parse()?;
-        let setup = compose(settings, &Overrides::default()).map_err(|e| e.to_string())?;
+        let overrides = Overrides {
+            cache_dir: config.map(mediasort_bootstrap::cache_dir),
+            ..Default::default()
+        };
+        let setup = compose(settings, &overrides).map_err(|e| e.to_string())?;
         let interval = Duration::from_secs(settings.watch.interval.max(1));
         let settle = Duration::from_secs(settings.watch.settle);
         let status = WatcherStatus {
