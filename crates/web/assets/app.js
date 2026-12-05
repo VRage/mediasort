@@ -224,22 +224,11 @@ const Rename = {
 
   render(plan) {
     this.items = plan.items;
-    const media = plan.items.filter(i => !i.extra);
-    const extras = plan.items.filter(i => i.extra);
-    const renames = media.filter(i => i.status === "rename").length;
-    const movable = extras.filter(i => i.status === "rename").length;
+    this.applied = false;
     $("#rename-result").classList.remove("hidden");
-    $("#rename-summary").textContent = media.length
-      ? `${renames} to rename, ${media.length - renames} skipped` + (extras.length ? ` · ${extras.length} other file(s)` : "")
-      : "No media files found";
-    $("#rename-apply").disabled = renames === 0;
     const note = $("#rename-note");
     note.textContent = plan.note || "";
     note.classList.toggle("hidden", !plan.note);
-    const extrasBtn = $("#rename-extras");
-    extrasBtn.classList.toggle("hidden", movable === 0);
-    extrasBtn.dataset.count = movable;
-    this.setIncludeExtras(false);
 
     // Group by source folder, in plan order.
     const groups = new Map();
@@ -256,7 +245,10 @@ const Rename = {
       const baseText = base.join("");
       const baseDepth = base.filter(t => t && !/^[\\/]+$/.test(t)).length;
       const files = items.filter(i => !i.extra).length;
-      const summary = h("summary", {},
+      const groupPick = h("input", { type: "checkbox", class: "pick-group",
+        title: "Select all / none in this folder", onchange: e => this.pickGroup(e.target) });
+      groupPick.disabled = !items.some(i => i.status === "rename");
+      const summary = h("summary", {}, groupPick,
         ...this.colored(this.tokens(dir.replace(/[\\/]+$/, "")), 0, false),
         h("span", { class: "count" }, `${files} file(s)` + (items.length > files ? `, ${items.length - files} other` : "")),
         baseText ? h("span", { class: "to" }, ...this.colored(this.tokens(baseText.replace(/[\\/]+$/, "")), 0, false)) : null);
@@ -268,12 +260,15 @@ const Rename = {
             ? item.target.slice(baseText.length) : item.target;
           const shown = this.colored(this.tokens(rest), rest === item.target ? 0 : baseDepth, true);
           target = [h("span", { class: "status" }), h("span", { class: "target" }, ...shown)];
-          if (item.extra) target.push(h("span", { class: "excluded-note muted" }, "stays (not included)"));
         } else {
           target = [h("span", { class: "status skipped" }, "skip"), item.reason];
         }
-        const cls = [item.status === "skip" ? "skip" : "", item.extra ? "extra excluded" : ""].join(" ").trim();
+        const cls = [item.status === "skip" ? "skip" : "", item.extra ? "extra" : ""].join(" ").trim();
+        const pick = h("input", { type: "checkbox", class: "pick", onchange: () => this.updateSelection() });
+        pick.checked = item.status === "rename" && !item.extra;
+        pick.disabled = item.status !== "rename";
         return h("tr", { class: cls, "data-source": item.source },
+          h("td", { class: "pick" }, pick),
           h("td", {}, name),
           h("td", {}, ...target,
             ...item.warnings.map(w => h("span", { class: "warn" }, "⚠ " + w)),
@@ -285,27 +280,55 @@ const Rename = {
         h("table", { class: "plan" }, h("tbody", {}, ...rows))));
     }
     $("#rename-groups").replaceChildren(...sections);
+    this.updateSelection();
   },
 
-  setIncludeExtras(on) {
-    this.includeExtras = on;
-    const btn = $("#rename-extras");
-    btn.classList.toggle("active", on);
-    btn.textContent = on
-      ? `✓ Other files included (${btn.dataset.count || 0})`
-      : `Include other files (${btn.dataset.count || 0})`;
-    $$("#rename-groups tr.extra").forEach(tr => tr.classList.toggle("excluded", !on));
+  /** Ticks or unticks all selectable rows of a folder group. */
+  pickGroup(box) {
+    box.closest(".group").querySelectorAll("input.pick:not(:disabled)")
+      .forEach(p => { p.checked = box.checked; });
+    this.updateSelection();
+  },
+
+  /** Sources of the ticked rows: only those are executed. */
+  selected() {
+    return $$("#rename-groups input.pick:checked").map(p => p.closest("tr").dataset.source);
+  },
+
+  /** Syncs row styles, group boxes, summary and the Apply button with the ticked rows. */
+  updateSelection() {
+    const items = this.items || [];
+    const picks = $$("#rename-groups input.pick");
+    picks.forEach(p => p.closest("tr").classList.toggle("excluded", !p.disabled && !p.checked));
+    $$("#rename-groups .group").forEach(g => {
+      const open = [...g.querySelectorAll("input.pick:not(:disabled)")];
+      const on = open.filter(p => p.checked).length;
+      const box = g.querySelector("input.pick-group");
+      box.checked = open.length > 0 && on === open.length;
+      box.indeterminate = on > 0 && on < open.length;
+    });
+    const chosen = picks.filter(p => p.checked).length;
+    const media = items.filter(i => !i.extra);
+    const skipped = items.filter(i => i.status !== "rename").length;
+    const others = items.length - media.length;
+    $("#rename-summary").textContent = media.length
+      ? `${chosen} of ${items.length - skipped} selected` + (skipped ? `, ${skipped} skipped` : "")
+        + (others ? ` · ${others} other file(s)` : "")
+      : "No media files found";
+    if (!this.applied) $("#rename-apply").disabled = chosen === 0;
   },
 
   async apply() {
     const action = $("#rename-action").value;
-    const count = (this.items || []).filter(i => i.status === "rename" && (!i.extra || this.includeExtras)).length;
+    const selected = this.selected();
+    const count = selected.length;
     if (!confirm(`${action[0].toUpperCase() + action.slice(1)} ${count} file(s)? Existing files are never overwritten.`)) return;
     const btn = $("#rename-apply");
     btn.disabled = true;
-    $("#rename-extras").disabled = true;
+    $$("#rename-groups input").forEach(p => { p.disabled = true; });
+    this.applied = true;
     try {
-      const results = await api("POST", "/api/apply", { id: this.planId, action, include_extras: !!this.includeExtras });
+      const results = await api("POST", "/api/apply", { id: this.planId, action, selected });
       const rows = new Map($$("#rename-groups tr").map(tr => [tr.dataset.source, tr]));
       results.forEach(r => {
         const status = rows.get(r.source) && rows.get(r.source).querySelector(".status");
@@ -318,15 +341,20 @@ const Rename = {
       const failed = results.filter(r => r.status === "failed").length;
       $("#rename-summary").textContent = `${done} renamed` + (failed ? `, ${failed} failed` : "");
       notify(`${done} file(s) renamed.`, failed ? "error" : "ok");
-    } catch (e) { notify(e.message); btn.disabled = false; }
-    finally { $("#rename-extras").disabled = false; }
+    } catch (e) {
+      notify(e.message);
+      this.applied = false;
+      btn.disabled = false;
+      $$("#rename-groups input").forEach(p => {
+        p.disabled = p.classList.contains("pick") && p.closest("tr").classList.contains("skip");
+      });
+    }
   },
 };
 $("#rename-preview").addEventListener("click", () => Rename.preview());
 $("#rename-input").addEventListener("keydown", e => { if (e.key === "Enter" && e.ctrlKey) Rename.preview(); });
 $("#rename-clear").addEventListener("click", () => { Rename.add([], true); $("#rename-result").classList.add("hidden"); });
 $("#rename-apply").addEventListener("click", () => Rename.apply());
-$("#rename-extras").addEventListener("click", () => Rename.setIncludeExtras(!Rename.includeExtras));
 $("#rename-browse").addEventListener("click", async () => {
   const last = Rename.paths().slice(-1)[0] || "";
   const picked = await Browser.open(last);

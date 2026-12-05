@@ -298,7 +298,7 @@ pub struct ItemView {
     reason: Option<String>,
     warnings: Vec<String>,
     empty_blocks: Vec<BlockView>,
-    /// Other file (cover, nfo …): only moved when the apply request includes extras.
+    /// Other file (cover, nfo …): not ticked by default.
     extra: bool,
 }
 
@@ -392,9 +392,9 @@ pub async fn plan(
 pub struct ApplyRequest {
     id: u64,
     action: String,
-    /// Also move the other files (cover, nfo …), unchanged, with the media files.
+    /// Sources to execute (the ticked rows). Without it: all media files, no other files.
     #[serde(default)]
-    include_extras: bool,
+    selected: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -420,9 +420,14 @@ pub async fn apply(
         .ok_or_else(|| {
             ApiError::bad_request("this preview is no longer available, create a new one")
         })?;
+    let selected: Option<std::collections::HashSet<String>> =
+        req.selected.map(|s| s.into_iter().collect());
     let items: Vec<_> = items
         .into_iter()
-        .filter(|item| req.include_extras || !item.extra)
+        .filter(|item| match &selected {
+            Some(set) => set.contains(&item.source.display().to_string()),
+            None => !item.extra,
+        })
         .collect();
     let settings = load_settings(&state)?;
     let overrides = Overrides {

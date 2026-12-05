@@ -493,7 +493,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extras_are_shown_and_moved_only_on_request() {
+    async fn only_ticked_rows_are_applied() {
         let f = fixture();
         let input = f.dir.path().join("in");
         fs::create_dir_all(&input).unwrap();
@@ -531,14 +531,19 @@ mod tests {
         assert!(!lib.join("Dark").join("Dark.nfo").exists());
 
         let p = plan(&f).await;
+        let items = p["items"].as_array().unwrap();
         let (_, results) = call(
             &f.app,
             Method::POST,
             "/api/apply",
-            Some(json!({ "id": p["id"], "action": "copy", "include_extras": true })),
+            Some(json!({ "id": p["id"], "action": "copy", "selected": [items[1]["source"]] })),
         )
         .await;
-        assert_eq!(results.as_array().unwrap().len(), 2, "{results}");
+        assert_eq!(
+            results.as_array().unwrap().len(),
+            1,
+            "only the ticked row: {results}"
+        );
         assert!(lib.join("Dark").join("Dark.nfo").exists());
     }
 

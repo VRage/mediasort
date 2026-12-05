@@ -33,8 +33,9 @@ Then open <http://127.0.0.1:8080>. Tabs:
 - **Rename**: one or more folders/files (type, browse or drop them), choose automatic / series /
   movie, preview the new names, then move/copy/hard-link. The preview is grouped by source folder
   (collapsible, target folder in the group header, path parts colored by depth). Other files in the
-  folders (cover.jpg, .nfo, .cue …) are listed too but stay unless you click *Include other files*:
-  then they move unchanged into the folder most media files of their folder go to
+  folders (cover.jpg, .nfo, .cue …) are listed too. Every row has a checkbox (and every group one for
+  all of its rows): media files are ticked, other files are not, and only ticked rows are executed.
+  Ticked other files move unchanged into the folder most media files of their folder go to
 - **Formats**: edit the series and movie format with syntax check and live preview on sample
   files (German/English audio, part, subtitle), click bindings to insert them
 - **Settings**: language, translations, TMDb key, ffprobe, watcher folders/timing, UI password
