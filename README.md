@@ -187,8 +187,8 @@ run in `history.jsonl` next to the settings file. Undo a run in the *History* ta
 run* right after Apply, or on the command line:
 
 ```powershell
-.	argetelease\mediasort.exe history --files
-.	argetelease\mediasort.exe undo            # the latest run; or: undo <ID>, --yes skips the question
+.\target\release\mediasort.exe history --files
+.\target\release\mediasort.exe undo            # the latest run; or: undo <ID>, --yes skips the question
 ```
 
 Undo moves files back; copies and hard links are deleted, but only while the original still
