@@ -7,7 +7,7 @@ Windows, Linux, QNAP and Docker.
 - Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Format binding coverage: [docs/FORMAT-BINDINGS.md](docs/FORMAT-BINDINGS.md)
 
-Status: early development. Series episodes are recognized from file names and looked up on
+Status: early development. Series episodes and movies are recognized from file names and looked up on
 [TMDb](https://www.themoviedb.org) (free API key required, see *Settings*); media info is read with
 `ffprobe` (FFmpeg must be installed).
 
@@ -48,16 +48,20 @@ Settings live in a TOML file: `%APPDATA%\mediasort\config.toml` on Windows,
 `~/.config/mediasort/config.toml` on Linux/QNAP/Docker, or wherever `MEDIASORT_CONFIG` / `--config FILE` points.
 
 ```powershell
-.	argetelease\mediasort.exe config init          # create a commented file with the defaults
-.	argetelease\mediasort.exe config path          # where is it?
-.	argetelease\mediasort.exe config show          # effective settings, API key masked
+.	arget
+elease\mediasort.exe config init          # create a commented file with the defaults
+.	arget
+elease\mediasort.exe config path          # where is it?
+.	arget
+elease\mediasort.exe config show          # effective settings, API key masked
 ```
 
 | Key | Default | Meaning |
 |---|---|---|
 | `general.language` | `en` | language of `{n}` and `{t}` |
 | `general.localize` | `["de"]` | languages for `{localize.de.n}` / `{localize.de.t}` |
-| `formats.series` | `{n} ({y})/Season {s.pad(2)}/{n} - {s00e00} - {t}` | format used when `rename` gets no `-f`/`-F` |
+| `formats.series` | `{n} ({y})/Season {s.pad(2)}/{n} - {s00e00} - {t}` | series format, used when `rename` gets no `-f`/`-F` |
+| `formats.movie` | `{n} ({y})/{n} ({y}){" CD"+pi}` | movie format, used when `rename` gets no `-m`/`-M` |
 | `tmdb.api_key` | empty | TMDb v3 API key or v4 read access token |
 | `ffprobe.path` | `ffprobe` | ffprobe executable |
 
@@ -78,7 +82,11 @@ Test mode is the default – it only shows what would happen:
 
 Apply with `--action move` (or `copy`, `hardlink`). Folders are searched recursively; subtitles
 (`Show.S01E01.de.srt`) are renamed with their video's media info and `{lang}`.
-Without `-f`/`-F` the format `formats.series` from the settings is used.
+Files with an episode marker (`S01E02`, `1x02`, anime `- 12`) use the series format, everything with
+a title plus year or release tag (`Inception.2010.1080p.mkv`) the movie format (`-m EXPR` / `-M FILE`).
+Names without either (`holiday.mp4`) are skipped. Without `-f`/`-F` resp. `-m`/`-M` the formats from the
+settings are used. Movie bindings: `n y ny id tmdbid imdbid collection localize.<lang>.n` plus all
+media and file bindings (`vf hdr ac audioLanguages pi lang` …).
 Options: `--explain` (list empty blocks), `--no-media-info`, `--ffprobe PATH`, `--offline` (no TMDb).
 Existing target files are never overwritten.
 

@@ -21,7 +21,7 @@ pub enum ConfigCommand {
     Show,
     /// Change one setting, e.g. `config set tmdb.api_key <KEY>`
     Set {
-        /// general.language, general.localize, formats.series, tmdb.api_key or ffprobe.path
+        /// general.language, general.localize, formats.series, formats.movie, tmdb.api_key or ffprobe.path
         key: String,
         /// New value (general.localize: comma-separated, e.g. "de,fr")
         value: String,

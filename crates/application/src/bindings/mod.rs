@@ -7,13 +7,15 @@ mod episode;
 mod file;
 mod language;
 mod media;
+mod movie;
 
 pub use episode::EpisodeSource;
 pub use file::{FileContext, FileSource};
 pub use language::LanguageObject;
 pub use media::MediaSource;
+pub use movie::MovieSource;
 
-use mediasort_domain::{Episode, MediaInfo};
+use mediasort_domain::{Episode, MediaInfo, Movie};
 use mediasort_format::CompositeBindings;
 
 /// All bindings for an episode file.
@@ -23,6 +25,19 @@ pub fn episode_bindings(
     file: FileContext,
 ) -> CompositeBindings {
     let mut bindings = CompositeBindings::new().with(EpisodeSource::new(episode));
+    if let Some(media) = media {
+        bindings = bindings.with(MediaSource::new(media));
+    }
+    bindings.with(FileSource::new(file))
+}
+
+/// All bindings for a movie file.
+pub fn movie_bindings(
+    movie: Movie,
+    media: Option<MediaInfo>,
+    file: FileContext,
+) -> CompositeBindings {
+    let mut bindings = CompositeBindings::new().with(MovieSource::new(movie));
     if let Some(media) = media {
         bindings = bindings.with(MediaSource::new(media));
     }
@@ -132,6 +147,38 @@ mod tests {
         );
         assert_eq!(out.path, "Avatar - The Last Airbender S01E01");
         assert_eq!(out.failures.len(), 1);
+    }
+
+    #[test]
+    fn movie_bindings_combine_movie_media_and_file() {
+        let media = MediaInfo {
+            video: vec![VideoStream::new(3840, 1600).with_hdr(HdrFormat::DolbyVision)],
+            audio: vec![AudioStream::new(AudioCodec::TrueHd).with_language(lang("de"))],
+            ..Default::default()
+        };
+        let movie = Movie::new("Dune: Part Two")
+            .with_year(2024)
+            .with_localized_name(lang("de"), "Dune: Teil Zwei");
+        let file = FileContext {
+            part_index: Some(1),
+            ..Default::default()
+        };
+        let format = Format::parse(
+            "/movies/{ audio.language =~ /de/ ? localize.de.n : n } ({y})/{ny}{' CD'+pi}{'_'+vf}{'_'+hdr}{'_'+ac}",
+        )
+        .unwrap();
+        let out = format.render_with(
+            &movie_bindings(movie, Some(media), file),
+            MethodRegistry::shared(),
+            &RenderOptions { separator: '/' },
+        );
+        assert_eq!(
+            out.path,
+            "/movies/Dune - Teil Zwei (2024)/Dune - Part Two (2024) CD1_2160p_Dolby Vision_TrueHD"
+        );
+        assert!(out.failures.is_empty(), "{:?}", out.failures);
+        let bare = movie_bindings(Movie::new("X"), None, FileContext::default());
+        assert!(bare.get("vf").is_none());
     }
 
     #[test]

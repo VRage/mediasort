@@ -8,9 +8,11 @@ use std::sync::Arc;
 
 use mediasort_format::{BlockFailure, Format, MethodRegistry, RenderOptions};
 
-use crate::bindings::{FileContext, episode_bindings};
+use mediasort_domain::{Episode, Movie, ReleaseInfo};
+
+use crate::bindings::{FileContext, episode_bindings, movie_bindings};
 use crate::media_files::{MediaKind, companion_video, extension, media_kind, subtitle_language};
-use crate::ports::{EpisodeResolver, FileSystem, MediaInspector, ReleaseParser};
+use crate::ports::{EpisodeResolver, FileSystem, MediaInspector, MovieResolver, ReleaseParser};
 
 /// What to do with a planned rename.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,8 +55,8 @@ pub enum SkipReason {
 impl fmt::Display for SkipReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SkipReason::NotRecognized => f.write_str("not recognized as an episode"),
-            SkipReason::NoMatch => f.write_str("no matching episode found"),
+            SkipReason::NotRecognized => f.write_str("not recognized as an episode or movie"),
+            SkipReason::NoMatch => f.write_str("no match found in the database"),
             SkipReason::LookupFailed(e) => write!(f, "lookup failed: {e}"),
             SkipReason::EmptyName => f.write_str("format produced an empty name"),
             SkipReason::AlreadyNamed => f.write_str("already named correctly"),
@@ -63,6 +65,25 @@ impl fmt::Display for SkipReason {
             }
         }
     }
+}
+
+/// One format per kind of media. A kind without format is not renamed.
+#[derive(Debug, Clone, Default)]
+pub struct Formats {
+    pub series: Option<Format>,
+    pub movie: Option<Format>,
+}
+
+impl Formats {
+    pub fn new(series: Option<Format>, movie: Option<Format>) -> Self {
+        Self { series, movie }
+    }
+}
+
+/// What a file was identified as.
+enum Identified {
+    Episode(Episode),
+    Movie(Movie),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +129,7 @@ pub struct RenameService {
     fs: Arc<dyn FileSystem>,
     parser: Arc<dyn ReleaseParser>,
     resolver: Arc<dyn EpisodeResolver>,
+    movie_resolver: Option<Arc<dyn MovieResolver>>,
     inspector: Option<Arc<dyn MediaInspector>>,
 }
 
@@ -121,8 +143,15 @@ impl RenameService {
             fs,
             parser,
             resolver,
+            movie_resolver: None,
             inspector: None,
         }
+    }
+
+    /// Enables movies (files that are no episodes).
+    pub fn with_movie_resolver(mut self, resolver: Arc<dyn MovieResolver>) -> Self {
+        self.movie_resolver = Some(resolver);
+        self
     }
 
     pub fn with_inspector(mut self, inspector: Arc<dyn MediaInspector>) -> Self {
@@ -149,21 +178,21 @@ impl RenameService {
     pub fn plan(
         &self,
         inputs: &[PathBuf],
-        format: &Format,
+        formats: &Formats,
         options: &RenderOptions,
     ) -> Vec<PlanItem> {
         let mut items: Vec<PlanItem> = self
             .collect(inputs)
             .into_iter()
-            .map(|f| self.plan_file(&f, format, options))
+            .map(|f| self.plan_file(&f, formats, options))
             .collect();
         mark_duplicates(&mut items);
         items
     }
 
-    fn plan_file(&self, path: &Path, format: &Format, options: &RenderOptions) -> PlanItem {
+    fn plan_file(&self, path: &Path, formats: &Formats, options: &RenderOptions) -> PlanItem {
         let mut warnings = Vec::new();
-        let outcome = self.plan_outcome(path, format, options, &mut warnings);
+        let outcome = self.plan_outcome(path, formats, options, &mut warnings);
         PlanItem {
             source: path.to_path_buf(),
             outcome,
@@ -174,7 +203,7 @@ impl RenameService {
     fn plan_outcome(
         &self,
         path: &Path,
-        format: &Format,
+        formats: &Formats,
         options: &RenderOptions,
         warnings: &mut Vec<String>,
     ) -> PlanOutcome {
@@ -183,13 +212,9 @@ impl RenameService {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let release = self.parser.parse(&name);
-        if !release.is_episode() {
-            return PlanOutcome::Skip(SkipReason::NotRecognized);
-        }
-        let episode = match self.resolver.resolve(&release) {
-            Ok(Some(e)) => e,
-            Ok(None) => return PlanOutcome::Skip(SkipReason::NoMatch),
-            Err(e) => return PlanOutcome::Skip(SkipReason::LookupFailed(e.to_string())),
+        let (identified, format) = match self.identify(&release, formats) {
+            Ok(found) => found,
+            Err(reason) => return PlanOutcome::Skip(reason),
         };
         let kind = media_kind(path);
         let media_path = match kind {
@@ -217,11 +242,11 @@ impl RenameService {
             original_name: path.file_stem().map(|s| s.to_string_lossy().into_owned()),
             extension: Some(ext.clone()),
         };
-        let rendered = format.render_with(
-            &episode_bindings(episode, media, file),
-            MethodRegistry::shared(),
-            options,
-        );
+        let bindings = match identified {
+            Identified::Episode(episode) => episode_bindings(episode, media, file),
+            Identified::Movie(movie) => movie_bindings(movie, media, file),
+        };
+        let rendered = format.render_with(&bindings, MethodRegistry::shared(), options);
         if rendered.path.trim().is_empty() {
             return PlanOutcome::Skip(SkipReason::EmptyName);
         }
@@ -235,6 +260,34 @@ impl RenameService {
         PlanOutcome::Rename {
             target,
             failures: rendered.failures,
+        }
+    }
+
+    /// Episode if the name has episode markers, else movie (when enabled); with the matching format.
+    fn identify<'f>(
+        &self,
+        release: &ReleaseInfo,
+        formats: &'f Formats,
+    ) -> Result<(Identified, &'f Format), SkipReason> {
+        let lookup = |e: crate::ports::PortError| SkipReason::LookupFailed(e.to_string());
+        if release.is_episode() {
+            let format = formats.series.as_ref().ok_or(SkipReason::NotRecognized)?;
+            let episode = self
+                .resolver
+                .resolve(release)
+                .map_err(lookup)?
+                .ok_or(SkipReason::NoMatch)?;
+            return Ok((Identified::Episode(episode), format));
+        }
+        match (&self.movie_resolver, &formats.movie) {
+            (Some(resolver), Some(format)) if release.is_movie() => {
+                let movie = resolver
+                    .resolve_movie(release)
+                    .map_err(lookup)?
+                    .ok_or(SkipReason::NoMatch)?;
+                Ok((Identified::Movie(movie), format))
+            }
+            _ => Err(SkipReason::NotRecognized),
         }
     }
 
@@ -324,8 +377,127 @@ mod tests {
         RenameService::new(fs, Arc::new(parser()), Arc::new(ParsedNameResolver))
     }
 
-    fn format(src: &str) -> Format {
-        Format::parse(src).unwrap()
+    /// Series format only.
+    fn format(src: &str) -> Formats {
+        Formats::new(Some(Format::parse(src).unwrap()), None)
+    }
+
+    fn both(series: &str, movie: &str) -> Formats {
+        Formats::new(
+            Some(Format::parse(series).unwrap()),
+            Some(Format::parse(movie).unwrap()),
+        )
+    }
+
+    fn movie_release(title: &str, year: i32) -> ReleaseInfo {
+        ReleaseInfo {
+            title: title.into(),
+            year: Some(year),
+            ..Default::default()
+        }
+    }
+
+    fn mixed_service(fs: Arc<InMemoryFileSystem>) -> RenameService {
+        let parser = parser()
+            .with("Inception.2010.1080p.mkv", movie_release("Inception", 2010))
+            .with(
+                "Inception.2010.1080p.de.srt",
+                movie_release("Inception", 2010),
+            );
+        RenameService::new(fs, Arc::new(parser), Arc::new(ParsedNameResolver))
+            .with_movie_resolver(Arc::new(ParsedNameResolver))
+    }
+
+    #[test]
+    fn plan_uses_movie_format_for_movies() {
+        let s = mixed_service(fs(&[
+            "/in/Dark.S01E01.mkv",
+            "/in/Inception.2010.1080p.mkv",
+            "/in/Inception.2010.1080p.de.srt",
+            "/in/holiday.mp4",
+        ]));
+        let plan = s.plan(
+            &[PathBuf::from("/in")],
+            &both("/tv/{n} {s00e00}", "/movies/{ny}/{ny}{'.'+lang}"),
+            &SLASH,
+        );
+        assert_eq!(
+            targets(&plan),
+            vec![
+                "/tv/Dark S01E01.mkv",
+                "/movies/Inception (2010)/Inception (2010).ger.srt",
+                "/movies/Inception (2010)/Inception (2010).mkv",
+                "SKIP not recognized as an episode or movie"
+            ]
+        );
+    }
+
+    #[test]
+    fn kinds_without_format_or_resolver_are_not_recognized() {
+        let files = ["/in/Dark.S01E01.mkv", "/in/Inception.2010.1080p.mkv"];
+        let s = mixed_service(fs(&files));
+        let series_only = s.plan(&[PathBuf::from("/in")], &format("/tv/{n}"), &SLASH);
+        assert_eq!(
+            series_only[1].outcome,
+            PlanOutcome::Skip(SkipReason::NotRecognized)
+        );
+        let movies_only = Formats::new(None, Some(Format::parse("/m/{n}").unwrap()));
+        let plan = s.plan(&[PathBuf::from("/in")], &movies_only, &SLASH);
+        assert_eq!(
+            plan[0].outcome,
+            PlanOutcome::Skip(SkipReason::NotRecognized)
+        );
+        assert!(matches!(plan[1].outcome, PlanOutcome::Rename { .. }));
+
+        let parser = StubParser::default()
+            .with("Inception.2010.1080p.mkv", movie_release("Inception", 2010));
+        let no_movie_resolver =
+            RenameService::new(fs(&files), Arc::new(parser), Arc::new(ParsedNameResolver));
+        let plan = no_movie_resolver.plan(
+            &[PathBuf::from("/in/Inception.2010.1080p.mkv")],
+            &both("{n}", "{n}"),
+            &SLASH,
+        );
+        assert_eq!(
+            plan[0].outcome,
+            PlanOutcome::Skip(SkipReason::NotRecognized)
+        );
+    }
+
+    #[test]
+    fn movie_resolver_outcomes() {
+        struct NoMovie;
+        impl MovieResolver for NoMovie {
+            fn resolve_movie(&self, _: &ReleaseInfo) -> Result<Option<Movie>, PortError> {
+                Ok(None)
+            }
+        }
+        struct Broken;
+        impl MovieResolver for Broken {
+            fn resolve_movie(&self, _: &ReleaseInfo) -> Result<Option<Movie>, PortError> {
+                Err(PortError("offline".into()))
+            }
+        }
+        let parser = || {
+            Arc::new(
+                StubParser::default()
+                    .with("Inception.2010.1080p.mkv", movie_release("Inception", 2010)),
+            )
+        };
+        let input = [PathBuf::from("/in/Inception.2010.1080p.mkv")];
+        let files = ["/in/Inception.2010.1080p.mkv"];
+        let none = RenameService::new(fs(&files), parser(), Arc::new(ParsedNameResolver))
+            .with_movie_resolver(Arc::new(NoMovie));
+        assert_eq!(
+            none.plan(&input, &both("{n}", "{n}"), &SLASH)[0].outcome,
+            PlanOutcome::Skip(SkipReason::NoMatch)
+        );
+        let broken = RenameService::new(fs(&files), parser(), Arc::new(ParsedNameResolver))
+            .with_movie_resolver(Arc::new(Broken));
+        assert_eq!(
+            broken.plan(&input, &both("{n}", "{n}"), &SLASH)[0].outcome,
+            PlanOutcome::Skip(SkipReason::LookupFailed("offline".into()))
+        );
     }
 
     fn targets(plan: &[PlanItem]) -> Vec<String> {
@@ -363,9 +535,12 @@ mod tests {
     fn skip_reason_messages() {
         assert_eq!(
             SkipReason::NotRecognized.to_string(),
-            "not recognized as an episode"
+            "not recognized as an episode or movie"
         );
-        assert_eq!(SkipReason::NoMatch.to_string(), "no matching episode found");
+        assert_eq!(
+            SkipReason::NoMatch.to_string(),
+            "no match found in the database"
+        );
         assert_eq!(
             SkipReason::LookupFailed("x".into()).to_string(),
             "lookup failed: x"
@@ -436,7 +611,7 @@ mod tests {
             targets(&plan),
             vec![
                 "SKIP already named correctly",
-                "SKIP not recognized as an episode"
+                "SKIP not recognized as an episode or movie"
             ]
         );
     }
@@ -491,7 +666,7 @@ mod tests {
         );
         assert_eq!(
             targets(&s.plan(&[PathBuf::from("/in")], &format("{n}"), &SLASH)),
-            vec!["SKIP no matching episode found"]
+            vec!["SKIP no match found in the database"]
         );
         let s = RenameService::new(
             fs(&["/in/Dark.S01E01.mkv"]),
@@ -595,7 +770,7 @@ mod tests {
             matches!(&results[0], ExecResult::Skipped { reason, .. } if reason.contains("already exists"))
         );
         assert!(
-            matches!(&results[1], ExecResult::Skipped { reason, .. } if reason == "not recognized as an episode")
+            matches!(&results[1], ExecResult::Skipped { reason, .. } if reason == "not recognized as an episode or movie")
         );
     }
 

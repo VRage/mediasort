@@ -77,7 +77,7 @@ pub struct TvEpisode {
 }
 
 /// Year of a TMDb date (`2017-12-01` → 2017).
-fn year_of(date: Option<&str>) -> Option<i32> {
+pub(crate) fn year_of(date: Option<&str>) -> Option<i32> {
     date.and_then(|d| d.get(..4)).and_then(|y| y.parse().ok())
 }
 
@@ -106,6 +106,7 @@ pub fn language_tag(language: Language) -> String {
 }
 
 /// Thin typed wrapper around the TMDb v3 REST API.
+#[derive(Clone)]
 pub struct TmdbClient {
     http: Arc<dyn HttpClient>,
     api_key: String,
@@ -132,7 +133,7 @@ impl TmdbClient {
     }
 
     /// GET returning `None` for 404.
-    fn get<T: DeserializeOwned>(
+    pub(crate) fn get<T: DeserializeOwned>(
         &self,
         path: &str,
         params: &[(&str, &str)],
@@ -431,64 +432,7 @@ impl EpisodeResolver for TmdbEpisodeResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Fake HTTP: answers keyed by `path?params` (without `api_key`), records every request.
-    #[derive(Default)]
-    struct FakeHttp {
-        answers: HashMap<String, Result<String, HttpError>>,
-        requests: Mutex<Vec<String>>,
-        headers: Mutex<Vec<String>>,
-    }
-
-    impl FakeHttp {
-        fn with(mut self, key: &str, body: &str) -> Self {
-            self.answers.insert(key.into(), Ok(body.into()));
-            self
-        }
-
-        fn with_error(mut self, key: &str, error: HttpError) -> Self {
-            self.answers.insert(key.into(), Err(error));
-            self
-        }
-
-        fn requests(&self) -> Vec<String> {
-            self.requests.lock().unwrap().clone()
-        }
-    }
-
-    impl HttpClient for FakeHttp {
-        fn get(
-            &self,
-            url: &str,
-            query: &[(&str, &str)],
-            headers: &[(&str, &str)],
-        ) -> Result<String, HttpError> {
-            let path = url.strip_prefix(API_URL).expect("TMDb base url");
-            let params: Vec<String> = query
-                .iter()
-                .filter(|(k, _)| *k != "api_key")
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            let key = if params.is_empty() {
-                path.to_string()
-            } else {
-                format!("{path}?{}", params.join("&"))
-            };
-            self.requests.lock().unwrap().push(key.clone());
-            let mut h: Vec<String> = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect();
-            h.extend(
-                query
-                    .iter()
-                    .filter(|(k, _)| *k == "api_key")
-                    .map(|(k, v)| format!("{k}={v}")),
-            );
-            self.headers.lock().unwrap().extend(h);
-            self.answers
-                .get(&key)
-                .cloned()
-                .unwrap_or(Err(HttpError::Status(404, String::new())))
-        }
-    }
+    use crate::testing::FakeHttp;
 
     fn lang(code: &str) -> Language {
         Language::find(code).unwrap()

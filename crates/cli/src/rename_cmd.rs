@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use clap::Args;
-use mediasort_application::ports::EpisodeResolver;
+use mediasort_application::ports::{EpisodeResolver, MovieResolver};
 use mediasort_application::rename::{
-    ExecResult, PlanItem, PlanOutcome, RenameAction, RenameService,
+    ExecResult, Formats, PlanItem, PlanOutcome, RenameAction, RenameService,
 };
 use mediasort_application::resolver::ParsedNameResolver;
 use mediasort_format::{Format, RenderOptions};
@@ -16,8 +16,9 @@ use mediasort_infra::settings::Settings;
 use mediasort_infra::{FfprobeInspector, LocalFileSystem, ReleaseNameParser};
 use mediasort_providers::http::UreqHttpClient;
 use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
+use mediasort_providers::tmdb_movie::TmdbMovieResolver;
 
-use crate::commands::{FormatSource, describe};
+use crate::commands::{FormatSource, describe, read_format};
 
 #[derive(Args, Debug)]
 pub struct RenameArgs {
@@ -27,6 +28,14 @@ pub struct RenameArgs {
 
     #[command(flatten)]
     pub source: FormatSource,
+
+    /// Movie format expression (default: formats.movie from the settings)
+    #[arg(short = 'm', long, conflicts_with = "movie_format_file")]
+    pub movie_format: Option<String>,
+
+    /// Read the movie format from a file
+    #[arg(short = 'M', long, value_name = "FILE")]
+    pub movie_format_file: Option<PathBuf>,
 
     /// test (only show), move, copy or hardlink
     #[arg(long, default_value = "test", value_parser = parse_action)]
@@ -66,38 +75,74 @@ fn label(action: RenameAction) -> &'static str {
     }
 }
 
+struct Resolvers {
+    episodes: Arc<dyn EpisodeResolver>,
+    movies: Arc<dyn MovieResolver>,
+    note: Option<&'static str>,
+}
+
 /// TMDb when an API key is configured (and not `--offline`), else the file name only.
-fn resolver(
-    args: &RenameArgs,
-    settings: &Settings,
-) -> (Arc<dyn EpisodeResolver>, Option<&'static str>) {
+fn resolvers(args: &RenameArgs, settings: &Settings) -> Resolvers {
     if !args.offline && settings.has_tmdb_key() {
         let client = TmdbClient::new(
             Arc::new(UreqHttpClient::new()),
             settings.tmdb.api_key.clone(),
         );
-        let tmdb = TmdbEpisodeResolver::new(client, settings.language(), settings.localize());
-        return (Arc::new(tmdb), None);
+        return Resolvers {
+            episodes: Arc::new(TmdbEpisodeResolver::new(
+                client.clone(),
+                settings.language(),
+                settings.localize(),
+            )),
+            movies: Arc::new(TmdbMovieResolver::new(
+                client,
+                settings.language(),
+                settings.localize(),
+            )),
+            note: None,
+        };
     }
-    let note = (!args.offline).then_some(OFFLINE_NOTE);
-    (Arc::new(ParsedNameResolver), note)
+    Resolvers {
+        episodes: Arc::new(ParsedNameResolver),
+        movies: Arc::new(ParsedNameResolver),
+        note: (!args.offline).then_some(OFFLINE_NOTE),
+    }
+}
+
+fn parse_format(source: &str) -> Result<Format> {
+    Format::parse(source).map_err(|e| anyhow!(describe(source, &e)))
+}
+
+/// Formats from the command line, falling back to the settings.
+fn formats(args: &RenameArgs, settings: &Settings) -> Result<Formats> {
+    let series = read_format(
+        args.source.format.as_ref(),
+        args.source.format_file.as_ref(),
+    )?
+    .unwrap_or_else(|| settings.formats.series.clone());
+    let movie = read_format(args.movie_format.as_ref(), args.movie_format_file.as_ref())?
+        .unwrap_or_else(|| settings.formats.movie.clone());
+    Ok(Formats::new(
+        Some(parse_format(&series)?),
+        Some(parse_format(&movie)?),
+    ))
 }
 
 const OFFLINE_NOTE: &str = "Offline: no TMDb API key set, titles and translations stay empty (mediasort config set tmdb.api_key <KEY>).";
 
 pub fn run(args: &RenameArgs, settings: &Settings, out: &mut dyn Write) -> Result<()> {
-    let source = if args.source.is_given() {
-        args.source.load()?
-    } else {
-        settings.formats.series.clone()
-    };
-    let format = Format::parse(&source).map_err(|e| anyhow!(describe(&source, &e)))?;
-    let (resolver, note) = resolver(args, settings);
+    let formats = formats(args, settings)?;
+    let Resolvers {
+        episodes,
+        movies,
+        note,
+    } = resolvers(args, settings);
     let mut service = RenameService::new(
         Arc::new(LocalFileSystem),
         Arc::new(ReleaseNameParser),
-        resolver,
-    );
+        episodes,
+    )
+    .with_movie_resolver(movies);
     if !args.no_media_info {
         let ffprobe = args
             .ffprobe
@@ -108,7 +153,7 @@ pub fn run(args: &RenameArgs, settings: &Settings, out: &mut dyn Write) -> Resul
     let options = RenderOptions {
         separator: args.separator.unwrap_or(MAIN_SEPARATOR),
     };
-    let plan = service.plan(&args.inputs, &format, &options);
+    let plan = service.plan(&args.inputs, &formats, &options);
     if plan.is_empty() {
         writeln!(out, "No media files found.")?;
         return Ok(());
@@ -431,5 +476,39 @@ api_key = 'some-key'
         fs::write(&config, "[broken").unwrap();
         let err = run_with_config(&config, &["rename", s(dir.path())]).unwrap_err();
         assert!(err.to_string().contains("invalid settings"), "{err}");
+    }
+
+    #[test]
+    fn movies_use_movie_format() {
+        let dir = library();
+        let input = dir.path().join("in");
+        fs::write(input.join("Inception.2010.1080p.BluRay.x264-GRP.mkv"), b"x").unwrap();
+        let out = run_args(&[
+            "rename",
+            s(&input),
+            "--no-media-info",
+            "-f",
+            "{n} {s00e00}",
+            "-m",
+            "{ny}",
+        ])
+        .unwrap();
+        assert!(out.contains("Inception (2010).mkv"), "{out}");
+        assert!(out.contains("Dark S01E01.mkv"), "{out}");
+        assert!(out.contains("3 to rename, 1 skipped"), "{out}");
+    }
+
+    #[test]
+    fn movie_format_defaults_to_settings() {
+        let dir = library();
+        let input = dir.path().join("in").join("Movie.Name.2010.CD2.avi");
+        fs::write(&input, b"x").unwrap();
+        let out = run_args(&["rename", s(&input), "--no-media-info", "--separator", "/"]).unwrap();
+        assert!(
+            out.contains("Movie Name (2010)/Movie Name (2010) CD2.avi"),
+            "{out}"
+        );
+        let err = run_args(&["rename", s(&input), "-m", "{n"]).unwrap_err();
+        assert!(err.to_string().contains("unclosed"), "{err}");
     }
 }

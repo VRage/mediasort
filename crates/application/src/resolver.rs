@@ -1,8 +1,8 @@
-//! Offline episode resolver: trusts the parsed file name (no episode titles, no translations).
+//! Offline resolver: trusts the parsed file name (no episode titles, no translations, no ids).
 
-use mediasort_domain::{Episode, ReleaseInfo, SeriesInfo};
+use mediasort_domain::{Episode, Movie, ReleaseInfo, SeriesInfo};
 
-use crate::ports::{EpisodeResolver, PortError};
+use crate::ports::{EpisodeResolver, MovieResolver, PortError};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ParsedNameResolver;
@@ -23,9 +23,36 @@ impl EpisodeResolver for ParsedNameResolver {
     }
 }
 
+impl MovieResolver for ParsedNameResolver {
+    fn resolve_movie(&self, release: &ReleaseInfo) -> Result<Option<Movie>, PortError> {
+        if !release.is_movie() {
+            return Ok(None);
+        }
+        let mut movie = Movie::new(release.title.trim());
+        movie.year = release.year;
+        Ok(Some(movie))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_movies_from_title_and_year() {
+        let release = ReleaseInfo {
+            title: "Inception".into(),
+            year: Some(2010),
+            ..Default::default()
+        };
+        let m = ParsedNameResolver.resolve_movie(&release).unwrap().unwrap();
+        assert_eq!(m.name_year(), "Inception (2010)");
+        let plain = ReleaseInfo {
+            title: "holiday".into(),
+            ..Default::default()
+        };
+        assert_eq!(ParsedNameResolver.resolve_movie(&plain).unwrap(), None);
+    }
 
     #[test]
     fn resolves_season_episode() {

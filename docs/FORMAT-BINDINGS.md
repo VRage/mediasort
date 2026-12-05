@@ -31,6 +31,10 @@ is empty there. mediasort supports it as the zero-padded season (`01`), plus `s.
 `n`, `y`, `t`, `localize.*`, `absolute`, `anime` and the ids come from TMDb when an API key is set;
 offline only the file name is used (`t` and translations stay empty, `n` is the parsed title).
 
+## Movies
+Done (☑): n, y, ny, type, id, tmdbid, imdbid, primaryTitle, collection, localize.<lang>.n / .y,
+plus all media and file bindings.
+
 ## Priority 2 – general / episode / movie
 Done (☑): e, sxe, ny, absolute, special, regular, anime, type, id, tmdbid, tvdbid, imdbid, primaryTitle
 Open: d, startdate, es, sn, sy, sc, di, dc, age, alias, pc, subt, az, actors, director, collection,

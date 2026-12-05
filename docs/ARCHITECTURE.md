@@ -33,13 +33,16 @@ Dependencies always point **inwards**:
 `domain`, `format` and `parser` never do I/O. That keeps them fully unit-testable and fast.
 
 The **ports** (traits the use cases depend on) live in `mediasort-application::ports`:
-`FileSystem`, `ReleaseParser`, `MediaInspector`, `EpisodeResolver`. Use cases receive them as
+`FileSystem`, `ReleaseParser`, `MediaInspector`, `EpisodeResolver`, `MovieResolver`. Use cases receive them as
 `Arc<dyn Port>` in their constructor; tests inject in-memory fakes (`application::testing`).
 
 Adapters may have ports of their own: the providers talk HTTP only through
 `providers::http::HttpClient` (real implementation: `UreqHttpClient`, rustls). `TmdbEpisodeResolver`
-implements `EpisodeResolver` on top of `TmdbClient`. The CLI picks it when `tmdb.api_key` is set,
-otherwise the offline `ParsedNameResolver`.
+and `TmdbMovieResolver` implement `EpisodeResolver` / `MovieResolver` on top of a shared `TmdbClient`.
+The CLI picks them when `tmdb.api_key` is set, otherwise the offline `ParsedNameResolver` (implements both).
+
+`RenameService` identifies each file (episode → series format, movie → movie format, else skipped)
+and renders it with `episode_bindings` or `movie_bindings`; both reuse the media and file binding sources.
 
 Settings (`infra::settings`, TOML) are read by the composition root only; use cases get plain values.
 

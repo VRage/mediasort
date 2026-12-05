@@ -36,6 +36,14 @@ impl ReleaseInfo {
         (self.season.is_some() && !self.episodes.is_empty()) || self.absolute.is_some()
     }
 
+    /// True if the name looks like a movie: no episode marker, a title, and a year or a release tag
+    /// (resolution, source). Plain names like `holiday.mp4` are not movies.
+    pub fn is_movie(&self) -> bool {
+        !self.is_episode()
+            && !self.title.trim().is_empty()
+            && (self.year.is_some() || self.video_format.is_some() || self.source.is_some())
+    }
+
     /// The first episode number.
     pub fn episode(&self) -> Option<u32> {
         self.episodes.first().copied()
@@ -62,5 +70,45 @@ mod tests {
         };
         assert!(anime.is_episode());
         assert_eq!(anime.episode(), None);
+    }
+
+    #[test]
+    fn movie_detection() {
+        let plain = ReleaseInfo {
+            title: "holiday".into(),
+            ..Default::default()
+        };
+        assert!(!plain.is_movie());
+        let with_year = ReleaseInfo {
+            title: "Inception".into(),
+            year: Some(2010),
+            ..Default::default()
+        };
+        assert!(with_year.is_movie());
+        let with_tag = ReleaseInfo {
+            title: "Inception".into(),
+            video_format: Some("1080p".into()),
+            ..Default::default()
+        };
+        assert!(with_tag.is_movie());
+        let with_source = ReleaseInfo {
+            title: "Inception".into(),
+            source: Some("BluRay".into()),
+            ..Default::default()
+        };
+        assert!(with_source.is_movie());
+        let no_title = ReleaseInfo {
+            year: Some(2010),
+            ..Default::default()
+        };
+        assert!(!no_title.is_movie());
+        let episode = ReleaseInfo {
+            title: "Dark".into(),
+            year: Some(2017),
+            season: Some(1),
+            episodes: vec![1],
+            ..Default::default()
+        };
+        assert!(!episode.is_movie());
     }
 }

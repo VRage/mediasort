@@ -1,0 +1,65 @@
+//! Test doubles (only compiled for tests).
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use crate::http::{HttpClient, HttpError};
+use crate::tmdb::API_URL;
+
+/// Fake HTTP: answers keyed by `path?params` (without `api_key`), records every request.
+#[derive(Default)]
+pub struct FakeHttp {
+    pub answers: HashMap<String, Result<String, HttpError>>,
+    pub requests: Mutex<Vec<String>>,
+    pub headers: Mutex<Vec<String>>,
+}
+
+impl FakeHttp {
+    pub fn with(mut self, key: &str, body: &str) -> Self {
+        self.answers.insert(key.into(), Ok(body.into()));
+        self
+    }
+
+    pub fn with_error(mut self, key: &str, error: HttpError) -> Self {
+        self.answers.insert(key.into(), Err(error));
+        self
+    }
+
+    pub fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl HttpClient for FakeHttp {
+    fn get(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+    ) -> Result<String, HttpError> {
+        let path = url.strip_prefix(API_URL).expect("TMDb base url");
+        let params: Vec<String> = query
+            .iter()
+            .filter(|(k, _)| *k != "api_key")
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let key = if params.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{}", params.join("&"))
+        };
+        self.requests.lock().unwrap().push(key.clone());
+        let mut h: Vec<String> = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+        h.extend(
+            query
+                .iter()
+                .filter(|(k, _)| *k == "api_key")
+                .map(|(k, v)| format!("{k}={v}")),
+        );
+        self.headers.lock().unwrap().extend(h);
+        self.answers
+            .get(&key)
+            .cloned()
+            .unwrap_or(Err(HttpError::Status(404, String::new())))
+    }
+}

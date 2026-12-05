@@ -3,7 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use mediasort_domain::{Episode, MediaInfo, ReleaseInfo};
+use mediasort_domain::{Episode, MediaInfo, Movie, ReleaseInfo};
 use thiserror::Error;
 
 /// Error reported by an adapter (external tool, web service …).
@@ -36,4 +36,9 @@ pub trait MediaInspector: Send + Sync {
 /// Finds the episode a parsed release refers to (online database or offline).
 pub trait EpisodeResolver: Send + Sync {
     fn resolve(&self, release: &ReleaseInfo) -> Result<Option<Episode>, PortError>;
+}
+
+/// Finds the movie a parsed release refers to (online database or offline).
+pub trait MovieResolver: Send + Sync {
+    fn resolve_movie(&self, release: &ReleaseInfo) -> Result<Option<Movie>, PortError>;
 }

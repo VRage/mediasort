@@ -120,6 +120,8 @@ pub struct Movie {
     pub name: String,
     pub year: Option<i32>,
     pub ids: ExternalIds,
+    /// Collection / franchise (`The Matrix Collection`).
+    pub collection: Option<String>,
     localized_names: BTreeMap<Language, String>,
 }
 

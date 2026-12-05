@@ -37,6 +37,7 @@ pub struct General {
 #[serde(default)]
 pub struct Formats {
     pub series: String,
+    pub movie: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -52,6 +53,7 @@ pub struct Ffprobe {
 }
 
 pub const DEFAULT_SERIES_FORMAT: &str = "{n} ({y})/Season {s.pad(2)}/{n} - {s00e00} - {t}";
+pub const DEFAULT_MOVIE_FORMAT: &str = r#"{n} ({y})/{n} ({y}){" CD"+pi}"#;
 
 impl Default for General {
     fn default() -> Self {
@@ -66,6 +68,7 @@ impl Default for Formats {
     fn default() -> Self {
         Self {
             series: DEFAULT_SERIES_FORMAT.into(),
+            movie: DEFAULT_MOVIE_FORMAT.into(),
         }
     }
 }
@@ -131,8 +134,10 @@ language = "en"
 localize = ["de"]
 
 [formats]
-# Default format for series, used when `rename` gets no --format / --format-file
+# Format for series, used when `rename` gets no --format / --format-file
 series = '{n} ({y})/Season {s.pad(2)}/{n} - {s00e00} - {t}'
+# Format for movies, used when `rename` gets no --movie-format / --movie-format-file
+movie = '{n} ({y})/{n} ({y}){" CD"+pi}'
 
 [tmdb]
 # Free API key from https://www.themoviedb.org/settings/api (v3 key or v4 read access token)
@@ -203,6 +208,7 @@ pub const KEYS: &[&str] = &[
     "general.language",
     "general.localize",
     "formats.series",
+    "formats.movie",
     "tmdb.api_key",
     "ffprobe.path",
 ];
@@ -304,6 +310,7 @@ mod tests {
         assert_eq!(s.language().iso2(), "en");
         assert_eq!(s.localize(), vec![Language::find("de").unwrap()]);
         assert_eq!(s.formats.series, DEFAULT_SERIES_FORMAT);
+        assert_eq!(s.formats.movie, DEFAULT_MOVIE_FORMAT);
         assert_eq!(s.ffprobe.path, "ffprobe");
         assert!(!s.has_tmdb_key());
     }
@@ -388,6 +395,8 @@ mod tests {
         assert_eq!(s.general.language, "de");
         assert_eq!(s.general.localize, vec!["de", "fr"]);
         assert_eq!(s.formats.series, format);
+        set(&path, "formats.movie", "{ny}").unwrap();
+        assert_eq!(load(&path).unwrap().formats.movie, "{ny}");
         assert_eq!(s.ffprobe.path, "/usr/bin/ffprobe");
 
         assert!(

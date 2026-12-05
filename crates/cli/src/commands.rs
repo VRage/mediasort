@@ -64,23 +64,29 @@ pub struct FormatSource {
 }
 
 impl FormatSource {
-    pub(crate) fn is_given(&self) -> bool {
-        self.format.is_some() || self.format_file.is_some()
-    }
-
     pub(crate) fn load(&self) -> Result<String> {
-        match (&self.format, &self.format_file) {
-            (Some(format), _) => Ok(format.clone()),
-            (None, Some(path)) => {
-                let text = std::fs::read_to_string(path)
-                    .with_context(|| format!("cannot read format file '{}'", path.display()))?;
-                Ok(text
-                    .trim_start_matches('\u{feff}')
+        read_format(self.format.as_ref(), self.format_file.as_ref())?
+            .ok_or_else(|| anyhow!("no format given, use --format or --format-file"))
+    }
+}
+
+/// Format from an inline expression or a file (BOM and trailing newlines removed); `None` if neither.
+pub(crate) fn read_format(
+    inline: Option<&String>,
+    file: Option<&PathBuf>,
+) -> Result<Option<String>> {
+    match (inline, file) {
+        (Some(format), _) => Ok(Some(format.clone())),
+        (None, Some(path)) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read format file '{}'", path.display()))?;
+            Ok(Some(
+                text.trim_start_matches('\u{feff}')
                     .trim_end_matches(['\r', '\n'])
-                    .to_string())
-            }
-            (None, None) => Err(anyhow!("no format given, use --format or --format-file")),
+                    .to_string(),
+            ))
         }
+        (None, None) => Ok(None),
     }
 }
 
