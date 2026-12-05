@@ -161,36 +161,146 @@ impl Instance {
     }
 }
 
-/// Tray / window icon: rounded square with three lines (the logo of the web UI).
-/// Blue while the watcher runs, grey when it is off. RGBA, `size`×`size`.
+/// Tray / window icon: the black hole of the web UI's logo (`assets/logo.svg`), drawn for
+/// `size`×`size` pixels. Glowing orange while the watcher runs, grey when it is off. RGBA.
 pub fn icon_rgba(size: u32, active: bool) -> Vec<u8> {
-    let (r, g, b) = if active {
-        (0x2f, 0x6f, 0xde)
+    let palette = if active {
+        Palette {
+            halo: [255.0, 138.0, 31.0],
+            ring: [255.0, 213.0, 138.0],
+            disk_mid: [255.0, 241.0, 201.0],
+            disk_end: [255.0, 154.0, 46.0],
+        }
     } else {
-        (0x6a, 0x72, 0x80)
+        Palette {
+            halo: [106.0, 114.0, 128.0],
+            ring: [200.0, 205.0, 212.0],
+            disk_mid: [235.0, 237.0, 240.0],
+            disk_end: [140.0, 148.0, 160.0],
+        }
     };
-    let s = size as f32;
-    let radius = s * 0.22;
+    // Small icons get bolder lines and less glow, so they stay clear in the tray.
+    let shape = if size <= 48 {
+        Shape {
+            glow: 0.3,
+            disk: (30.0, 7.5, 6.0),
+            ring: (19.5, 4.5),
+            horizon: 17.0,
+        }
+    } else {
+        Shape {
+            glow: 0.52,
+            disk: (31.0, 5.5, 3.5),
+            ring: (18.5, 2.5),
+            horizon: 16.5,
+        }
+    };
+    const SAMPLES: u32 = 4;
+    let scale = 64.0 / size as f32;
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
-    // Lines like the logo: full, 2/3 and 1/3 width.
-    let lines = [(0.28, 0.80), (0.50, 0.62), (0.72, 0.44)];
-    let thickness = (s * 0.11).max(1.0);
     for y in 0..size {
         for x in 0..size {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            // Distance outside the rounded rectangle (≤ 0 inside).
-            let dx = (radius - fx).max(fx - (s - radius)).max(0.0);
-            let dy = (radius - fy).max(fy - (s - radius)).max(0.0);
-            let outside = (dx * dx + dy * dy).sqrt() - radius;
-            let alpha = (0.5 - outside).clamp(0.0, 1.0);
-            let on_line = lines.iter().any(|(cy, right)| {
-                (fy - s * cy).abs() <= thickness / 2.0 && fx >= s * 0.2 && fx <= s * right
-            });
-            let (pr, pg, pb) = if on_line { (255, 255, 255) } else { (r, g, b) };
-            rgba.extend_from_slice(&[pr, pg, pb, (alpha * 255.0) as u8]);
+            let mut sum = [0.0f32; 4];
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let px = (x as f32 + (sx as f32 + 0.5) / SAMPLES as f32) * scale;
+                    let py = (y as f32 + (sy as f32 + 0.5) / SAMPLES as f32) * scale;
+                    let [r, g, b, a] = logo_sample(px, py, &palette, &shape);
+                    sum[0] += r * a;
+                    sum[1] += g * a;
+                    sum[2] += b * a;
+                    sum[3] += a;
+                }
+            }
+            let n = (SAMPLES * SAMPLES) as f32;
+            let alpha = sum[3] / n;
+            let color = |c: f32| {
+                if sum[3] > 0.0 {
+                    (c / sum[3]).round() as u8
+                } else {
+                    0
+                }
+            };
+            rgba.extend_from_slice(&[
+                color(sum[0]),
+                color(sum[1]),
+                color(sum[2]),
+                (alpha * 255.0).round() as u8,
+            ]);
         }
     }
     rgba
+}
+
+/// Sizes in the 64×64 view box.
+struct Shape {
+    /// Strongest glow (0–1).
+    glow: f32,
+    /// Accretion disk: half width, half height, line width.
+    disk: (f32, f32, f32),
+    /// Photon ring: radius, line width.
+    ring: (f32, f32),
+    /// Radius of the black hole itself.
+    horizon: f32,
+}
+
+struct Palette {
+    halo: [f32; 3],
+    ring: [f32; 3],
+    disk_mid: [f32; 3],
+    disk_end: [f32; 3],
+}
+
+/// Color (0–255) and coverage (0–1) of the logo at a point of its 64×64 view box: glow, back of
+/// the disk, photon ring, event horizon, front of the disk – painted in that order.
+fn logo_sample(px: f32, py: f32, p: &Palette, shape: &Shape) -> [f32; 4] {
+    // The logo is turned by -10°: turn the point back.
+    let (sin, cos) = 10f32.to_radians().sin_cos();
+    let (dx, dy) = (px - 32.0, py - 32.0);
+    let (x, y) = (dx * cos - dy * sin, dx * sin + dy * cos);
+    let r = (x * x + y * y).sqrt();
+    let mut out = [0.0f32; 4];
+    let mut paint = |color: [f32; 3], alpha: f32| {
+        let a = alpha.clamp(0.0, 1.0);
+        for i in 0..3 {
+            out[i] = color[i] * a + out[i] * (1.0 - a);
+        }
+        out[3] = a + out[3] * (1.0 - a);
+    };
+    // Glow: strongest at the hole, fading out at r = 30.
+    if r < 30.0 {
+        paint(
+            p.halo,
+            shape.glow * ((30.0 - r) / (30.0 - shape.horizon)).min(1.0),
+        );
+    }
+    // Accretion disk: an ellipse, brightest in the middle, fading at the ends.
+    let (rx, ry, width) = shape.disk;
+    let e = ((x / rx).powi(2) + (y / ry).powi(2)).sqrt();
+    let grad = ((x / (rx * rx)).powi(2) + (y / (ry * ry)).powi(2)).sqrt() / e.max(1e-3);
+    let on_disk = width / 2.0 - ((e - 1.0) / grad.max(1e-3)).abs();
+    let along = (x / rx).abs().min(1.0);
+    let disk_color = mix(p.disk_mid, p.disk_end, (along * 2.0).min(1.0));
+    let disk_alpha = on_disk.clamp(0.0, 1.0) * (1.0 - ((along - 0.75) / 0.25).max(0.0));
+    if y < 0.0 {
+        paint(disk_color, disk_alpha);
+    }
+    // Photon ring and the event horizon.
+    let (ring, ring_width) = shape.ring;
+    paint(p.ring, ring_width / 2.0 - (r - ring).abs());
+    paint([0.0, 0.0, 0.0], shape.horizon - r + 0.5);
+    if y >= 0.0 {
+        paint(disk_color, disk_alpha);
+    }
+    out
+}
+
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
 }
 
 #[cfg(test)]
@@ -241,8 +351,8 @@ mod tests {
         let icon = icon_rgba(32, true);
         assert_eq!(icon.len(), 32 * 32 * 4);
         assert_eq!(icon[3], 0, "corner is transparent");
-        let center = ((16 * 32 + 4) * 4) as usize;
-        assert_eq!(icon[center + 3], 255);
+        let center = ((16 * 32 + 16) * 4) as usize;
+        assert_eq!(icon[center + 3], 255, "the hole is opaque");
         assert_ne!(icon_rgba(32, false), icon);
     }
 

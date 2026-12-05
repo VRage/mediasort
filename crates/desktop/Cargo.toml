@@ -27,3 +27,6 @@ tao = "0.37.3"
 tray-icon = "0.24.2"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_UI_Shell"] }
 wry = "0.57.4"
+
+[target."cfg(windows)".build-dependencies]
+winresource = "0.1"

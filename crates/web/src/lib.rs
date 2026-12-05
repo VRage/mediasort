@@ -154,6 +154,8 @@ const KEPT_JOBS: u64 = 10;
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
+/// The logo (a black hole); also the favicon.
+const LOGO_SVG: &str = include_str!("../assets/logo.svg");
 
 fn asset(content_type: &'static str, body: &'static str) -> Response {
     (
@@ -179,6 +181,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/style.css",
             get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }),
+        )
+        .route(
+            "/logo.svg",
+            get(|| async { asset("image/svg+xml", LOGO_SVG) }),
         )
         .route("/api/status", get(api::status))
         .route(
@@ -373,6 +379,10 @@ mod tests {
         );
         assert_eq!(
             call(&f.app, Method::GET, "/style.css", None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&f.app, Method::GET, "/logo.svg", None).await.0,
             StatusCode::OK
         );
     }

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="mediasort">
+  <defs>
+    <radialGradient id="halo">
+      <stop offset="0.55" stop-color="#ff8a1f" stop-opacity="0.75"/>
+      <stop offset="1" stop-color="#ff8a1f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="disk" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff7a1a" stop-opacity="0"/>
+      <stop offset="0.25" stop-color="#ff9a2e"/>
+      <stop offset="0.5" stop-color="#fff1c9"/>
+      <stop offset="0.75" stop-color="#ff9a2e"/>
+      <stop offset="1" stop-color="#ff7a1a" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <g transform="rotate(-10 32 32)">
+    <!-- glow around the hole -->
+    <circle cx="32" cy="32" r="30" fill="url(#halo)"/>
+    <!-- back of the accretion disk, hidden behind the hole -->
+    <ellipse cx="32" cy="32" rx="31" ry="5.5" fill="none" stroke="url(#disk)" stroke-width="3.5"/>
+    <!-- photon ring -->
+    <circle cx="32" cy="32" r="18.5" fill="none" stroke="#ffd58a" stroke-width="2.5"/>
+    <!-- event horizon -->
+    <circle cx="32" cy="32" r="16.5" fill="#000"/>
+    <!-- front of the accretion disk, in front of the hole -->
+    <path d="M1 32 A31 5.5 0 0 0 63 32" fill="none" stroke="url(#disk)" stroke-width="3.5"/>
+  </g>
+</svg>
