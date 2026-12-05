@@ -2,22 +2,13 @@
 //! The composition (formats, resolvers, inspector) is shared with `mediasort watch`.
 
 use std::io::Write;
-use std::path::{MAIN_SEPARATOR, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
 
 use anyhow::{Result, anyhow};
 use clap::Args;
-use mediasort_application::ports::{EpisodeResolver, MovieResolver};
-use mediasort_application::rename::{
-    ExecResult, Formats, PlanItem, PlanOutcome, RenameAction, RenameService,
-};
-use mediasort_application::resolver::ParsedNameResolver;
-use mediasort_format::{Format, RenderOptions};
+use mediasort_application::rename::{ExecResult, PlanItem, PlanOutcome, RenameAction};
+use mediasort_bootstrap::{Overrides, Setup};
 use mediasort_infra::settings::Settings;
-use mediasort_infra::{FfprobeInspector, LocalFileSystem, ReleaseNameParser};
-use mediasort_providers::http::UreqHttpClient;
-use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
-use mediasort_providers::tmdb_movie::TmdbMovieResolver;
 
 use crate::commands::{FormatSource, describe, read_format};
 
@@ -83,80 +74,21 @@ fn label(action: RenameAction) -> &'static str {
     }
 }
 
-const OFFLINE_NOTE: &str = "Offline: no TMDb API key set, titles and translations stay empty (mediasort config set tmdb.api_key <KEY>).";
-
-/// Everything needed to plan renames, composed from arguments and settings.
-pub(crate) struct Setup {
-    pub service: RenameService,
-    pub formats: Formats,
-    pub options: RenderOptions,
-    /// Shown once when running offline without being asked to.
-    pub note: Option<&'static str>,
-}
-
-fn parse_format(source: &str) -> Result<Format> {
-    Format::parse(source).map_err(|e| anyhow!(describe(source, &e)))
-}
-
-/// Composition root of the rename use case: real adapters, TMDb or offline resolvers.
+/// Composition root: command line options over settings.
 pub(crate) fn compose(args: &ProcessArgs, settings: &Settings) -> Result<Setup> {
-    let series = read_format(
-        args.source.format.as_ref(),
-        args.source.format_file.as_ref(),
-    )?
-    .unwrap_or_else(|| settings.formats.series.clone());
-    let movie = read_format(args.movie_format.as_ref(), args.movie_format_file.as_ref())?
-        .unwrap_or_else(|| settings.formats.movie.clone());
-    let formats = Formats::new(Some(parse_format(&series)?), Some(parse_format(&movie)?));
-
-    let (episodes, movies, note): (Arc<dyn EpisodeResolver>, Arc<dyn MovieResolver>, _) =
-        if !args.offline && settings.has_tmdb_key() {
-            let client = TmdbClient::new(
-                Arc::new(UreqHttpClient::new()),
-                settings.tmdb.api_key.clone(),
-            );
-            (
-                Arc::new(TmdbEpisodeResolver::new(
-                    client.clone(),
-                    settings.language(),
-                    settings.localize(),
-                )),
-                Arc::new(TmdbMovieResolver::new(
-                    client,
-                    settings.language(),
-                    settings.localize(),
-                )),
-                None,
-            )
-        } else {
-            (
-                Arc::new(ParsedNameResolver),
-                Arc::new(ParsedNameResolver),
-                (!args.offline).then_some(OFFLINE_NOTE),
-            )
-        };
-    let mut service = RenameService::new(
-        Arc::new(LocalFileSystem),
-        Arc::new(ReleaseNameParser),
-        episodes,
-    )
-    .with_movie_resolver(movies);
-    if !args.no_media_info {
-        let ffprobe = args
-            .ffprobe
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(&settings.ffprobe.path));
-        service = service.with_inspector(Arc::new(FfprobeInspector::new(ffprobe)));
-    }
-    let options = RenderOptions {
-        separator: args.separator.unwrap_or(MAIN_SEPARATOR),
+    let overrides = Overrides {
+        series_format: read_format(
+            args.source.format.as_ref(),
+            args.source.format_file.as_ref(),
+        )?,
+        movie_format: read_format(args.movie_format.as_ref(), args.movie_format_file.as_ref())?,
+        ffprobe: args.ffprobe.clone(),
+        offline: args.offline,
+        no_media_info: args.no_media_info,
+        separator: args.separator,
     };
-    Ok(Setup {
-        service,
-        formats,
-        options,
-        note,
-    })
+    mediasort_bootstrap::compose(settings, &overrides)
+        .map_err(|e| anyhow!("{} format: {}", e.kind, describe(&e.format, &e.error)))
 }
 
 pub fn run(args: &RenameArgs, settings: &Settings, out: &mut dyn Write) -> Result<()> {

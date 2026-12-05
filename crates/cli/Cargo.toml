@@ -15,10 +15,10 @@ ctrlc.workspace = true
 chrono.workspace = true
 clap.workspace = true
 mediasort-application.workspace = true
+mediasort-bootstrap.workspace = true
 mediasort-domain.workspace = true
 mediasort-format.workspace = true
 mediasort-infra.workspace = true
-mediasort-providers.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

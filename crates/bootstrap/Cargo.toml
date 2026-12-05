@@ -1,0 +1,15 @@
+[package]
+name = "mediasort-bootstrap"
+description = "Composition root shared by CLI and web: real adapters wired into the use cases"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mediasort-application.workspace = true
+mediasort-format.workspace = true
+mediasort-infra.workspace = true
+mediasort-providers.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -544,6 +544,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mediasort-bootstrap"
+version = "0.1.0"
+dependencies = [
+ "mediasort-application",
+ "mediasort-format",
+ "mediasort-infra",
+ "mediasort-providers",
+ "tempfile",
+]
+
+[[package]]
 name = "mediasort-cli"
 version = "0.1.0"
 dependencies = [
@@ -552,10 +563,10 @@ dependencies = [
  "clap",
  "ctrlc",
  "mediasort-application",
+ "mediasort-bootstrap",
  "mediasort-domain",
  "mediasort-format",
  "mediasort-infra",
- "mediasort-providers",
  "tempfile",
 ]
 

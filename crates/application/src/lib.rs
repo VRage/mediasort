@@ -8,6 +8,7 @@ pub mod ports;
 pub mod preview;
 pub mod rename;
 pub mod resolver;
+pub mod samples;
 pub mod watch;
 
 #[cfg(test)]

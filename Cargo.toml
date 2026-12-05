@@ -23,6 +23,7 @@ thiserror = "2"
 mediasort-domain = { path = "crates/domain" }
 mediasort-format = { path = "crates/format" }
 mediasort-application = { path = "crates/application" }
+mediasort-bootstrap = { path = "crates/bootstrap" }
 mediasort-infra = { path = "crates/infra" }
 mediasort-parser = { path = "crates/parser" }
 mediasort-providers = { path = "crates/providers" }

@@ -1,0 +1,200 @@
+//! Composition root shared by all front ends (CLI, web): builds the rename use case from the
+//! settings with the real adapters – local file system, release parser, ffprobe, TMDb or offline.
+
+use std::fmt;
+use std::path::{MAIN_SEPARATOR, PathBuf};
+use std::sync::Arc;
+
+use mediasort_application::ports::{EpisodeResolver, MovieResolver};
+use mediasort_application::rename::{Formats, RenameService};
+use mediasort_application::resolver::ParsedNameResolver;
+use mediasort_format::{Format, ParseError, RenderOptions};
+use mediasort_infra::settings::Settings;
+use mediasort_infra::{FfprobeInspector, LocalFileSystem, ReleaseNameParser};
+use mediasort_providers::http::UreqHttpClient;
+use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
+use mediasort_providers::tmdb_movie::TmdbMovieResolver;
+
+pub const OFFLINE_NOTE: &str = "Offline: no TMDb API key set, titles and translations stay empty (mediasort config set tmdb.api_key <KEY>).";
+
+/// Values that replace the settings for one run (command line options, unsaved UI input).
+#[derive(Debug, Clone, Default)]
+pub struct Overrides {
+    pub series_format: Option<String>,
+    pub movie_format: Option<String>,
+    pub ffprobe: Option<PathBuf>,
+    /// Do not query online databases.
+    pub offline: bool,
+    pub no_media_info: bool,
+    pub separator: Option<char>,
+}
+
+/// A format that does not parse; `kind` is "series" or "movie".
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormatError {
+    pub kind: &'static str,
+    pub format: String,
+    pub error: ParseError,
+}
+
+impl fmt::Display for FormatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} format: {}", self.kind, self.error)
+    }
+}
+
+impl std::error::Error for FormatError {}
+
+/// Everything needed to plan and execute renames.
+pub struct Setup {
+    pub service: RenameService,
+    pub formats: Formats,
+    pub options: RenderOptions,
+    /// Set when running offline without being asked to (no API key).
+    pub note: Option<&'static str>,
+}
+
+fn parse(kind: &'static str, format: String) -> Result<Format, FormatError> {
+    Format::parse(&format).map_err(|error| FormatError {
+        kind,
+        format,
+        error,
+    })
+}
+
+/// True if a TMDb lookup will be used.
+pub fn online(settings: &Settings, overrides: &Overrides) -> bool {
+    !overrides.offline && settings.has_tmdb_key()
+}
+
+pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, FormatError> {
+    let series = overrides
+        .series_format
+        .clone()
+        .unwrap_or_else(|| settings.formats.series.clone());
+    let movie = overrides
+        .movie_format
+        .clone()
+        .unwrap_or_else(|| settings.formats.movie.clone());
+    let formats = Formats::new(Some(parse("series", series)?), Some(parse("movie", movie)?));
+
+    let (episodes, movies, note): (Arc<dyn EpisodeResolver>, Arc<dyn MovieResolver>, _) =
+        if online(settings, overrides) {
+            let client = TmdbClient::new(
+                Arc::new(UreqHttpClient::new()),
+                settings.tmdb.api_key.clone(),
+            );
+            (
+                Arc::new(TmdbEpisodeResolver::new(
+                    client.clone(),
+                    settings.language(),
+                    settings.localize(),
+                )),
+                Arc::new(TmdbMovieResolver::new(
+                    client,
+                    settings.language(),
+                    settings.localize(),
+                )),
+                None,
+            )
+        } else {
+            (
+                Arc::new(ParsedNameResolver),
+                Arc::new(ParsedNameResolver),
+                (!overrides.offline).then_some(OFFLINE_NOTE),
+            )
+        };
+    let mut service = RenameService::new(
+        Arc::new(LocalFileSystem),
+        Arc::new(ReleaseNameParser),
+        episodes,
+    )
+    .with_movie_resolver(movies);
+    if !overrides.no_media_info {
+        let ffprobe = overrides
+            .ffprobe
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&settings.ffprobe.path));
+        service = service.with_inspector(Arc::new(FfprobeInspector::new(ffprobe)));
+    }
+    let options = RenderOptions {
+        separator: overrides.separator.unwrap_or(MAIN_SEPARATOR),
+    };
+    Ok(Setup {
+        service,
+        formats,
+        options,
+        note,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn composes_from_settings_and_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Dark.S01E02.mkv"), b"x").unwrap();
+        let settings = Settings::default();
+        let overrides = Overrides {
+            series_format: Some("{n} {s00e00}".into()),
+            no_media_info: true,
+            separator: Some('/'),
+            ..Default::default()
+        };
+        let setup = compose(&settings, &overrides).unwrap();
+        assert_eq!(setup.note, Some(OFFLINE_NOTE));
+        let plan = setup
+            .service
+            .plan(&[dir.path().to_path_buf()], &setup.formats, &setup.options);
+        assert_eq!(plan.len(), 1);
+        assert!(format!("{:?}", plan[0].outcome).contains("Dark S01E02.mkv"));
+    }
+
+    #[test]
+    fn offline_and_online() {
+        let mut settings = Settings::default();
+        let offline = Overrides {
+            offline: true,
+            ..Default::default()
+        };
+        assert_eq!(compose(&settings, &offline).unwrap().note, None);
+        assert!(!online(&settings, &Overrides::default()));
+        settings.tmdb.api_key = "k".into();
+        assert!(online(&settings, &Overrides::default()));
+        assert!(!online(&settings, &offline));
+        assert_eq!(
+            compose(&settings, &Overrides::default()).unwrap().note,
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_formats_name_their_kind() {
+        let settings = Settings::default();
+        let err = compose(
+            &settings,
+            &Overrides {
+                movie_format: Some("{n".into()),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind, "movie");
+        assert_eq!(err.format, "{n");
+        assert!(err.to_string().starts_with("movie format: "));
+        let err = compose(
+            &settings,
+            &Overrides {
+                series_format: Some("{".into()),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind, "series");
+    }
+}

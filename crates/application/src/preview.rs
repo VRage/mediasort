@@ -1,9 +1,9 @@
 //! Use cases that only render names – nothing on disk is touched.
 
-use mediasort_domain::{Episode, MediaInfo};
+use mediasort_domain::{Episode, MediaInfo, Movie};
 use mediasort_format::{Format, MethodRegistry, ParseError, RenderOptions, Rendered};
 
-use crate::bindings::{FileContext, episode_bindings};
+use crate::bindings::{FileContext, episode_bindings, movie_bindings};
 
 /// Renders `format` for an episode and reports blocks that stayed empty.
 pub fn preview_episode(
@@ -16,6 +16,22 @@ pub fn preview_episode(
     let format = Format::parse(format)?;
     let bindings = episode_bindings(episode, media, file);
     Ok(format.render_with(&bindings, MethodRegistry::shared(), options))
+}
+
+/// Renders `format` for a movie and reports blocks that stayed empty.
+pub fn preview_movie(
+    format: &str,
+    movie: Movie,
+    media: Option<MediaInfo>,
+    file: FileContext,
+    options: &RenderOptions,
+) -> Result<Rendered, ParseError> {
+    let format = Format::parse(format)?;
+    Ok(format.render_with(
+        &movie_bindings(movie, media, file),
+        MethodRegistry::shared(),
+        options,
+    ))
 }
 
 /// Validates the syntax of a format.
@@ -32,6 +48,31 @@ mod tests {
 
     fn episode() -> Episode {
         Episode::new(SeriesInfo::new("Firefly").with_year(2002), 1, 2).with_title("The Train Job")
+    }
+
+    #[test]
+    fn preview_renders_sample_movie() {
+        use crate::samples::{SampleOptions, sample_movie};
+        let (movie, media, file) = sample_movie(SampleOptions {
+            german_audio: true,
+            ..Default::default()
+        });
+        let out = preview_movie(
+            "{ny}{'_'+vf}{'_'+hdr}{'_'+audioLanguages.ISO3}{'.'+lang}",
+            movie,
+            Some(media),
+            file,
+            &SLASH,
+        )
+        .unwrap();
+        assert_eq!(
+            out.path,
+            "Dune - Part Two (2024)_2160p_Dolby Vision_[deu, eng]"
+        );
+        assert_eq!(out.failures.len(), 1);
+        assert!(
+            preview_movie("{n", Movie::new("x"), None, FileContext::default(), &SLASH).is_err()
+        );
     }
 
     #[test]
