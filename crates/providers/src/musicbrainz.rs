@@ -69,6 +69,129 @@ struct ReleaseGroup {
     secondary_types: Vec<String>,
 }
 
+/// `/release?query=…`: releases of an album.
+#[derive(Debug, Deserialize)]
+struct ReleasePage {
+    #[serde(default)]
+    releases: Vec<FoundRelease>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FoundRelease {
+    id: String,
+    #[serde(default)]
+    score: u32,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default, rename = "track-count")]
+    track_count: Option<u32>,
+}
+
+/// `/release/{id}?inc=recordings`: the track list, disc by disc.
+#[derive(Debug, Deserialize)]
+struct TrackList {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    date: Option<String>,
+    #[serde(default)]
+    media: Vec<ListedMedium>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListedMedium {
+    #[serde(default)]
+    position: Option<u32>,
+    #[serde(default)]
+    tracks: Vec<ListedTrack>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListedTrack {
+    #[serde(default)]
+    number: String,
+    #[serde(default)]
+    position: Option<u32>,
+    #[serde(default)]
+    title: String,
+}
+
+/// An album's discs: (disc, [(track number, normalized title)]).
+#[derive(Debug)]
+struct AlbumDiscs {
+    title: String,
+    year: Option<i32>,
+    discs: Vec<(u32, Vec<(u32, String)>)>,
+    /// Title words per (disc, track number).
+    words: HashMap<(u32, u32), Vec<String>>,
+}
+
+impl AlbumDiscs {
+    /// The disc with track `number` titled `title`; by title when several discs have the number.
+    fn disc_of(&self, number: u32, title: &str) -> Option<u32> {
+        let wanted = normalize(title);
+        let with_number: Vec<(u32, &str)> = self
+            .discs
+            .iter()
+            .filter_map(|(disc, tracks)| {
+                tracks
+                    .iter()
+                    .find(|(n, _)| *n == number)
+                    .map(|(_, t)| (*disc, t.as_str()))
+            })
+            .collect();
+        let only = |list: Vec<u32>| (list.len() == 1).then(|| list[0]);
+        // Last resort: the disc whose title is (almost) all in ours ("(feat. X)" added in tags).
+        let by_words = || {
+            let ours = words(title);
+            let mut scored: Vec<(f32, u32)> = with_number
+                .iter()
+                .filter_map(|(disc, _)| {
+                    let theirs = self.words.get(&(*disc, number))?;
+                    let common = theirs.iter().filter(|w| ours.contains(w)).count();
+                    Some((common as f32 / theirs.len().max(1) as f32, *disc))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            match scored.as_slice() {
+                [(best, disc), rest @ ..]
+                    if *best >= 0.75 && rest.first().is_none_or(|r| r.0 < *best) =>
+                {
+                    Some(*disc)
+                }
+                _ => None,
+            }
+        };
+        only(
+            with_number
+                .iter()
+                .filter(|(_, t)| *t == wanted)
+                .map(|(d, _)| *d)
+                .collect(),
+        )
+        .or_else(|| {
+            only(
+                with_number
+                    .iter()
+                    .filter(|(_, t)| !t.is_empty() && (t.contains(&wanted) || wanted.contains(*t)))
+                    .map(|(d, _)| *d)
+                    .collect(),
+            )
+        })
+        .or_else(by_words)
+    }
+}
+
+/// Lower-case words (letters and digits).
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
 /// `/release-group/{id}`: when the album first came out.
 #[derive(Debug, Deserialize)]
 struct GroupInfo {
@@ -133,6 +256,8 @@ pub struct MusicBrainzResolver {
     cache: Mutex<HashMap<String, Option<Track>>>,
     /// First release year per release group (album).
     years: Mutex<HashMap<String, Option<i32>>>,
+    /// Discs per album (artist|album|track total).
+    albums: Mutex<HashMap<String, Option<Arc<AlbumDiscs>>>>,
 }
 
 impl MusicBrainzResolver {
@@ -144,6 +269,7 @@ impl MusicBrainzResolver {
             last: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
             years: Mutex::new(HashMap::new()),
+            albums: Mutex::new(HashMap::new()),
         }
     }
 
@@ -238,7 +364,102 @@ impl MusicBrainzResolver {
         year
     }
 
+    /// The discs of the album the tags name: the release with that title (and track count),
+    /// then its track list. Two requests per album.
+    fn album_discs(&self, wanted: &Track) -> Result<Option<Arc<AlbumDiscs>>, PortError> {
+        let artist = wanted.main_artist().unwrap_or_default().trim();
+        let album = wanted.album.as_deref().unwrap_or_default().trim();
+        let key = format!(
+            "{}|{}|{:?}",
+            normalize(artist),
+            normalize(album),
+            wanted.track_total
+        );
+        if let Some(hit) = self.albums.lock().expect("cache lock").get(&key) {
+            return Ok(hit.clone());
+        }
+        let query = format!("release:{} AND artist:{}", quoted(album), quoted(artist));
+        let params = [("query", query.as_str()), ("fmt", "json"), ("limit", "25")];
+        let releases = self
+            .get::<ReleasePage>("/release", &params)?
+            .map(|p| p.releases)
+            .unwrap_or_default();
+        let want_album = normalize(album);
+        // Same title; then the same number of tracks as the tags say, then official.
+        let best = releases
+            .iter()
+            .filter(|r| r.score >= MIN_SCORE && normalize(&r.title) == want_album)
+            .min_by_key(|r| {
+                (
+                    wanted.track_total.is_some() && r.track_count != wanted.track_total,
+                    r.status.as_deref() != Some("Official"),
+                )
+            });
+        let found = match best {
+            Some(release) => self
+                .get::<TrackList>(
+                    &format!("/release/{}", release.id),
+                    &[("inc", "recordings"), ("fmt", "json")],
+                )?
+                .map(|list| {
+                    let mut title_words = HashMap::new();
+                    for (i, m) in list.media.iter().enumerate() {
+                        let disc = m.position.unwrap_or(i as u32 + 1);
+                        for t in &m.tracks {
+                            if let Some(n) = t.number.trim().parse().ok().or(t.position) {
+                                title_words.insert((disc, n), words(&t.title));
+                            }
+                        }
+                    }
+                    Arc::new(AlbumDiscs {
+                        words: title_words,
+                        title: list.title,
+                        year: year_of(list.date.as_deref()),
+                        discs: list
+                            .media
+                            .iter()
+                            .enumerate()
+                            .map(|(i, m)| {
+                                let disc = m.position.unwrap_or(i as u32 + 1);
+                                let tracks = m
+                                    .tracks
+                                    .iter()
+                                    .filter_map(|t| {
+                                        let n = t.number.trim().parse().ok().or(t.position)?;
+                                        Some((n, normalize(&t.title)))
+                                    })
+                                    .collect();
+                                (disc, tracks)
+                            })
+                            .collect(),
+                    })
+                }),
+            None => None,
+        };
+        self.albums
+            .lock()
+            .expect("cache lock")
+            .insert(key, found.clone());
+        Ok(found)
+    }
+
     fn lookup(&self, wanted: &Track) -> Result<Option<Track>, PortError> {
+        // Disc number missing on a known album: its track list says which disc.
+        if let (None, Some(number), Some(_)) = (wanted.disc, wanted.track, &wanted.album) {
+            if let Some(album) = self.album_discs(wanted)? {
+                let title = wanted.title.as_deref().unwrap_or_default();
+                if let Some(disc) = album.disc_of(number, title) {
+                    return Ok(Some(Track {
+                        album: Some(album.title.clone()),
+                        track: Some(number),
+                        disc: Some(disc),
+                        disc_total: Some(album.discs.len() as u32),
+                        year: album.year,
+                        ..Default::default()
+                    }));
+                }
+            }
+        }
         let artist = wanted.main_artist().unwrap_or_default().trim();
         let title = wanted.title.as_deref().unwrap_or_default().trim();
         let mut best = self.best(&self.search(artist, title, true)?, wanted, None);
@@ -246,7 +467,12 @@ impl MusicBrainzResolver {
         if best.as_ref().is_none_or(|(rank, _, _)| rank.0) {
             best = self.best(&self.search(artist, title, false)?, wanted, best);
         }
-        Ok(best.map(|(_, mut track, group)| {
+        Ok(best.map(|(rank, mut track, group)| {
+            // A disc number of another release than the tags name would be wrong.
+            if rank.0 && wanted.album.is_some() {
+                track.disc = None;
+                track.disc_total = None;
+            }
             if let Some(year) = Some(group)
                 .filter(|g| !g.is_empty())
                 .and_then(|g| self.first_year(&g))
@@ -330,10 +556,12 @@ impl TrackResolver for MusicBrainzResolver {
             return Ok(None);
         }
         let key = format!(
-            "{}|{}|{}",
+            "{}|{}|{}|{:?}|{:?}",
             normalize(track.main_artist().unwrap_or_default()),
             normalize(track.title.as_deref().unwrap_or_default()),
-            normalize(track.album.as_deref().unwrap_or_default())
+            normalize(track.album.as_deref().unwrap_or_default()),
+            track.track,
+            track.disc
         );
         if let Some(hit) = self.cache.lock().expect("cache lock").get(&key) {
             return Ok(hit.clone());
@@ -456,6 +684,67 @@ mod tests {
         let err = r.resolve_track(&quoted).unwrap_err();
         assert!(err.0.contains("busy"), "{err}");
         assert_eq!(r.resolve_track(&Track::default()).unwrap(), None);
+    }
+
+    #[test]
+    fn missing_disc_numbers_come_from_the_album_track_list() {
+        let releases = r#"{"releases":[
+            {"id":"vinyl","score":100,"title":"Meteora (20th anniversary edition)","status":"Official","track-count":176},
+            {"id":"digital","score":100,"title":"Meteora (20th Anniversary Edition)","status":"Official","track-count":89},
+            {"id":"other","score":100,"title":"Meteora","status":"Official","track-count":13}]}"#;
+        let tracks = r#"{"title":"Meteora (20th Anniversary Edition)","date":"2023-04-07","media":[
+            {"position":1,"tracks":[{"number":"1","title":"Foreword"},{"number":"2","title":"Don’t Stay"}]},
+            {"position":2,"tracks":[{"number":"1","title":"Don’t Stay (live in Texas)"},{"number":"2","title":"Foreword"}]},
+            {"position":3,"tracks":[{"number":"1","title":"Lost"},{"number":"2","title":"One Step Closer (live Projekt Revolution 2004)"}]}]}"#;
+        let http = Arc::new(
+            FakeHttp::default()
+                .with(
+                    r#"/release?query=release:"Meteora 20th Anniversary Edition" AND artist:"Linkin Park"&fmt=json&limit=25"#,
+                    releases,
+                )
+                .with("/release/digital?inc=recordings&fmt=json", tracks),
+        );
+        let r = resolver(http.clone());
+        let disc = |n: u32, title: &str| {
+            let track = Track {
+                artist: Some("Linkin Park".into()),
+                album: Some("Meteora 20th Anniversary Edition".into()),
+                title: Some(title.into()),
+                track: Some(n),
+                track_total: Some(89),
+                ..Default::default()
+            };
+            r.resolve_track(&track)
+                .unwrap()
+                .map(|t| (t.disc, t.disc_total))
+        };
+        assert_eq!(disc(1, "Foreword"), Some((Some(1), Some(3))));
+        assert_eq!(
+            disc(1, "Don't Stay  (Live In Texas)"),
+            Some((Some(2), Some(3)))
+        );
+        assert_eq!(disc(1, "Lost"), Some((Some(3), Some(3))));
+        assert_eq!(
+            disc(2, "Foreword"),
+            Some((Some(2), Some(3))),
+            "number and title"
+        );
+        assert_eq!(
+            disc(
+                2,
+                "One Step Closer (feat. Jonathan Davis) (Live Projekt Revolution 2004)"
+            ),
+            Some((Some(3), Some(3))),
+            "the words of the listed title"
+        );
+        assert_eq!(
+            http.requests()
+                .iter()
+                .filter(|q| q.starts_with("/release"))
+                .count(),
+            2,
+            "one search and one track list per album"
+        );
     }
 
     /// Talks to the real MusicBrainz: `cargo test -p mediasort-providers -- --ignored`.

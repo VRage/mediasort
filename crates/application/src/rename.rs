@@ -1,6 +1,6 @@
 //! Use case: plan new names for media files, then execute the plan (or only show it).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -333,23 +333,60 @@ impl RenameService {
         formats: &Formats,
         options: &RenderOptions,
     ) -> Vec<PlanItem> {
-        let mut items: Vec<PlanItem> = self
-            .collect(inputs)
-            .into_iter()
-            .map(|f| self.plan_file(&f, formats, options))
+        let files = self.collect(inputs);
+        let music = self.read_music_tags(&files);
+        let mut items: Vec<PlanItem> = files
+            .iter()
+            .map(|f| self.plan_file(f, formats, options, &music))
             .collect();
         mark_duplicates(&mut items);
         items
     }
 
-    fn plan_file(&self, path: &Path, formats: &Formats, options: &RenderOptions) -> PlanItem {
+    /// Reads the tags of all audio files once, and finds albums whose disc numbers are missing.
+    fn read_music_tags(&self, files: &[PathBuf]) -> MusicTags {
+        let mut music = MusicTags::default();
+        let Some(reader) = &self.tag_reader else {
+            return music;
+        };
+        let mut numbers: HashMap<(String, String), Vec<u32>> = HashMap::new();
+        for file in files
+            .iter()
+            .filter(|f| media_kind(f) == Some(MediaKind::Audio))
+        {
+            let tags = reader.read_tags(file).map_err(|e| e.to_string());
+            if let Ok(Some(track)) = &tags {
+                if let (None, Some(number), Some(key)) = (track.disc, track.track, album_key(track))
+                {
+                    numbers.entry(key).or_default().push(number);
+                }
+            }
+            music.tags.insert(file.clone(), tags);
+        }
+        for (album, mut list) in numbers {
+            let count = list.len();
+            list.sort_unstable();
+            list.dedup();
+            if list.len() < count {
+                music.discless.insert(album);
+            }
+        }
+        music
+    }
+
+    fn plan_file(
+        &self,
+        path: &Path,
+        formats: &Formats,
+        options: &RenderOptions,
+        music: &MusicTags,
+    ) -> PlanItem {
         let mut warnings = Vec::new();
         let mut category = None;
         let mut matched = None;
         let outcome = self.plan_outcome(
             path,
-            formats,
-            options,
+            (formats, options, music),
             &mut warnings,
             (&mut category, &mut matched),
         );
@@ -438,8 +475,7 @@ impl RenameService {
     fn plan_outcome(
         &self,
         path: &Path,
-        formats: &Formats,
-        options: &RenderOptions,
+        (formats, options, music): (&Formats, &RenderOptions, &MusicTags),
         warnings: &mut Vec<String>,
         (category, matched): (&mut Option<Category>, &mut Option<Match>),
     ) -> PlanOutcome {
@@ -450,7 +486,7 @@ impl RenameService {
         let release = self.parser.parse(&name);
         let kind = media_kind(path);
         let found = if kind == Some(MediaKind::Audio) {
-            self.identify_track(path, formats, warnings)
+            self.identify_track(path, formats, music, warnings)
         } else {
             self.identify(&release, formats)
         };
@@ -600,6 +636,7 @@ impl RenameService {
         &self,
         path: &Path,
         formats: &'f Formats,
+        music: &MusicTags,
         warnings: &mut Vec<String>,
     ) -> Result<(Identified, &'f Format), SkipReason> {
         let format = formats
@@ -610,14 +647,21 @@ impl RenameService {
             .tag_reader
             .as_ref()
             .ok_or(SkipReason::OtherKind("music"))?;
-        let mut track = reader
-            .read_tags(path)
-            .map_err(|e| SkipReason::TagsUnreadable(e.to_string()))?
+        let tags = match music.tags.get(path) {
+            Some(tags) => tags.clone(),
+            None => reader.read_tags(path).map_err(|e| e.to_string()),
+        };
+        let mut track = tags
+            .map_err(SkipReason::TagsUnreadable)?
             .unwrap_or_default();
+        // Several tracks of the album share a number and none has a disc number.
+        let discless = track.disc.is_none()
+            && album_key(&track).is_some_and(|key| music.discless.contains(&key));
         let incomplete = !track.is_identified()
             || track.album.is_none()
             || track.year.is_none()
-            || track.track.is_none();
+            || track.track.is_none()
+            || discless;
         if let (Some(resolver), true) = (&self.track_resolver, incomplete) {
             // Without tags, the file name may say who and what it is.
             let query = if track.is_identified() {
@@ -636,6 +680,13 @@ impl RenameService {
         }
         if !track.is_identified() {
             return Err(SkipReason::NoTags);
+        }
+        if discless && track.disc.is_none() {
+            warnings.push(
+                "several tracks of this album have the same number, but there are no disc \
+                 numbers ({medium}) in the tags"
+                    .into(),
+            );
         }
         Ok((Identified::Track(track), format))
     }
@@ -728,6 +779,26 @@ fn mark_duplicates(items: &mut [PlanItem]) {
             }
         }
     }
+}
+
+/// Tags of the audio files of one plan, read once.
+#[derive(Debug, Default)]
+struct MusicTags {
+    tags: HashMap<PathBuf, Result<Option<Track>, String>>,
+    /// Albums (see [`album_key`]) with repeated track numbers and no disc numbers.
+    discless: HashSet<(String, String)>,
+}
+
+/// (artist, album), lower case.
+fn album_key(track: &Track) -> Option<(String, String)> {
+    let album = track.album.as_deref()?.trim();
+    if album.is_empty() {
+        return None;
+    }
+    Some((
+        track.main_artist()?.trim().to_lowercase(),
+        album.to_lowercase(),
+    ))
 }
 
 /// Every field of `base` that is missing, taken from `other`.
@@ -950,6 +1021,80 @@ mod tests {
             ],
             "complete tags and names without artist are not looked up"
         );
+    }
+
+    /// Knows which disc each track of "Meteora 20" is on.
+    #[derive(Default)]
+    struct Discs {
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TrackResolver for Discs {
+        fn resolve_track(&self, track: &Track) -> Result<Option<Track>, PortError> {
+            let title = track.title.clone().unwrap_or_default();
+            self.asked.lock().unwrap().push(title.clone());
+            Ok(Some(Track {
+                disc: Some(if title.contains("Demo") { 2 } else { 1 }),
+                disc_total: Some(2),
+                ..Default::default()
+            }))
+        }
+    }
+
+    #[test]
+    fn repeated_track_numbers_without_discs_ask_for_the_disc() {
+        let song = |album: &str, n, title: &str| Track {
+            artist: Some("Linkin Park".into()),
+            album: Some(album.into()),
+            title: Some(title.into()),
+            track: Some(n),
+            year: Some(2023),
+            ..Default::default()
+        };
+        let files = ["/in/a.flac", "/in/b.flac", "/in/c.flac", "/in/d.flac"];
+        let reader = || {
+            StubTagReader::default()
+                .with("/in/a.flac", song("Meteora 20", 1, "Foreword"))
+                .with("/in/b.flac", song("Meteora 20", 1, "Lost (Demo)"))
+                .with("/in/c.flac", song("METEORA 20", 2, "Don't Stay"))
+                .with("/in/d.flac", song("Hybrid Theory", 1, "Papercut"))
+        };
+        let format = format("/tv/{n}").with_music(Some(
+            Format::parse("/m/{album}{mediumCount > 1 ? '/CD' + medium : ''}/{pi.pad(2)} - {t}")
+                .unwrap(),
+        ));
+        let discs = Arc::new(Discs::default());
+        let s = service(fs(&files))
+            .with_tag_reader(Arc::new(reader()))
+            .with_track_resolver(discs.clone());
+        let plan = s.plan(&[PathBuf::from("/in")], &format, &SLASH);
+        let target = |i: usize| match &plan[i].outcome {
+            PlanOutcome::Rename { target, .. } => target.display().to_string(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(target(0), "/m/Meteora 20/CD1/01 - Foreword.flac");
+        assert_eq!(target(1), "/m/Meteora 20/CD2/01 - Lost (Demo).flac");
+        assert_eq!(target(2), "/m/METEORA 20/CD1/02 - Don't Stay.flac");
+        assert_eq!(target(3), "/m/Hybrid Theory/01 - Papercut.flac");
+        let mut asked = discs.asked.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(
+            asked,
+            vec!["Don't Stay", "Foreword", "Lost (Demo)"],
+            "complete albums are not looked up"
+        );
+
+        // Without MusicBrainz: a warning, and the duplicate names are caught as before.
+        let offline = service(fs(&files)).with_tag_reader(Arc::new(reader()));
+        let plan = offline.plan(&[PathBuf::from("/in")], &format, &SLASH);
+        assert!(
+            plan[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("no disc numbers")),
+            "{plan:?}"
+        );
+        assert!(plan[3].warnings.is_empty());
     }
 
     #[test]

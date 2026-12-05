@@ -145,6 +145,15 @@ their name (`03 - Queen - Bohemian Rhapsody.mp3` → artist and title); without 
 skipped. Tags always win over MusicBrainz; the files themselves are not changed. MusicBrainz allows
 one request per second, so the first preview of a large untagged folder takes a while. Turn it off
 in Settings (`musicbrainz.enabled = false`); `--offline` skips it too.
+
+Albums with several discs: `{medium}` is the disc number, `{mediumCount}` the number of discs.
+When several tracks of an album share a number but the tags have no disc numbers (common for
+downloads), mediasort takes the discs from the album's track list on MusicBrainz – matched by track
+number and title – or warns when it cannot. A folder per disc only when there is more than one:
+
+```
+{n}/{album} ({y}){mediumCount > 1 ? '/CD' + medium : ''}/{pi.pad(2)} - {t}
+```
 Format `formats.music` (Formats tab, or `--music-format EXPR` / `--music-format-file FILE`), default:
 
 ```
