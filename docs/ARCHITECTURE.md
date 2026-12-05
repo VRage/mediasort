@@ -57,12 +57,12 @@ Settings (`infra::settings`, TOML) are read by the composition root only; use ca
 
 | Crate                 | Responsibility |
 |-----------------------|----------------|
-| `mediasort-domain`    | Media models (Movie, Episode, Series, MediaInfo, ReleaseInfo, Language …) |
+| `mediasort-domain`    | Media models (Movie, Episode, Series, Track, MediaInfo, ReleaseInfo, Language …) |
 | `mediasort-format`    | FileBot-compatible format expression engine: lexer → parser (AST) → evaluator over a `Bindings` trait |
 | `mediasort-parser`    | Release-name parsing (`Show.S01E02.1080p.x265-GRP` → title, season, episode, vf, vc, group …) |
 | `mediasort-application` | Ports and use cases: preview, rename (collect → parse → resolve → inspect → render → plan → execute test/move/copy/hardlink) |
 | `mediasort-providers` | Metadata adapters: TMDb, TVDB, OMDb, AniDB/AniList, MusicBrainz, … (free APIs, keys via settings) |
-| `mediasort-infra`     | Local file system, system clock, `ffprobe` media inspector, settings (TOML) |
+| `mediasort-infra`     | Local file system, system clock, `ffprobe` media inspector, music tags (lofty), settings (TOML) |
 | `mediasort-bootstrap` | Composition root shared by CLI and web: builds `RenameService` from settings + overrides |
 | `mediasort-web`       | `mediasort serve`: axum JSON API (thin handlers over the use cases) + embedded HTML/JS/CSS front end; watcher on a background thread with an activity log |
 | `mediasort-cli`       | `mediasort rename|watch|serve|preview|check|config|shell` (`shell`: Explorer context menu in `HKCU\Software\Classes`) |

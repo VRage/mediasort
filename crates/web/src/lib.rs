@@ -337,6 +337,7 @@ mod tests {
         assert_eq!(s["localize"], json!(["de", "fr"]));
         assert_eq!(s["watch_folders"], json!(["D:/a", "E:/b"]));
         assert_eq!(s["watch_settle"], 5);
+        assert!(s["music_format"].as_str().unwrap().contains("{album}"));
         assert_eq!(s["exists"], true);
         assert_eq!(
             call(&f.app, Method::GET, "/api/status", None).await.1["online"],
@@ -385,6 +386,14 @@ mod tests {
         let req = json!({ "format": "{ny}{'_'+vf}", "kind": "movie" });
         let (_, p) = call(&f.app, Method::POST, "/api/format/preview", Some(req)).await;
         assert_eq!(p["path"], "Dune - Part Two (2024)_2160p.mkv");
+
+        let req = json!({ "format": "{n}/{album}/{pi.pad(2)} - {t}", "kind": "music" });
+        let (_, p) = call(&f.app, Method::POST, "/api/format/preview", Some(req)).await;
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            p["path"],
+            format!("Queen{sep}A Night at the Opera{sep}11 - Bohemian Rhapsody.flac")
+        );
 
         let (_, p) = call(
             &f.app,
@@ -444,7 +453,7 @@ mod tests {
             json!({ "inputs": [input.display().to_string()], "offline": true, "kind": "movie" });
         let (_, other) = call(&f.app, Method::POST, "/api/plan", Some(movies_only)).await;
         assert_eq!(other["items"][0]["status"], "skip", "{other}");
-        let music = json!({ "inputs": [input.display().to_string()], "kind": "music" });
+        let music = json!({ "inputs": [input.display().to_string()], "kind": "books" });
         let (code, _) = call(&f.app, Method::POST, "/api/plan", Some(music)).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
 

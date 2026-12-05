@@ -8,11 +8,13 @@ use std::sync::Arc;
 
 use mediasort_format::{BlockFailure, Format, MethodRegistry, RenderOptions};
 
-use mediasort_domain::{Episode, Movie, ReleaseInfo};
+use mediasort_domain::{Episode, Movie, ReleaseInfo, Track};
 
-use crate::bindings::{FileContext, episode_bindings, movie_bindings};
+use crate::bindings::{FileContext, episode_bindings, movie_bindings, music_bindings};
 use crate::media_files::{MediaKind, companion_video, extension, media_kind, subtitle_language};
-use crate::ports::{EpisodeResolver, FileSystem, MediaInspector, MovieResolver, ReleaseParser};
+use crate::ports::{
+    EpisodeResolver, FileSystem, MediaInspector, MovieResolver, ReleaseParser, TagReader,
+};
 
 /// What to do with a planned rename.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,8 +47,12 @@ impl FromStr for RenameAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
     NotRecognized,
-    /// An episode while only movies are sorted (or the other way round).
+    /// A kind of media (episode, movie, music) that is not sorted this time.
     OtherKind(&'static str),
+    /// An audio file without artist and title tags.
+    NoTags,
+    /// The tags of an audio file could not be read.
+    TagsUnreadable(String),
     NoMatch,
     LookupFailed(String),
     EmptyName,
@@ -59,9 +65,14 @@ impl fmt::Display for SkipReason {
         match self {
             SkipReason::NotRecognized => f.write_str("not recognized as an episode or movie"),
             SkipReason::OtherKind("episode") => {
-                f.write_str("an episode, but only movies are sorted")
+                f.write_str("an episode (series are not sorted this time)")
             }
-            SkipReason::OtherKind(_) => f.write_str("a movie, but only series are sorted"),
+            SkipReason::OtherKind("movie") => {
+                f.write_str("a movie (movies are not sorted this time)")
+            }
+            SkipReason::OtherKind(kind) => write!(f, "{kind} (not sorted this time)"),
+            SkipReason::NoTags => f.write_str("no music tags (artist and title) found"),
+            SkipReason::TagsUnreadable(e) => write!(f, "cannot read the music tags: {e}"),
             SkipReason::NoMatch => f.write_str("no match found in the database"),
             SkipReason::LookupFailed(e) => write!(f, "lookup failed: {e}"),
             SkipReason::EmptyName => f.write_str("format produced an empty name"),
@@ -78,11 +89,21 @@ impl fmt::Display for SkipReason {
 pub struct Formats {
     pub series: Option<Format>,
     pub movie: Option<Format>,
+    pub music: Option<Format>,
 }
 
 impl Formats {
     pub fn new(series: Option<Format>, movie: Option<Format>) -> Self {
-        Self { series, movie }
+        Self {
+            series,
+            movie,
+            music: None,
+        }
+    }
+
+    pub fn with_music(mut self, music: Option<Format>) -> Self {
+        self.music = music;
+        self
     }
 }
 
@@ -90,6 +111,7 @@ impl Formats {
 enum Identified {
     Episode(Episode),
     Movie(Movie),
+    Track(Track),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,6 +159,7 @@ pub struct RenameService {
     resolver: Arc<dyn EpisodeResolver>,
     movie_resolver: Option<Arc<dyn MovieResolver>>,
     inspector: Option<Arc<dyn MediaInspector>>,
+    tag_reader: Option<Arc<dyn TagReader>>,
 }
 
 impl RenameService {
@@ -151,7 +174,14 @@ impl RenameService {
             resolver,
             movie_resolver: None,
             inspector: None,
+            tag_reader: None,
         }
+    }
+
+    /// Enables music (audio files, named from their tags).
+    pub fn with_tag_reader(mut self, reader: Arc<dyn TagReader>) -> Self {
+        self.tag_reader = Some(reader);
+        self
     }
 
     /// Enables movies (files that are no episodes).
@@ -218,11 +248,16 @@ impl RenameService {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let release = self.parser.parse(&name);
-        let (identified, format) = match self.identify(&release, formats) {
+        let kind = media_kind(path);
+        let found = if kind == Some(MediaKind::Audio) {
+            self.identify_track(path, formats)
+        } else {
+            self.identify(&release, formats)
+        };
+        let (identified, format) = match found {
             Ok(found) => found,
             Err(reason) => return PlanOutcome::Skip(reason),
         };
-        let kind = media_kind(path);
         let media_path = match kind {
             Some(MediaKind::Subtitle) => companion_video(self.fs.as_ref(), path),
             _ => Some(path.to_path_buf()),
@@ -251,6 +286,7 @@ impl RenameService {
         let bindings = match identified {
             Identified::Episode(episode) => episode_bindings(episode, media, file),
             Identified::Movie(movie) => movie_bindings(movie, media, file),
+            Identified::Track(track) => music_bindings(track, media, file),
         };
         let rendered = format.render_with(&bindings, MethodRegistry::shared(), options);
         if rendered.path.trim().is_empty() {
@@ -299,6 +335,28 @@ impl RenameService {
             (Some(_), None) if release.is_movie() => Err(SkipReason::OtherKind("movie")),
             _ => Err(SkipReason::NotRecognized),
         }
+    }
+
+    /// Audio files are named from their tags.
+    fn identify_track<'f>(
+        &self,
+        path: &Path,
+        formats: &'f Formats,
+    ) -> Result<(Identified, &'f Format), SkipReason> {
+        let format = formats
+            .music
+            .as_ref()
+            .ok_or(SkipReason::OtherKind("music"))?;
+        let reader = self
+            .tag_reader
+            .as_ref()
+            .ok_or(SkipReason::OtherKind("music"))?;
+        let track = reader
+            .read_tags(path)
+            .map_err(|e| SkipReason::TagsUnreadable(e.to_string()))?
+            .filter(Track::is_identified)
+            .ok_or(SkipReason::NoTags)?;
+        Ok((Identified::Track(track), format))
     }
 
     pub fn execute(&self, plan: &[PlanItem], action: RenameAction) -> Vec<ExecResult> {
@@ -364,7 +422,9 @@ mod tests {
     use super::*;
     use crate::ports::PortError;
     use crate::resolver::ParsedNameResolver;
-    use crate::testing::{InMemoryFileSystem, StubInspector, StubParser, episode_release};
+    use crate::testing::{
+        InMemoryFileSystem, StubInspector, StubParser, StubTagReader, episode_release,
+    };
     use mediasort_domain::{
         AudioCodec, AudioStream, Episode, Language, MediaInfo, ReleaseInfo, VideoStream,
     };
@@ -418,6 +478,105 @@ mod tests {
             .with_movie_resolver(Arc::new(ParsedNameResolver))
     }
 
+    fn queen() -> Track {
+        Track {
+            artist: Some("Queen".into()),
+            album: Some("A Night at the Opera".into()),
+            title: Some("Bohemian Rhapsody".into()),
+            track: Some(11),
+            year: Some(1975),
+            ..Default::default()
+        }
+    }
+
+    fn music_service(files: &[&str]) -> RenameService {
+        let reader = StubTagReader {
+            broken: vec![PathBuf::from("/in/broken.mp3")],
+            ..Default::default()
+        }
+        .with("/in/track11.MP3", queen())
+        .with(
+            "/in/untitled.flac",
+            Track {
+                artist: Some("Queen".into()),
+                ..Default::default()
+            },
+        );
+        service(fs(files)).with_tag_reader(Arc::new(reader))
+    }
+
+    fn music_format() -> Formats {
+        format("/tv/{n}").with_music(Some(
+            Format::parse("/music/{n}/{album} ({y})/{pi.pad(2)} - {t}").unwrap(),
+        ))
+    }
+
+    #[test]
+    fn plan_names_audio_files_from_their_tags() {
+        let files = [
+            "/in/track11.MP3",
+            "/in/untitled.flac",
+            "/in/notags.ogg",
+            "/in/broken.mp3",
+            "/in/Dark.S01E01.mkv",
+        ];
+        let s = music_service(&files);
+        let plan = s.plan(&[PathBuf::from("/in")], &music_format(), &SLASH);
+        let outcome = |name: &str| {
+            plan.iter()
+                .find(|i| i.source.ends_with(name))
+                .unwrap()
+                .outcome
+                .clone()
+        };
+        match outcome("track11.MP3") {
+            PlanOutcome::Rename { target, .. } => assert_eq!(
+                target,
+                PathBuf::from(
+                    "/music/Queen/A Night at the Opera (1975)/11 - Bohemian Rhapsody.mp3"
+                )
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            outcome("untitled.flac"),
+            PlanOutcome::Skip(SkipReason::NoTags)
+        );
+        assert_eq!(outcome("notags.ogg"), PlanOutcome::Skip(SkipReason::NoTags));
+        assert!(matches!(
+            outcome("broken.mp3"),
+            PlanOutcome::Skip(SkipReason::TagsUnreadable(e)) if e == "not an audio file"
+        ));
+        assert!(matches!(
+            outcome("Dark.S01E01.mkv"),
+            PlanOutcome::Rename { .. }
+        ));
+        assert_eq!(
+            SkipReason::NoTags.to_string(),
+            "no music tags (artist and title) found"
+        );
+    }
+
+    #[test]
+    fn music_without_format_or_reader_is_another_kind() {
+        let s = music_service(&["/in/track11.MP3"]);
+        let plan = s.plan(&[PathBuf::from("/in")], &format("/tv/{n}"), &SLASH);
+        assert_eq!(
+            plan[0].outcome,
+            PlanOutcome::Skip(SkipReason::OtherKind("music"))
+        );
+        assert_eq!(
+            SkipReason::OtherKind("music").to_string(),
+            "music (not sorted this time)"
+        );
+        let no_reader = service(fs(&["/in/track11.MP3"]));
+        let plan = no_reader.plan(&[PathBuf::from("/in")], &music_format(), &SLASH);
+        assert_eq!(
+            plan[0].outcome,
+            PlanOutcome::Skip(SkipReason::OtherKind("music"))
+        );
+    }
+
     #[test]
     fn plan_uses_movie_format_for_movies() {
         let s = mixed_service(fs(&[
@@ -459,7 +618,7 @@ mod tests {
         );
         assert_eq!(
             SkipReason::OtherKind("episode").to_string(),
-            "an episode, but only movies are sorted"
+            "an episode (series are not sorted this time)"
         );
         assert!(matches!(plan[1].outcome, PlanOutcome::Rename { .. }));
 

@@ -8,14 +8,16 @@ mod file;
 mod language;
 mod media;
 mod movie;
+mod music;
 
 pub use episode::EpisodeSource;
 pub use file::{FileContext, FileSource};
 pub use language::LanguageObject;
 pub use media::MediaSource;
 pub use movie::MovieSource;
+pub use music::MusicSource;
 
-use mediasort_domain::{Episode, MediaInfo, Movie};
+use mediasort_domain::{Episode, MediaInfo, Movie, Track};
 use mediasort_format::CompositeBindings;
 
 /// All bindings for an episode file.
@@ -38,6 +40,19 @@ pub fn movie_bindings(
     file: FileContext,
 ) -> CompositeBindings {
     let mut bindings = CompositeBindings::new().with(MovieSource::new(movie));
+    if let Some(media) = media {
+        bindings = bindings.with(MediaSource::new(media));
+    }
+    bindings.with(FileSource::new(file))
+}
+
+/// All bindings for an audio file (tags first, so `{pi}` is the track number).
+pub fn music_bindings(
+    track: Track,
+    media: Option<MediaInfo>,
+    file: FileContext,
+) -> CompositeBindings {
+    let mut bindings = CompositeBindings::new().with(MusicSource::new(track));
     if let Some(media) = media {
         bindings = bindings.with(MediaSource::new(media));
     }

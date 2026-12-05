@@ -295,6 +295,8 @@ const BINDINGS = [
   ["tmdbid", "TMDb id"], ["imdbid", "IMDb id"], ["anime", "true/false"],
   ["'Season '+s00", "Season 01"], ["' CD'+pi", "only with part"],
   ["audio.language =~ /de/ ? localize.de.n : n", "German name if German audio"],
+  ["artist", "music: track artist"], ["albumArtist", "music: album artist (= n)"], ["album", "music: album"],
+  ["pi.pad(2)", "music: track 01"], ["medium", "music: disc"], ["genre", "music: genre"],
 ];
 
 const Formats = {
@@ -305,7 +307,7 @@ const Formats = {
     if (this.saved) return;
     try {
       const s = await api("GET", "/api/settings");
-      this.saved = { "formats.series": s.series_format, "formats.movie": s.movie_format };
+      this.saved = { "formats.series": s.series_format, "formats.movie": s.movie_format, "formats.music": s.music_format };
       this.reset();
     } catch (e) { notify(e.message); }
   },
@@ -366,7 +368,7 @@ const Formats = {
     if (!Object.keys(changes).length) { notify("Nothing changed.", "ok"); return; }
     try {
       const s = await api("PUT", "/api/settings", changes);
-      this.saved = { "formats.series": s.series_format, "formats.movie": s.movie_format };
+      this.saved = { "formats.series": s.series_format, "formats.movie": s.movie_format, "formats.music": s.music_format };
       $$(".format-card").forEach(c => this.update(c));
       notify("Formats saved.", "ok");
     } catch (e) { notify(e.message); }

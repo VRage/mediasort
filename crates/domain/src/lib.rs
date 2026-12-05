@@ -5,6 +5,7 @@
 pub mod language;
 pub mod media_info;
 pub mod metadata;
+pub mod music;
 pub mod release;
 
 pub use language::Language;
@@ -12,4 +13,5 @@ pub use media_info::{
     AudioCodec, AudioStream, HdrFormat, MediaInfo, ScanType, TextStream, VideoStream,
 };
 pub use metadata::{Episode, ExternalIds, Movie, SeriesInfo};
+pub use music::Track;
 pub use release::ReleaseInfo;

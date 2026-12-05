@@ -67,6 +67,7 @@
               <option value="auto">Automatic</option>
               <option value="series">Series</option>
               <option value="movie">Movie</option>
+              <option value="music">Music</option>
             </select>
           </label>
           <label class="inline"><input type="checkbox" id="rename-offline"> Offline (no TMDb lookup)</label>
@@ -109,7 +110,7 @@
           <label class="inline">Part <input type="number" id="sample-part" min="1" max="9" placeholder="–" class="narrow"></label>
           <label class="inline">Subtitle <select id="sample-subtitle"><option value="">none</option><option value="de">German</option><option value="en">English</option></select></label>
         </div>
-        <p class="muted small">Episode: Avatar: The Last Airbender S01E01 (1080p, EAC3). Movie: Dune: Part Two (2160p, Dolby Vision, TrueHD).</p>
+        <p class="muted small">Episode: Avatar: The Last Airbender S01E01 (1080p, EAC3). Movie: Dune: Part Two (2160p, Dolby Vision, TrueHD). Music: Queen – Bohemian Rhapsody (FLAC; Part = disc).</p>
       </div>
 
       <div class="card format-card" data-kind="episode" data-key="formats.series">
@@ -122,6 +123,14 @@
 
       <div class="card format-card" data-kind="movie" data-key="formats.movie">
         <div class="card-head"><h3>Movie format</h3><span class="check"></span></div>
+        <textarea spellcheck="false" rows="3"></textarea>
+        <div class="caret-line hidden"></div>
+        <div class="preview"><span class="label">Preview</span><code class="path"></code></div>
+        <ul class="empty-blocks"></ul>
+      </div>
+
+      <div class="card format-card" data-kind="music" data-key="formats.music">
+        <div class="card-head"><h3>Music format</h3><span class="check"></span></div>
         <textarea spellcheck="false" rows="3"></textarea>
         <div class="caret-line hidden"></div>
         <div class="preview"><span class="label">Preview</span><code class="path"></code></div>

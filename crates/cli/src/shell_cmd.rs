@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use mediasort_application::media_files::VIDEO_EXTENSIONS;
+use mediasort_application::media_files::{AUDIO_EXTENSIONS, VIDEO_EXTENSIONS};
 
 #[derive(Subcommand, Debug)]
 pub enum ShellCommand {
@@ -25,6 +25,7 @@ pub const ROOTS: &[&str] = &[
     r"Directory\shell\mediasort",
     r"Directory\Background\shell\mediasort",
     r"*\shell\mediasort",
+    r"*\shell\mediasort.music",
 ];
 
 /// One registry key with its string values (`""` is the default value).
@@ -34,52 +35,79 @@ pub struct RegKey {
     pub values: Vec<(&'static str, String)>,
 }
 
+/// Which entries a menu has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Folder,
+    Video,
+    Audio,
+}
+
+fn applies_to(extensions: &[&str]) -> String {
+    extensions
+        .iter()
+        .map(|e| format!("System.FileExtension:=.{e}"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
 /// All keys of the menus. `cli`/`gui` are the full paths of `mediasort.exe` and `mediasortw.exe`;
 /// `config` is passed on when it is not the default settings file.
 pub fn menu_keys(cli: &Path, gui: &Path, config: Option<&Path>) -> Vec<RegKey> {
     let config_arg = config
         .map(|c| format!(" --config \"{}\"", c.display()))
         .unwrap_or_default();
+    let icon = format!("\"{}\",0", gui.display());
     let cli = format!("\"{}\"{config_arg}", cli.display());
     let gui = format!("\"{}\"{config_arg}", gui.display());
     let sort = |kind: &str, target: &str| {
         format!("{cli} rename \"{target}\" --as {kind} --action move --confirm --pause")
     };
-    let applies_to = VIDEO_EXTENSIONS
-        .iter()
-        .map(|e| format!("System.FileExtension:=.{e}"))
-        .collect::<Vec<_>>()
-        .join(" OR ");
 
+    let menus = [
+        (ROOTS[0], Target::Folder),
+        (ROOTS[1], Target::Folder),
+        (ROOTS[2], Target::Video),
+        (ROOTS[3], Target::Audio),
+    ];
     let mut keys = Vec::new();
-    for root in ROOTS {
-        let folder = !root.starts_with('*');
-        let target = if folder { "%V" } else { "%1" };
+    for (root, menu) in menus {
+        let target = if menu == Target::Folder { "%V" } else { "%1" };
         let mut values = vec![
             ("MUIVerb", "mediasort".to_string()),
             ("SubCommands", String::new()),
-            ("Icon", format!("\"{}\",0", gui_icon(&gui))),
+            ("Icon", icon.clone()),
         ];
-        if !folder {
-            values.push(("AppliesTo", applies_to.clone()));
+        match menu {
+            Target::Video => values.push(("AppliesTo", applies_to(VIDEO_EXTENSIONS))),
+            Target::Audio => values.push(("AppliesTo", applies_to(AUDIO_EXTENSIONS))),
+            Target::Folder => {}
         }
         keys.push(RegKey {
             path: root.to_string(),
             values,
         });
-        let mut entries = vec![
-            ("1series", "Sort as series", sort("series", target)),
-            ("2movie", "Sort as movie", sort("movie", target)),
-            ("3auto", "Sort automatically", sort("auto", target)),
-            (
-                "4open",
-                "Open in mediasort",
-                format!("{gui} open \"{target}\""),
-            ),
-        ];
-        if folder {
+        let video = menu != Target::Audio;
+        let audio = menu != Target::Video;
+        let mut entries = Vec::new();
+        if video {
+            entries.push(("1series", "Sort as series", sort("series", target)));
+            entries.push(("2movie", "Sort as movie", sort("movie", target)));
+        }
+        if audio {
+            entries.push(("3music", "Sort as music", sort("music", target)));
+        }
+        if menu == Target::Folder {
+            entries.push(("4auto", "Sort automatically", sort("auto", target)));
+        }
+        entries.push((
+            "5open",
+            "Open in mediasort",
+            format!("{gui} open \"{target}\""),
+        ));
+        if menu == Target::Folder {
             entries.push((
-                "5watch",
+                "6watch",
                 "Add to watcher",
                 format!("{gui} watch-add \"{target}\""),
             ));
@@ -97,11 +125,6 @@ pub fn menu_keys(cli: &Path, gui: &Path, config: Option<&Path>) -> Vec<RegKey> {
         }
     }
     keys
-}
-
-/// Path of the GUI exe out of its quoted command prefix.
-fn gui_icon(gui: &str) -> String {
-    gui.split('"').nth(1).unwrap_or_default().to_string()
 }
 
 /// `mediasort.exe` and `mediasortw.exe` (next to it).
@@ -245,13 +268,13 @@ mod tests {
             r#""C:\Tools\mediasort.exe" rename "%V" --as series --action move --confirm --pause"#
         );
         assert_eq!(
-            command(&keys, r"Directory\shell\mediasort\shell\4open\command"),
+            command(&keys, r"Directory\shell\mediasort\shell\5open\command"),
             r#""C:\Tools\mediasortw.exe" open "%V""#
         );
         assert_eq!(
             command(
                 &keys,
-                r"Directory\Background\shell\mediasort\shell\5watch\command"
+                r"Directory\Background\shell\mediasort\shell\6watch\command"
             ),
             r#""C:\Tools\mediasortw.exe" watch-add "%V""#
         );
@@ -279,14 +302,51 @@ mod tests {
             "{applies}"
         );
         assert_eq!(
-            command(&keys, r"*\shell\mediasort\shell\3auto\command"),
-            r#""C:\Tools\mediasort.exe" rename "%1" --as auto --action move --confirm --pause"#
+            command(&keys, r"*\shell\mediasort\shell\1series\command"),
+            r#""C:\Tools\mediasort.exe" rename "%1" --as series --action move --confirm --pause"#
         );
         assert!(
             !keys
                 .iter()
-                .any(|k| k.path == r"*\shell\mediasort\shell\5watch"),
+                .any(|k| k.path == r"*\shell\mediasort\shell\6watch"),
             "files cannot be watched"
+        );
+        assert!(
+            !keys
+                .iter()
+                .any(|k| k.path == r"*\shell\mediasort\shell\3music"),
+            "no music entry for videos"
+        );
+    }
+
+    #[test]
+    fn audio_file_and_folder_music_entries() {
+        let keys = keys();
+        let root = keys
+            .iter()
+            .find(|k| k.path == r"*\shell\mediasort.music")
+            .unwrap();
+        let applies = &root
+            .values
+            .iter()
+            .find(|(n, _)| *n == "AppliesTo")
+            .unwrap()
+            .1;
+        assert!(applies.contains("System.FileExtension:=.flac"), "{applies}");
+        assert!(!applies.contains(".mkv"), "{applies}");
+        assert_eq!(
+            command(&keys, r"*\shell\mediasort.music\shell\3music\command"),
+            r#""C:\Tools\mediasort.exe" rename "%1" --as music --action move --confirm --pause"#
+        );
+        assert!(
+            !keys
+                .iter()
+                .any(|k| k.path.starts_with(r"*\shell\mediasort.music\shell\1series")),
+            "no series entry for audio files"
+        );
+        assert_eq!(
+            command(&keys, r"Directory\shell\mediasort\shell\3music\command"),
+            r#""C:\Tools\mediasort.exe" rename "%V" --as music --action move --confirm --pause"#
         );
     }
 
@@ -298,7 +358,7 @@ mod tests {
             Some(Path::new(r"D:\my config.toml")),
         );
         assert_eq!(
-            command(&keys, r"Directory\shell\mediasort\shell\4open\command"),
+            command(&keys, r"Directory\shell\mediasort\shell\5open\command"),
             r#""C:\mw.exe" --config "D:\my config.toml" open "%V""#
         );
         assert!(

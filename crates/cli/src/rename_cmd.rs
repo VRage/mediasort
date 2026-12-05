@@ -26,6 +26,14 @@ pub struct ProcessArgs {
     #[arg(short = 'M', long, value_name = "FILE")]
     pub movie_format_file: Option<PathBuf>,
 
+    /// Music format expression (default: formats.music from the settings)
+    #[arg(long, conflicts_with = "music_format_file")]
+    pub music_format: Option<String>,
+
+    /// Read the music format from a file
+    #[arg(long, value_name = "FILE")]
+    pub music_format_file: Option<PathBuf>,
+
     /// ffprobe executable used to read media info (default: ffprobe.path from the settings)
     #[arg(long)]
     pub ffprobe: Option<PathBuf>,
@@ -98,6 +106,7 @@ pub(crate) fn compose(args: &ProcessArgs, kind: Kind, settings: &Settings) -> Re
             args.source.format_file.as_ref(),
         )?,
         movie_format: read_format(args.movie_format.as_ref(), args.movie_format_file.as_ref())?,
+        music_format: read_format(args.music_format.as_ref(), args.music_format_file.as_ref())?,
         ffprobe: args.ffprobe.clone(),
         offline: args.offline,
         no_media_info: args.no_media_info,
@@ -697,7 +706,7 @@ api_key = 'some-key'
         ])
         .unwrap();
         assert!(out.contains("2 to rename, 2 skipped"), "{out}");
-        assert!(run_args(&["rename", s(&input), "--as", "music"]).is_err());
+        assert!(run_args(&["rename", s(&input), "--as", "books"]).is_err());
     }
 
     #[test]

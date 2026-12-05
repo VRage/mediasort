@@ -10,7 +10,7 @@ use mediasort_application::rename::{Formats, RenameService};
 use mediasort_application::resolver::ParsedNameResolver;
 use mediasort_format::{Format, ParseError, RenderOptions};
 use mediasort_infra::settings::Settings;
-use mediasort_infra::{FfprobeInspector, LocalFileSystem, ReleaseNameParser};
+use mediasort_infra::{FfprobeInspector, LocalFileSystem, LoftyTagReader, ReleaseNameParser};
 use mediasort_providers::http::UreqHttpClient;
 use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
 use mediasort_providers::tmdb_movie::TmdbMovieResolver;
@@ -27,6 +27,8 @@ pub enum Kind {
     Series,
     /// Only movies (files with episode markers are skipped).
     Movie,
+    /// Only music (audio files, named from their tags).
+    Music,
 }
 
 impl std::str::FromStr for Kind {
@@ -37,8 +39,9 @@ impl std::str::FromStr for Kind {
             "auto" => Ok(Kind::Auto),
             "series" | "tv" | "episode" => Ok(Kind::Series),
             "movie" | "movies" | "film" => Ok(Kind::Movie),
+            "music" | "audio" | "song" => Ok(Kind::Music),
             other => Err(format!(
-                "unknown kind '{other}' (expected auto, series or movie)"
+                "unknown kind '{other}' (expected auto, series, movie or music)"
             )),
         }
     }
@@ -49,6 +52,7 @@ impl std::str::FromStr for Kind {
 pub struct Overrides {
     pub series_format: Option<String>,
     pub movie_format: Option<String>,
+    pub music_format: Option<String>,
     pub ffprobe: Option<PathBuf>,
     /// Do not query online databases.
     pub offline: bool,
@@ -57,7 +61,7 @@ pub struct Overrides {
     pub kind: Kind,
 }
 
-/// A format that does not parse; `kind` is "series" or "movie".
+/// A format that does not parse; `kind` is "series", "movie" or "music".
 #[derive(Debug, Clone, PartialEq)]
 pub struct FormatError {
     pub kind: &'static str,
@@ -104,11 +108,20 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         .movie_format
         .clone()
         .unwrap_or_else(|| settings.formats.movie.clone());
-    let (series, movie) = (parse("series", series)?, parse("movie", movie)?);
+    let music = overrides
+        .music_format
+        .clone()
+        .unwrap_or_else(|| settings.formats.music.clone());
+    let (series, movie, music) = (
+        parse("series", series)?,
+        parse("movie", movie)?,
+        parse("music", music)?,
+    );
     let formats = match overrides.kind {
-        Kind::Auto => Formats::new(Some(series), Some(movie)),
+        Kind::Auto => Formats::new(Some(series), Some(movie)).with_music(Some(music)),
         Kind::Series => Formats::new(Some(series), None),
         Kind::Movie => Formats::new(None, Some(movie)),
+        Kind::Music => Formats::new(None, None).with_music(Some(music)),
     };
 
     let (episodes, movies, note): (Arc<dyn EpisodeResolver>, Arc<dyn MovieResolver>, _) =
@@ -142,7 +155,8 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         Arc::new(ReleaseNameParser),
         episodes,
     )
-    .with_movie_resolver(movies);
+    .with_movie_resolver(movies)
+    .with_tag_reader(Arc::new(LoftyTagReader));
     if !overrides.no_media_info {
         let ffprobe = overrides
             .ffprobe
@@ -209,7 +223,8 @@ mod tests {
         assert_eq!("TV".parse::<Kind>(), Ok(Kind::Series));
         assert_eq!("film".parse::<Kind>(), Ok(Kind::Movie));
         assert_eq!("auto".parse::<Kind>(), Ok(Kind::Auto));
-        assert!("music".parse::<Kind>().is_err());
+        assert_eq!("Music".parse::<Kind>(), Ok(Kind::Music));
+        assert!("books".parse::<Kind>().is_err());
         let settings = Settings::default();
         let series = compose(
             &settings,
@@ -229,6 +244,29 @@ mod tests {
         )
         .unwrap();
         assert!(movie.formats.series.is_none() && movie.formats.movie.is_some());
+        assert!(movie.formats.music.is_none());
+        let music = compose(
+            &settings,
+            &Overrides {
+                kind: Kind::Music,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(music.formats.series.is_none() && music.formats.movie.is_none());
+        assert!(music.formats.music.is_some());
+        let auto = compose(&settings, &Overrides::default()).unwrap();
+        assert!(auto.formats.music.is_some());
+        let err = compose(
+            &settings,
+            &Overrides {
+                music_format: Some("{t".into()),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind, "music");
     }
 
     #[test]

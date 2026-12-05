@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use mediasort_domain::{Episode, MediaInfo, Movie, ReleaseInfo};
+use mediasort_domain::{Episode, MediaInfo, Movie, ReleaseInfo, Track};
 use thiserror::Error;
 
 /// Error reported by an adapter (external tool, web service …).
@@ -50,6 +50,12 @@ pub trait MediaInspector: Send + Sync {
 /// Finds the episode a parsed release refers to (online database or offline).
 pub trait EpisodeResolver: Send + Sync {
     fn resolve(&self, release: &ReleaseInfo) -> Result<Option<Episode>, PortError>;
+}
+
+/// Reads the music tags of an audio file (ID3, Vorbis comments, MP4 atoms …).
+pub trait TagReader: Send + Sync {
+    /// `None` when the file has no tags at all.
+    fn read_tags(&self, path: &Path) -> Result<Option<Track>, PortError>;
 }
 
 /// Finds the movie a parsed release refers to (online database or offline).

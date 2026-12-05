@@ -40,6 +40,7 @@ pub struct General {
 pub struct Formats {
     pub series: String,
     pub movie: String,
+    pub music: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -100,6 +101,7 @@ pub struct Ffprobe {
 
 pub const DEFAULT_SERIES_FORMAT: &str = "{n} ({y})/Season {s.pad(2)}/{n} - {s00e00} - {t}";
 pub const DEFAULT_MOVIE_FORMAT: &str = r#"{n} ({y})/{n} ({y}){" CD"+pi}"#;
+pub const DEFAULT_MUSIC_FORMAT: &str = r#"{n}/{album}{" ("+y+")"}/{pi.pad(2)+" - "}{t}"#;
 
 impl Default for General {
     fn default() -> Self {
@@ -115,6 +117,7 @@ impl Default for Formats {
         Self {
             series: DEFAULT_SERIES_FORMAT.into(),
             movie: DEFAULT_MOVIE_FORMAT.into(),
+            music: DEFAULT_MUSIC_FORMAT.into(),
         }
     }
 }
@@ -190,6 +193,8 @@ localize = ["de"]
 series = '{n} ({y})/Season {s.pad(2)}/{n} - {s00e00} - {t}'
 # Format for movies, used when `rename` gets no --movie-format / --movie-format-file
 movie = '{n} ({y})/{n} ({y}){" CD"+pi}'
+# Format for music, named from the tags (artist, album, title, track …); --music-format overrides it
+music = '{n}/{album}{" ("+y+")"}/{pi.pad(2)+" - "}{t}'
 
 [tmdb]
 # Free API key from https://www.themoviedb.org/settings/api (v3 key or v4 read access token)
@@ -277,6 +282,7 @@ pub const KEYS: &[&str] = &[
     "general.localize",
     "formats.series",
     "formats.movie",
+    "formats.music",
     "tmdb.api_key",
     "ffprobe.path",
     "watch.folders",
@@ -458,6 +464,7 @@ mod tests {
         assert_eq!(s.localize(), vec![Language::find("de").unwrap()]);
         assert_eq!(s.formats.series, DEFAULT_SERIES_FORMAT);
         assert_eq!(s.formats.movie, DEFAULT_MOVIE_FORMAT);
+        assert_eq!(s.formats.music, DEFAULT_MUSIC_FORMAT);
         assert_eq!(s.ffprobe.path, "ffprobe");
         assert!(!s.has_tmdb_key());
     }
@@ -544,6 +551,8 @@ mod tests {
         assert_eq!(s.formats.series, format);
         set(&path, "formats.movie", "{ny}").unwrap();
         assert_eq!(load(&path).unwrap().formats.movie, "{ny}");
+        set(&path, "formats.music", "M:/{n}/{t}").unwrap();
+        assert_eq!(load(&path).unwrap().formats.music, "M:/{n}/{t}");
         assert_eq!(s.ffprobe.path, "/usr/bin/ffprobe");
 
         assert!(

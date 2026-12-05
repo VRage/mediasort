@@ -87,13 +87,14 @@ pub(crate) fn config(args: &WatchArgs, settings: &Settings) -> Result<WatchConfi
 pub(crate) fn require_settings(args: &WatchArgs, config_path: &std::path::Path) -> Result<()> {
     let p = &args.process;
     let formats_given = (p.source.format.is_some() || p.source.format_file.is_some())
-        && (p.movie_format.is_some() || p.movie_format_file.is_some());
+        && (p.movie_format.is_some() || p.movie_format_file.is_some())
+        && (p.music_format.is_some() || p.music_format_file.is_some());
     if config_path.exists() || formats_given {
         return Ok(());
     }
     bail!(
         "no settings file at {path}
-         Create it with `mediasort config init`, set formats.series / formats.movie (and tmdb.api_key),          or pass both formats (-f/-F and -m/-M).",
+         Create it with `mediasort config init`, set formats.series / formats.movie / formats.music (and tmdb.api_key),          or pass all formats (-f/-F, -m/-M and --music-format).",
         path = config_path.display()
     )
 }
@@ -353,7 +354,25 @@ mod tests {
             require_settings(&args(&["D:/in", "-f", "{n}"]), &missing).is_err(),
             "movie format missing"
         );
-        assert!(require_settings(&args(&["D:/in", "-f", "{n}", "-m", "{ny}"]), &missing).is_ok());
+        assert!(
+            require_settings(&args(&["D:/in", "-f", "{n}", "-m", "{ny}"]), &missing).is_err(),
+            "music would use the relative default"
+        );
+        assert!(
+            require_settings(
+                &args(&[
+                    "D:/in",
+                    "-f",
+                    "{n}",
+                    "-m",
+                    "{ny}",
+                    "--music-format",
+                    "/m/{t}"
+                ]),
+                &missing
+            )
+            .is_ok()
+        );
         fs::write(&missing, "").unwrap();
         assert!(require_settings(&args(&["D:/in"]), &missing).is_ok());
 

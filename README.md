@@ -8,7 +8,8 @@ Windows, Linux, QNAP and Docker.
 - Format binding coverage: [docs/FORMAT-BINDINGS.md](docs/FORMAT-BINDINGS.md)
 - Docker / QNAP: [docs/DOCKER-QNAP.md](docs/DOCKER-QNAP.md)
 
-Status: early development. Series episodes and movies are recognized from file names and looked up on
+Status: early development. Music is named from the files' own tags (ID3, Vorbis comments, MP4 …).
+Series episodes and movies are recognized from file names and looked up on
 [TMDb](https://www.themoviedb.org) (free API key required, see *Settings*); media info is read with
 `ffprobe` (FFmpeg must be installed).
 
@@ -60,12 +61,12 @@ window keeps mediasort running in the tray. The watcher starts by itself when `w
   .\target\release\mediasort.exe shell install
   ```
 
-  Right-click a folder, the background of a folder or a video file → *mediasort* (on Windows 11 under
+  Right-click a folder, the background of a folder, a video or an audio file → *mediasort* (on Windows 11 under
   *Show more options*):
 
   | Entry | What it does |
   |---|---|
-  | Sort as series / movie / automatically | Console window: shows the plan, asks `Move N file(s)? [y/N]`, moves on `y` (`rename --as … --action move --confirm --pause`) |
+  | Sort as series / movie / music / automatically | Console window: shows the plan, asks `Move N file(s)? [y/N]`, moves on `y` (`rename --as … --action move --confirm --pause`). Video files offer series/movie, audio files music |
   | Open in mediasort | Window with the folder on the Rename tab and the preview loaded |
   | Add to watcher | Adds the folder to `watch.folders` and starts the watcher; a running watcher picks up new folders at its next check |
 
@@ -73,7 +74,6 @@ window keeps mediasort running in the tray. The watcher starts by itself when `w
   them. Run `shell install` again after moving the exe files. A custom `--config FILE` is passed on to
   the menu entries.
 
-Music has no menu entry yet (music support comes later).
 
 ## Try a format
 
@@ -129,6 +129,21 @@ your shell history). Without a key `rename` works offline: episode titles and tr
 Change other values with `config set`, e.g. `config set general.localize de,fr`.
 For long formats edit the file directly (use single-quoted TOML strings `'...'` so backslashes stay as they are).
 
+## Music
+
+Audio files (`mp3 flac m4a aac ogg oga opus wav aif aiff ape mpc wv`) are named from their own tags –
+no file name parsing, no online lookup (yet). Files without artist and title tags are skipped.
+Format `formats.music` (Formats tab, or `--music-format EXPR` / `--music-format-file FILE`), default:
+
+```
+{n}/{album}{" ("+y+")"}/{pi.pad(2)+" - "}{t}
+```
+
+→ `Queen/A Night at the Opera (1975)/11 - Bohemian Rhapsody.flac`. Bindings: `n` (album artist, else
+artist), `artist`, `albumArtist`, `album`, `t`, `pi` (track), `pn` (track count), `medium` (disc),
+`mediumCount`, `y`, `genre`, plus the media bindings from ffprobe (`ac`, `channels`, …) and the file
+bindings. Empty folder parts (no album tag) are left out. `rename --as music` sorts only music.
+
 ## Rename files
 
 Test mode is the default – it only shows what would happen:
@@ -145,7 +160,7 @@ Names without either (`holiday.mp4`) are skipped. Without `-f`/`-F` resp. `-m`/`
 settings are used. Movie bindings: `n y ny id tmdbid imdbid collection localize.<lang>.n` plus all
 media and file bindings (`vf hdr ac audioLanguages pi lang` …).
 Options: `--explain` (list empty blocks), `--no-media-info`, `--ffprobe PATH`, `--offline` (no TMDb).
-`--as series|movie` only sorts that kind (default `auto`). `--confirm` shows the plan and asks before
+`--as series|movie|music` only sorts that kind (default `auto`). `--confirm` shows the plan and asks before
 moving; `--pause` waits for Enter at the end (used by the Explorer menu).
 Existing target files are never overwritten.
 

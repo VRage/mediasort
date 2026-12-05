@@ -2,7 +2,7 @@
 
 use mediasort_domain::{
     AudioCodec, AudioStream, Episode, ExternalIds, HdrFormat, Language, MediaInfo, Movie,
-    SeriesInfo, VideoStream,
+    SeriesInfo, Track, VideoStream,
 };
 
 use crate::bindings::FileContext;
@@ -93,9 +93,49 @@ pub fn sample_movie(options: SampleOptions) -> (Movie, MediaInfo, FileContext) {
     (movie, media, file(options, "mkv"))
 }
 
+/// Queen – Bohemian Rhapsody (A Night at the Opera, 1975), track 11 of 12, FLAC.
+/// `part` becomes the disc number; there are no audio languages for music.
+pub fn sample_track(options: SampleOptions) -> (Track, MediaInfo, FileContext) {
+    let track = Track {
+        artist: Some("Queen".into()),
+        album_artist: Some("Queen".into()),
+        album: Some("A Night at the Opera".into()),
+        title: Some("Bohemian Rhapsody".into()),
+        track: Some(11),
+        track_total: Some(12),
+        disc: options.part,
+        disc_total: options.part.map(|p| p.max(2)),
+        year: Some(1975),
+        genre: Some("Rock".into()),
+    };
+    let media = MediaInfo {
+        audio: vec![AudioStream::new(AudioCodec::Flac).with_channels(2)],
+        ..Default::default()
+    };
+    let file = FileContext {
+        extension: Some("flac".into()),
+        ..Default::default()
+    };
+    (track, media, file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_track_uses_part_as_disc() {
+        let (t, m, f) = sample_track(SampleOptions::default());
+        assert!(t.is_identified());
+        assert_eq!((t.track, t.disc), (Some(11), None));
+        assert_eq!(m.audio.len(), 1);
+        assert_eq!(f.extension.as_deref(), Some("flac"));
+        let (t, _, _) = sample_track(SampleOptions {
+            part: Some(2),
+            ..Default::default()
+        });
+        assert_eq!((t.disc, t.disc_total), (Some(2), Some(2)));
+    }
 
     #[test]
     fn samples_follow_options() {

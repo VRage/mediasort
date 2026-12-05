@@ -5,9 +5,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use mediasort_domain::{MediaInfo, ReleaseInfo};
+use mediasort_domain::{MediaInfo, ReleaseInfo, Track};
 
-use crate::ports::{Clock, FileStat, FileSystem, MediaInspector, PortError, ReleaseParser};
+use crate::ports::{
+    Clock, FileStat, FileSystem, MediaInspector, PortError, ReleaseParser, TagReader,
+};
 
 /// A file system that lives in memory. Folders exist implicitly through their files.
 #[derive(Debug, Default)]
@@ -165,6 +167,29 @@ impl MediaInspector for StubInspector {
             .get(path)
             .cloned()
             .ok_or_else(|| PortError(format!("cannot read {}", path.display())))
+    }
+}
+
+/// Returns prepared tags per path; paths in `broken` fail, unknown paths have no tags.
+#[derive(Debug, Default)]
+pub struct StubTagReader {
+    pub tags: HashMap<PathBuf, Track>,
+    pub broken: Vec<PathBuf>,
+}
+
+impl StubTagReader {
+    pub fn with(mut self, path: &str, track: Track) -> Self {
+        self.tags.insert(PathBuf::from(path), track);
+        self
+    }
+}
+
+impl TagReader for StubTagReader {
+    fn read_tags(&self, path: &Path) -> Result<Option<Track>, PortError> {
+        if self.broken.iter().any(|b| b == path) {
+            return Err(PortError("not an audio file".into()));
+        }
+        Ok(self.tags.get(path).cloned())
     }
 }
 

@@ -10,11 +10,16 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "mov", "wmv", "ts", "m2ts", "webm", "mpg", "mpeg",
 ];
 const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "sub", "idx", "vtt"];
+/// Audio files whose tags can be read (no WMA).
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "aif", "aiff", "ape", "mpc", "wv",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
     Video,
     Subtitle,
+    Audio,
 }
 
 /// Lower-case extension without dot.
@@ -28,6 +33,8 @@ pub fn media_kind(path: &Path) -> Option<MediaKind> {
         Some(MediaKind::Video)
     } else if SUBTITLE_EXTENSIONS.contains(&ext.as_str()) {
         Some(MediaKind::Subtitle)
+    } else if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
+        Some(MediaKind::Audio)
     } else {
         None
     }
@@ -73,6 +80,12 @@ mod tests {
     fn classifies_by_extension() {
         assert_eq!(media_kind(Path::new("a/b.MKV")), Some(MediaKind::Video));
         assert_eq!(media_kind(Path::new("b.srt")), Some(MediaKind::Subtitle));
+        assert_eq!(
+            media_kind(Path::new("01 Song.FLAC")),
+            Some(MediaKind::Audio)
+        );
+        assert_eq!(media_kind(Path::new("a.mp3")), Some(MediaKind::Audio));
+        assert_eq!(media_kind(Path::new("b.wma")), None, "no tag support");
         assert_eq!(media_kind(Path::new("b.nfo")), None);
         assert_eq!(media_kind(Path::new("noext")), None);
         assert_eq!(extension(Path::new("x.MkV")).unwrap(), "mkv");

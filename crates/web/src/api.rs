@@ -10,9 +10,9 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mediasort_application::media_files::media_kind;
-use mediasort_application::preview::{check_format, preview_episode, preview_movie};
+use mediasort_application::preview::{check_format, preview_episode, preview_movie, preview_track};
 use mediasort_application::rename::{ExecResult, PlanOutcome, RenameAction};
-use mediasort_application::samples::{SampleOptions, sample_episode, sample_movie};
+use mediasort_application::samples::{SampleOptions, sample_episode, sample_movie, sample_track};
 use mediasort_bootstrap::{Kind, Overrides, compose, online};
 use mediasort_domain::Language;
 use mediasort_format::{ParseError, RenderOptions, Rendered};
@@ -88,6 +88,7 @@ pub struct SettingsView {
     localize: Vec<String>,
     series_format: String,
     movie_format: String,
+    music_format: String,
     /// Masked (`****1234`); the key itself never leaves the server.
     tmdb_key: String,
     has_tmdb_key: bool,
@@ -108,6 +109,7 @@ fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
         localize: s.general.localize.clone(),
         series_format: s.formats.series.clone(),
         movie_format: s.formats.movie.clone(),
+        music_format: s.formats.music.clone(),
         tmdb_key: s.masked().tmdb.api_key,
         has_tmdb_key: s.has_tmdb_key(),
         ffprobe: s.ffprobe.path.clone(),
@@ -177,7 +179,7 @@ pub async fn check(Json(req): Json<FormatRequest>) -> Json<CheckView> {
 #[derive(Deserialize)]
 pub struct PreviewRequest {
     format: String,
-    /// "episode" or "movie"
+    /// "episode", "movie" or "music"
     kind: String,
     #[serde(default)]
     german_audio: bool,
@@ -236,11 +238,20 @@ pub async fn preview(Json(req): Json<PreviewRequest>) -> ApiResult<PreviewView> 
             let (mv, m, f) = sample_movie(options);
             preview_movie(&req.format, mv, Some(m), f, &render)
         }
+        "music" => {
+            let (t, m, f) = sample_track(options);
+            preview_track(&req.format, t, Some(m), f, &render)
+        }
         other => {
             return Err(ApiError::bad_request(format!(
-                "unknown kind '{other}' (episode or movie)"
+                "unknown kind '{other}' (episode, movie or music)"
             )));
         }
+    };
+    let extension = match (req.kind.as_str(), subtitle.is_some()) {
+        ("music", _) => "flac",
+        (_, true) => "srt",
+        _ => "mkv",
     };
     Ok(Json(match rendered {
         Ok(r) => PreviewView {
@@ -250,7 +261,7 @@ pub async fn preview(Json(req): Json<PreviewRequest>) -> ApiResult<PreviewView> 
             },
             path: Some(match &r.path {
                 p if p.is_empty() => String::new(),
-                p => format!("{p}.{}", if subtitle.is_some() { "srt" } else { "mkv" }),
+                p => format!("{p}.{extension}"),
             }),
             empty_blocks: blocks(&r),
         },

@@ -1,9 +1,9 @@
 //! Use cases that only render names – nothing on disk is touched.
 
-use mediasort_domain::{Episode, MediaInfo, Movie};
+use mediasort_domain::{Episode, MediaInfo, Movie, Track};
 use mediasort_format::{Format, MethodRegistry, ParseError, RenderOptions, Rendered};
 
-use crate::bindings::{FileContext, episode_bindings, movie_bindings};
+use crate::bindings::{FileContext, episode_bindings, movie_bindings, music_bindings};
 
 /// Renders `format` for an episode and reports blocks that stayed empty.
 pub fn preview_episode(
@@ -34,6 +34,22 @@ pub fn preview_movie(
     ))
 }
 
+/// Renders `format` for an audio track and reports blocks that stayed empty.
+pub fn preview_track(
+    format: &str,
+    track: Track,
+    media: Option<MediaInfo>,
+    file: FileContext,
+    options: &RenderOptions,
+) -> Result<Rendered, ParseError> {
+    let format = Format::parse(format)?;
+    Ok(format.render_with(
+        &music_bindings(track, media, file),
+        MethodRegistry::shared(),
+        options,
+    ))
+}
+
 /// Validates the syntax of a format.
 pub fn check_format(format: &str) -> Result<(), ParseError> {
     Format::parse(format).map(|_| ())
@@ -48,6 +64,27 @@ mod tests {
 
     fn episode() -> Episode {
         Episode::new(SeriesInfo::new("Firefly").with_year(2002), 1, 2).with_title("The Train Job")
+    }
+
+    #[test]
+    fn preview_renders_sample_track() {
+        use crate::samples::{SampleOptions, sample_track};
+        let (track, media, file) = sample_track(SampleOptions::default());
+        let out = preview_track(
+            "{n}/{album} ({y})/{pi.pad(2)} - {t}{' ['+ac+']'}",
+            track,
+            Some(media),
+            file,
+            &SLASH,
+        )
+        .unwrap();
+        assert_eq!(
+            out.path,
+            "Queen/A Night at the Opera (1975)/11 - Bohemian Rhapsody [FLAC]"
+        );
+        assert!(
+            preview_track("{n", Track::default(), None, FileContext::default(), &SLASH).is_err()
+        );
     }
 
     #[test]
