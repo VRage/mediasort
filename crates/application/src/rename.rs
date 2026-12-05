@@ -53,6 +53,8 @@ pub enum SkipReason {
     NoTags,
     /// The tags of an audio file could not be read.
     TagsUnreadable(String),
+    /// An other file (cover, nfo …) in a folder without renamed media files.
+    NoMediaInFolder,
     NoMatch,
     LookupFailed(String),
     EmptyName,
@@ -73,6 +75,7 @@ impl fmt::Display for SkipReason {
             SkipReason::OtherKind(kind) => write!(f, "{kind} (not sorted this time)"),
             SkipReason::NoTags => f.write_str("no music tags (artist and title) found"),
             SkipReason::TagsUnreadable(e) => write!(f, "cannot read the music tags: {e}"),
+            SkipReason::NoMediaInFolder => f.write_str("no media file of this folder is renamed"),
             SkipReason::NoMatch => f.write_str("no match found in the database"),
             SkipReason::LookupFailed(e) => write!(f, "lookup failed: {e}"),
             SkipReason::EmptyName => f.write_str("format produced an empty name"),
@@ -128,6 +131,8 @@ pub struct PlanItem {
     pub source: PathBuf,
     pub outcome: PlanOutcome,
     pub warnings: Vec<String>,
+    /// An other file (cover, nfo …) that only follows the media files of its folder.
+    pub extra: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -233,7 +238,78 @@ impl RenameService {
             source: path.to_path_buf(),
             outcome,
             warnings,
+            extra: false,
         }
+    }
+
+    /// Files in the input folders that are no media files (cover.jpg, .nfo, .cue …),
+    /// without system files like `Thumbs.db`.
+    pub fn collect_extras(&self, inputs: &[PathBuf]) -> Vec<PathBuf> {
+        let mut files = BTreeSet::new();
+        for input in inputs.iter().filter(|i| self.fs.is_dir(i)) {
+            files.extend(self.fs.list_files(input, true).unwrap_or_default());
+        }
+        files
+            .into_iter()
+            .filter(|f| media_kind(f).is_none() && !is_system_file(f))
+            .collect()
+    }
+
+    /// Other files keep their name and go to the folder most media files of their folder go to.
+    /// They are planned separately, so a front end can show them and let the user opt in.
+    pub fn plan_extras(&self, inputs: &[PathBuf], media: &[PlanItem]) -> Vec<PlanItem> {
+        // Source folder → target folder → number of media files going there.
+        let mut votes: HashMap<PathBuf, HashMap<PathBuf, usize>> = HashMap::new();
+        let mut taken = BTreeSet::new();
+        for item in media {
+            if let (Some(dir), PlanOutcome::Rename { target, .. }) =
+                (item.source.parent(), &item.outcome)
+            {
+                taken.insert(target.clone());
+                if let Some(target_dir) = target.parent() {
+                    *votes
+                        .entry(dir.to_path_buf())
+                        .or_default()
+                        .entry(target_dir.to_path_buf())
+                        .or_default() += 1;
+                }
+            }
+        }
+        let destination = |dir: &Path| {
+            votes.get(dir).and_then(|targets| {
+                targets
+                    .iter()
+                    .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                    .map(|(target, _)| target.clone())
+            })
+        };
+        self.collect_extras(inputs)
+            .into_iter()
+            .map(|source| {
+                let outcome = match (source.parent().and_then(destination), source.file_name()) {
+                    (Some(dir), Some(name)) => {
+                        let target = dir.join(name);
+                        if target == source {
+                            PlanOutcome::Skip(SkipReason::AlreadyNamed)
+                        } else if !taken.insert(target.clone()) {
+                            PlanOutcome::Skip(SkipReason::DuplicateTarget(target))
+                        } else {
+                            PlanOutcome::Rename {
+                                target,
+                                failures: vec![],
+                            }
+                        }
+                    }
+                    _ => PlanOutcome::Skip(SkipReason::NoMediaInFolder),
+                };
+                PlanItem {
+                    source,
+                    outcome,
+                    warnings: vec![],
+                    extra: true,
+                }
+            })
+            .collect()
     }
 
     fn plan_outcome(
@@ -406,6 +482,15 @@ impl RenameService {
 }
 
 /// The first file wins a target; later files with the same target are skipped.
+/// Files the operating system creates by itself; they are never moved.
+fn is_system_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    name.starts_with('.') || matches!(name.as_str(), "thumbs.db" | "desktop.ini")
+}
+
 fn mark_duplicates(items: &mut [PlanItem]) {
     let mut seen: HashMap<PathBuf, ()> = HashMap::new();
     for item in items.iter_mut() {
@@ -509,6 +594,92 @@ mod tests {
         format("/tv/{n}").with_music(Some(
             Format::parse("/music/{n}/{album} ({y})/{pi.pad(2)} - {t}").unwrap(),
         ))
+    }
+
+    #[test]
+    fn extras_follow_the_media_of_their_folder() {
+        let files = [
+            "/in/Album/track11.MP3",
+            "/in/Album/cover.jpg",
+            "/in/Album/Thumbs.db",
+            "/in/Album/.hidden",
+            "/in/Empty/readme.txt",
+            "/in/Album/sub/booklet.pdf",
+        ];
+        let reader = StubTagReader::default().with("/in/Album/track11.MP3", queen());
+        let s = service(fs(&files)).with_tag_reader(Arc::new(reader));
+        let inputs = [PathBuf::from("/in")];
+        let media = s.plan(&inputs, &music_format(), &SLASH);
+        assert_eq!(media.len(), 1);
+        assert!(!media[0].extra);
+        assert_eq!(
+            s.collect_extras(&inputs),
+            vec![
+                PathBuf::from("/in/Album/cover.jpg"),
+                PathBuf::from("/in/Album/sub/booklet.pdf"),
+                PathBuf::from("/in/Empty/readme.txt"),
+            ]
+        );
+        let extras = s.plan_extras(&inputs, &media);
+        assert!(extras.iter().all(|e| e.extra));
+        assert_eq!(
+            extras[0].outcome,
+            PlanOutcome::Rename {
+                target: PathBuf::from("/music/Queen/A Night at the Opera (1975)/cover.jpg"),
+                failures: vec![]
+            }
+        );
+        assert_eq!(
+            extras[1].outcome,
+            PlanOutcome::Skip(SkipReason::NoMediaInFolder),
+            "a subfolder without media stays"
+        );
+        assert_eq!(
+            extras[2].outcome,
+            PlanOutcome::Skip(SkipReason::NoMediaInFolder)
+        );
+        assert!(
+            s.collect_extras(&[PathBuf::from("/in/Album/track11.MP3")])
+                .is_empty(),
+            "a single file has no extras"
+        );
+    }
+
+    #[test]
+    fn extras_go_where_most_media_go_and_never_collide() {
+        let files = ["/in/a.mp3", "/in/b.mp3", "/in/c.mp3", "/in/cover.jpg"];
+        let track = |album: &str, title: &str| Track {
+            album: Some(album.into()),
+            title: Some(title.into()),
+            ..queen()
+        };
+        let reader = StubTagReader::default()
+            .with("/in/a.mp3", track("One", "A"))
+            .with("/in/b.mp3", track("Two", "B"))
+            .with("/in/c.mp3", track("Two", "C"));
+        let s = service(fs(&files)).with_tag_reader(Arc::new(reader));
+        let format =
+            format("/tv/{n}").with_music(Some(Format::parse("/music/{album}/{t}").unwrap()));
+        let inputs = [PathBuf::from("/in")];
+        let media = s.plan(&inputs, &format, &SLASH);
+        let extras = s.plan_extras(&inputs, &media);
+        let cover = extras
+            .iter()
+            .find(|e| e.source.ends_with("cover.jpg"))
+            .unwrap();
+        assert_eq!(
+            cover.outcome,
+            PlanOutcome::Rename {
+                target: PathBuf::from("/music/Two/cover.jpg"),
+                failures: vec![]
+            }
+        );
+        let again = s.plan_extras(&[PathBuf::from("/in"), PathBuf::from("/in")], &media);
+        assert_eq!(again.len(), extras.len(), "inputs are de-duplicated");
+        assert_eq!(
+            SkipReason::NoMediaInFolder.to_string(),
+            "no media file of this folder is renamed"
+        );
     }
 
     #[test]

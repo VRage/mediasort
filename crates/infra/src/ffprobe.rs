@@ -30,7 +30,17 @@ pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &Path, args: &[OsString]) -> io::Result<CommandOutput> {
-        let output = Command::new(program).args(args).output()?;
+        let mut command = Command::new(program);
+        command.args(args);
+        // Without this, every ffprobe run from the desktop app (no console of its own) flashes
+        // up a console window.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = command.output()?;
         Ok(CommandOutput {
             success: output.status.success(),
             stdout: output.stdout,

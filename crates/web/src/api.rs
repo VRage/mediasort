@@ -298,6 +298,8 @@ pub struct ItemView {
     reason: Option<String>,
     warnings: Vec<String>,
     empty_blocks: Vec<BlockView>,
+    /// Other file (cover, nfo …): only moved when the apply request includes extras.
+    extra: bool,
 }
 
 #[derive(Serialize)]
@@ -341,8 +343,13 @@ pub async fn plan(
     };
     let setup = compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let note = setup.note;
-    let items =
-        blocking(move || setup.service.plan(&inputs, &setup.formats, &setup.options)).await?;
+    let items = blocking(move || {
+        let mut items = setup.service.plan(&inputs, &setup.formats, &setup.options);
+        let extras = setup.service.plan_extras(&inputs, &items);
+        items.extend(extras);
+        items
+    })
+    .await?;
     let views = items
         .iter()
         .map(|item| {
@@ -368,6 +375,7 @@ pub async fn plan(
                 reason,
                 warnings: item.warnings.clone(),
                 empty_blocks,
+                extra: item.extra,
             }
         })
         .collect();
@@ -384,6 +392,9 @@ pub async fn plan(
 pub struct ApplyRequest {
     id: u64,
     action: String,
+    /// Also move the other files (cover, nfo …), unchanged, with the media files.
+    #[serde(default)]
+    include_extras: bool,
 }
 
 #[derive(Serialize)]
@@ -409,6 +420,10 @@ pub async fn apply(
         .ok_or_else(|| {
             ApiError::bad_request("this preview is no longer available, create a new one")
         })?;
+    let items: Vec<_> = items
+        .into_iter()
+        .filter(|item| req.include_extras || !item.extra)
+        .collect();
     let settings = load_settings(&state)?;
     let overrides = Overrides {
         offline: true,

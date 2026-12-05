@@ -493,6 +493,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn extras_are_shown_and_moved_only_on_request() {
+        let f = fixture();
+        let input = f.dir.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        fs::write(input.join("Dark.S01E02.mkv"), b"x").unwrap();
+        fs::write(input.join("Dark.nfo"), b"x").unwrap();
+        let lib = f.dir.path().join("lib");
+        let format = format!(
+            "{}/{{n}}/{{n}} {{s00e00}}",
+            lib.display().to_string().replace('\\', "/")
+        );
+        let plan = |f: &Fixture| {
+            let req = json!({ "inputs": [input.display().to_string()], "series_format": format, "offline": true });
+            let app = f.app.clone();
+            async move { call(&app, Method::POST, "/api/plan", Some(req)).await.1 }
+        };
+
+        let p = plan(&f).await;
+        let items = p["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{p}");
+        assert_eq!(items[0]["extra"], false);
+        assert_eq!(items[1]["extra"], true);
+        assert!(items[1]["target"].as_str().unwrap().ends_with("Dark.nfo"));
+        let (_, results) = call(
+            &f.app,
+            Method::POST,
+            "/api/apply",
+            Some(json!({ "id": p["id"], "action": "copy" })),
+        )
+        .await;
+        assert_eq!(
+            results.as_array().unwrap().len(),
+            1,
+            "extras left out: {results}"
+        );
+        assert!(!lib.join("Dark").join("Dark.nfo").exists());
+
+        let p = plan(&f).await;
+        let (_, results) = call(
+            &f.app,
+            Method::POST,
+            "/api/apply",
+            Some(json!({ "id": p["id"], "action": "copy", "include_extras": true })),
+        )
+        .await;
+        assert_eq!(results.as_array().unwrap().len(), 2, "{results}");
+        assert!(lib.join("Dark").join("Dark.nfo").exists());
+    }
+
+    #[tokio::test]
     async fn plan_errors() {
         let f = fixture();
         assert_eq!(

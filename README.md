@@ -31,7 +31,10 @@ Then open <http://127.0.0.1:8080>. Tabs:
 
 - **Watcher**: start/stop the folder watcher, live activity log
 - **Rename**: one or more folders/files (type, browse or drop them), choose automatic / series /
-  movie, preview the new names, then move/copy/hard-link
+  movie, preview the new names, then move/copy/hard-link. The preview is grouped by source folder
+  (collapsible, target folder in the group header, path parts colored by depth). Other files in the
+  folders (cover.jpg, .nfo, .cue …) are listed too but stay unless you click *Include other files*:
+  then they move unchanged into the folder most media files of their folder go to
 - **Formats**: edit the series and movie format with syntax check and live preview on sample
   files (German/English audio, part, subtitle), click bindings to insert them
 - **Settings**: language, translations, TMDb key, ffprobe, watcher folders/timing, UI password

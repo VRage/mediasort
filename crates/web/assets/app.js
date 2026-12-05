@@ -194,42 +194,121 @@ const Rename = {
     finally { btn.disabled = false; btn.textContent = "Preview"; }
   },
 
+  /** Splits a path into tokens: segments and separators (`\\NAS\a/b` → ["", "\\", "NAS", "\", "a", "/", "b"]). */
+  tokens(path) {
+    return path.split(/([\\/]+)/);
+  },
+
+  /** Colored path: one color per folder depth (like FileBot); the file name stays plain. */
+  colored(tokens, depth0, plainLast) {
+    let depth = depth0;
+    return tokens.map((t, i) => {
+      if (t === "" ) return null;
+      if (/^[\\/]+$/.test(t)) return h("span", { class: "sep" }, t);
+      if (plainLast && i === tokens.length - 1) return h("span", { class: "file" }, t);
+      return h("span", { class: `seg seg-${depth++ % 6}` }, t);
+    });
+  },
+
+  /** Longest common folder (token prefix ending after a separator) of the given paths. */
+  commonDir(paths) {
+    if (!paths.length) return [];
+    const lists = paths.map(p => this.tokens(p).slice(0, -1));
+    let n = Math.min(...lists.map(l => l.length));
+    for (let i = 0; i < n; i++) {
+      if (lists.some(l => l[i].toLowerCase() !== lists[0][i].toLowerCase())) { n = i; break; }
+    }
+    while (n > 0 && !/^[\\/]+$/.test(lists[0][n - 1])) n--;
+    return lists[0].slice(0, n);
+  },
+
   render(plan) {
-    const renames = plan.items.filter(i => i.status === "rename").length;
+    this.items = plan.items;
+    const media = plan.items.filter(i => !i.extra);
+    const extras = plan.items.filter(i => i.extra);
+    const renames = media.filter(i => i.status === "rename").length;
+    const movable = extras.filter(i => i.status === "rename").length;
     $("#rename-result").classList.remove("hidden");
-    $("#rename-summary").textContent = plan.items.length
-      ? `${renames} to rename, ${plan.items.length - renames} skipped`
+    $("#rename-summary").textContent = media.length
+      ? `${renames} to rename, ${media.length - renames} skipped` + (extras.length ? ` · ${extras.length} other file(s)` : "")
       : "No media files found";
     $("#rename-apply").disabled = renames === 0;
     const note = $("#rename-note");
     note.textContent = plan.note || "";
     note.classList.toggle("hidden", !plan.note);
-    $("#rename-rows").replaceChildren(...plan.items.map(item => {
-      const [dir, name] = splitPath(item.source);
-      const target = item.status === "rename"
-        ? [h("span", { class: "status" }), item.target]
-        : [h("span", { class: "status skipped" }, "skip"), item.reason];
-      return h("tr", { class: item.status === "skip" ? "skip" : "", "data-source": item.source },
-        h("td", {}, h("span", { class: "dir" }, dir), name),
-        h("td", {}, ...target,
-          ...item.warnings.map(w => h("span", { class: "warn" }, "⚠ " + w)),
-          item.empty_blocks.length ? h("details", {},
-            h("summary", {}, `${item.empty_blocks.length} empty block(s)`),
-            ...item.empty_blocks.map(b => h("div", {}, h("code", {}, b.block), " – ", b.error))) : null));
-    }));
+    const extrasBtn = $("#rename-extras");
+    extrasBtn.classList.toggle("hidden", movable === 0);
+    extrasBtn.dataset.count = movable;
+    this.setIncludeExtras(false);
+
+    // Group by source folder, in plan order.
+    const groups = new Map();
+    for (const item of plan.items) {
+      const [dir] = splitPath(item.source);
+      if (!groups.has(dir)) groups.set(dir, []);
+      groups.get(dir).push(item);
+    }
+    const sections = [];
+    for (const [dir, items] of groups) {
+      const targets = items.filter(i => i.status === "rename" && !i.extra).map(i => i.target);
+      const allTargets = items.filter(i => i.status === "rename").map(i => i.target);
+      const base = this.commonDir(targets.length ? targets : allTargets);
+      const baseText = base.join("");
+      const baseDepth = base.filter(t => t && !/^[\\/]+$/.test(t)).length;
+      const files = items.filter(i => !i.extra).length;
+      const summary = h("summary", {},
+        ...this.colored(this.tokens(dir.replace(/[\\/]+$/, "")), 0, false),
+        h("span", { class: "count" }, `${files} file(s)` + (items.length > files ? `, ${items.length - files} other` : "")),
+        baseText ? h("span", { class: "to" }, ...this.colored(this.tokens(baseText.replace(/[\\/]+$/, "")), 0, false)) : null);
+      const rows = items.map(item => {
+        const [, name] = splitPath(item.source);
+        let target;
+        if (item.status === "rename") {
+          const rest = item.target.toLowerCase().startsWith(baseText.toLowerCase())
+            ? item.target.slice(baseText.length) : item.target;
+          const shown = this.colored(this.tokens(rest), rest === item.target ? 0 : baseDepth, true);
+          target = [h("span", { class: "status" }), h("span", { class: "target" }, ...shown)];
+          if (item.extra) target.push(h("span", { class: "excluded-note muted" }, "stays (not included)"));
+        } else {
+          target = [h("span", { class: "status skipped" }, "skip"), item.reason];
+        }
+        const cls = [item.status === "skip" ? "skip" : "", item.extra ? "extra excluded" : ""].join(" ").trim();
+        return h("tr", { class: cls, "data-source": item.source },
+          h("td", {}, name),
+          h("td", {}, ...target,
+            ...item.warnings.map(w => h("span", { class: "warn" }, "⚠ " + w)),
+            item.empty_blocks.length ? h("details", {},
+              h("summary", {}, `${item.empty_blocks.length} empty block(s)`),
+              ...item.empty_blocks.map(b => h("div", {}, h("code", {}, b.block), " – ", b.error))) : null));
+      });
+      sections.push(h("details", { class: "group", open: "" }, summary,
+        h("table", { class: "plan" }, h("tbody", {}, ...rows))));
+    }
+    $("#rename-groups").replaceChildren(...sections);
+  },
+
+  setIncludeExtras(on) {
+    this.includeExtras = on;
+    const btn = $("#rename-extras");
+    btn.classList.toggle("active", on);
+    btn.textContent = on
+      ? `✓ Other files included (${btn.dataset.count || 0})`
+      : `Include other files (${btn.dataset.count || 0})`;
+    $$("#rename-groups tr.extra").forEach(tr => tr.classList.toggle("excluded", !on));
   },
 
   async apply() {
     const action = $("#rename-action").value;
-    const count = $$("#rename-rows tr:not(.skip)").length;
+    const count = (this.items || []).filter(i => i.status === "rename" && (!i.extra || this.includeExtras)).length;
     if (!confirm(`${action[0].toUpperCase() + action.slice(1)} ${count} file(s)? Existing files are never overwritten.`)) return;
     const btn = $("#rename-apply");
     btn.disabled = true;
+    $("#rename-extras").disabled = true;
     try {
-      const results = await api("POST", "/api/apply", { id: this.planId, action });
-      const rows = $$("#rename-rows tr");
-      results.forEach((r, i) => {
-        const status = rows[i] && rows[i].querySelector(".status");
+      const results = await api("POST", "/api/apply", { id: this.planId, action, include_extras: !!this.includeExtras });
+      const rows = new Map($$("#rename-groups tr").map(tr => [tr.dataset.source, tr]));
+      results.forEach(r => {
+        const status = rows.get(r.source) && rows.get(r.source).querySelector(".status");
         if (!status) return;
         status.textContent = r.status === "done" ? "✓ done" : r.status;
         status.className = `status ${r.status}`;
@@ -240,12 +319,14 @@ const Rename = {
       $("#rename-summary").textContent = `${done} renamed` + (failed ? `, ${failed} failed` : "");
       notify(`${done} file(s) renamed.`, failed ? "error" : "ok");
     } catch (e) { notify(e.message); btn.disabled = false; }
+    finally { $("#rename-extras").disabled = false; }
   },
 };
 $("#rename-preview").addEventListener("click", () => Rename.preview());
 $("#rename-input").addEventListener("keydown", e => { if (e.key === "Enter" && e.ctrlKey) Rename.preview(); });
 $("#rename-clear").addEventListener("click", () => { Rename.add([], true); $("#rename-result").classList.add("hidden"); });
 $("#rename-apply").addEventListener("click", () => Rename.apply());
+$("#rename-extras").addEventListener("click", () => Rename.setIncludeExtras(!Rename.includeExtras));
 $("#rename-browse").addEventListener("click", async () => {
   const last = Rename.paths().slice(-1)[0] || "";
   const picked = await Browser.open(last);

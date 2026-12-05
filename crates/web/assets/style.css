@@ -154,6 +154,34 @@ table.plan { width: 100%; border-collapse: collapse; }
 .plan .warn { display: block; color: var(--warn); font-size: 12px; }
 .plan details { font-size: 12px; color: var(--muted); margin-top: 3px; }
 
+/* Rename preview: one collapsible group per source folder */
+.groups { display: flex; flex-direction: column; gap: 10px; }
+.group { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.group > summary {
+  list-style: none; cursor: pointer; padding: 8px 12px; background: var(--code-bg);
+  font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; word-break: break-all;
+}
+.group > summary::-webkit-details-marker { display: none; }
+.group > summary::before { content: "▸"; display: inline-block; width: 1.1em; color: var(--muted); transition: transform .15s; }
+.group[open] > summary::before { transform: rotate(90deg); }
+.group .count { color: var(--muted); font-family: inherit; margin-left: 6px; }
+.group .to { display: block; margin: 3px 0 0 1.1em; }
+.group .to::before { content: "→ "; color: var(--muted); }
+.group table.plan td { font-size: 13px; }
+.group table.plan tr:last-child td { border-bottom: 0; }
+.plan tr.extra td:first-child { font-style: italic; }
+.plan tr.extra.excluded td { color: var(--muted); }
+.plan tr.extra.excluded .target { display: none; }
+.plan tr.extra:not(.excluded) .excluded-note { display: none; }
+.seg { font-weight: 500; }
+.seg-0 { color: #d64545; } .seg-1 { color: #b7791f; } .seg-2 { color: #1f9d55; }
+.seg-3 { color: #2f6fde; } .seg-4 { color: #8e44ad; } .seg-5 { color: #0e8a8a; }
+@media (prefers-color-scheme: dark) {
+  .seg-0 { color: #f07070; } .seg-1 { color: #e0a84a; } .seg-2 { color: #3cc47c; }
+  .seg-3 { color: #6f9cf5; } .seg-4 { color: #b57ad6; } .seg-5 { color: #3cc0c0; }
+}
+#rename-extras.active { border-color: var(--accent); color: var(--accent); }
+
 /* formats */
 .format-card textarea { font-size: 13px; line-height: 1.5; }
 .check { font-size: 12.5px; }
