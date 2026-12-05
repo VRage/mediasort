@@ -19,6 +19,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
+use mediasort_application::history::HistoryService;
 use mediasort_application::rename::PlanItem;
 
 pub use watcher::{LogEntry, Watcher, WatcherStatus};
@@ -79,6 +80,7 @@ pub type Opener = Arc<dyn Fn(OpenRequest) + Send + Sync>;
 pub struct AppState {
     pub config_path: PathBuf,
     pub watcher: Watcher,
+    pub history: Arc<HistoryService>,
     plans: Mutex<HashMap<u64, Vec<PlanItem>>>,
     next_plan: AtomicU64,
     /// Running and recently finished apply runs (see `api::apply_start`).
@@ -90,6 +92,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(config_path: PathBuf) -> Arc<Self> {
         Arc::new(Self {
+            history: Arc::new(mediasort_bootstrap::history(&config_path)),
             config_path,
             watcher: Watcher::default(),
             plans: Mutex::new(HashMap::new()),
@@ -167,6 +170,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/apply", post(api::apply))
         .route("/api/apply/start", post(api::apply_start))
         .route("/api/apply/{job}", get(api::apply_progress))
+        .route("/api/history", get(api::history_list))
+        .route("/api/history/{id}/undo", post(api::history_undo))
         .route(
             "/api/postprocess",
             get(api::get_postprocess).put(api::put_postprocess),
@@ -680,6 +685,31 @@ mod tests {
         assert_eq!(row["total"], 300_000);
         assert_eq!(row["done"], 300_000);
         assert!(lib.join("Dark").join("Dark S01E02.mkv").exists());
+
+        let history_id = view["history"].as_u64().expect("recorded");
+        let (_, runs) = call(&f.app, Method::GET, "/api/history", None).await;
+        assert_eq!(runs[0]["id"], history_id, "{runs}");
+        assert_eq!(runs[0]["action"], "copy");
+        assert_eq!(runs[0]["origin"], "rename");
+        assert!(
+            runs[0]["files"][0]["to"]
+                .as_str()
+                .unwrap()
+                .ends_with("Dark S01E02.mkv")
+        );
+        let uri = format!("/api/history/{history_id}/undo");
+        let (code, undone) = call(&f.app, Method::POST, &uri, None).await;
+        assert_eq!(code, StatusCode::OK, "{undone}");
+        assert_eq!(undone[0]["status"], "removed");
+        assert!(
+            !lib.join("Dark").exists(),
+            "the copy and its new folder are gone"
+        );
+        assert!(input.join("Dark.S01E02.mkv").exists(), "the original stays");
+        let (code, _) = call(&f.app, Method::POST, &uri, None).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "undo runs once");
+        let (_, runs) = call(&f.app, Method::GET, "/api/history", None).await;
+        assert!(runs[0]["undone"].is_u64());
 
         let (code, _) = call(&f.app, Method::GET, "/api/apply/999", None).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);

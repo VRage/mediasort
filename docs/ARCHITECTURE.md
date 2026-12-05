@@ -57,6 +57,12 @@ playlist/time stamp through the `FileSystem` port, user scripts through the `Scr
 (infra: `ShellScriptRunner`, PowerShell via a temporary .ps1 on Windows, `sh -c` elsewhere).
 CLI, web apply and both watchers call it with the plan items and results.
 
+`HistoryService` (application) records each executed run through the `HistoryStore` port
+(infra: `JsonlHistoryStore`, append-only `history.jsonl`): the files, the folders the run created
+(`missing_dirs` before executing) and files post-processing generated. `undo` reverses a run with
+the `FileSystem` port and appends an undo record. `WatchService` records and post-processes each
+check itself (`with_history`, `with_post`).
+
 Settings (`infra::settings`, TOML) are read by the composition root only; use cases get plain values.
 
 ## Crates

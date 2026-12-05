@@ -110,6 +110,13 @@ pub struct PostReport {
     pub step: String,
     pub ok: bool,
     pub message: String,
+    /// Files the step created (not those it replaced); undo deletes them again.
+    pub created: Vec<PathBuf>,
+}
+
+/// All files the steps created.
+pub fn created_files(reports: &[PostReport]) -> Vec<PathBuf> {
+    reports.iter().flat_map(|r| r.created.clone()).collect()
 }
 
 /// Runs the configured steps for the files a rename produced.
@@ -159,8 +166,9 @@ impl PostProcessor {
         let mut reports = Vec::new();
         for (category, files) in done {
             for step in self.config.steps(category) {
+                let mut created = Vec::new();
                 let outcome = match step.as_str() {
-                    "playlist" => self.playlists(category, &files),
+                    "playlist" => self.playlists(category, &files, &mut created),
                     "touch" => self.touch(&files),
                     name => self.script(name, category, action, &files),
                 };
@@ -173,6 +181,7 @@ impl PostProcessor {
                     step: step.clone(),
                     ok,
                     message,
+                    created,
                 });
             }
         }
@@ -180,7 +189,12 @@ impl PostProcessor {
     }
 
     /// One `<folder>.m3u` per target folder with all audio (music) or video files in it.
-    fn playlists(&self, category: Category, files: &[PathBuf]) -> Result<String, String> {
+    fn playlists(
+        &self,
+        category: Category,
+        files: &[PathBuf],
+        created: &mut Vec<PathBuf>,
+    ) -> Result<String, String> {
         let wanted = if category == Category::Music {
             MediaKind::Audio
         } else {
@@ -210,7 +224,12 @@ impl PostProcessor {
                 text.push_str(entry);
                 text.push('\n');
             }
+            let existed = self.fs.exists(&playlist);
             match self.fs.write_file(&playlist, text.as_bytes()) {
+                Ok(()) if !existed => {
+                    created.push(playlist.clone());
+                    written.push(format!("{} ({} titles)", playlist.display(), entries.len()));
+                }
                 Ok(()) => {
                     written.push(format!("{} ({} titles)", playlist.display(), entries.len()))
                 }
@@ -264,7 +283,7 @@ impl PostProcessor {
         };
         let env = [
             ("MEDIASORT_KIND", category.as_str().to_string()),
-            ("MEDIASORT_ACTION", action_name(action).to_string()),
+            ("MEDIASORT_ACTION", action.as_str().to_string()),
             (
                 "MEDIASORT_FILES",
                 join(&mut files.iter().map(PathBuf::as_path)),
@@ -278,15 +297,6 @@ impl PostProcessor {
             .run(&script.command, &env)
             .map(|out| shorten(out.trim()))
             .map_err(|e| shorten(e.0.trim()))
-    }
-}
-
-fn action_name(action: RenameAction) -> &'static str {
-    match action {
-        RenameAction::Test => "test",
-        RenameAction::Move => "move",
-        RenameAction::Copy => "copy",
-        RenameAction::HardLink => "hardlink",
     }
 }
 
@@ -394,6 +404,20 @@ mod tests {
         assert!(
             reports[0].message.contains("Opera.m3u (3 titles)"),
             "{reports:?}"
+        );
+        assert_eq!(
+            created_files(&reports),
+            vec![PathBuf::from("/music/Queen/Opera/Opera.m3u")]
+        );
+        let (again, _) = run(
+            &fs,
+            config(&["playlist"], &[], &[]),
+            &items,
+            RenameAction::Copy,
+        );
+        assert!(
+            again[0].created.is_empty(),
+            "a replaced playlist is not new"
         );
         let contents = fs.contents.lock().unwrap();
         let text =

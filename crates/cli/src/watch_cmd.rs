@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use clap::Args;
+use mediasort_application::history::HistoryService;
 use mediasort_application::rename::RenameAction;
 use mediasort_application::watch::WatchService;
 use mediasort_infra::settings::Settings;
@@ -106,10 +107,17 @@ fn timestamp() -> String {
 /// Set by Ctrl+C / SIGTERM (`docker stop`); the loop finishes the current check and exits.
 static STOP: AtomicBool = AtomicBool::new(false);
 
-pub fn run(args: &WatchArgs, settings: &Settings, out: &mut dyn Write) -> Result<()> {
+pub fn run(
+    args: &WatchArgs,
+    settings: &Settings,
+    history: Option<Arc<HistoryService>>,
+    out: &mut dyn Write,
+) -> Result<()> {
     // A second handler cannot be installed (only matters in tests); then Ctrl+C just kills.
     let _ = ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst));
-    run_loop(args, settings, out, &mut |d| wait_unless_stopped(d, &STOP))
+    run_loop(args, settings, history, out, &mut |d| {
+        wait_unless_stopped(d, &STOP)
+    })
 }
 
 /// Sleeps `duration` in small steps; false as soon as `stop` is set.
@@ -131,6 +139,7 @@ pub(crate) fn wait_unless_stopped(duration: Duration, stop: &AtomicBool) -> bool
 pub(crate) fn run_loop(
     args: &WatchArgs,
     settings: &Settings,
+    history: Option<Arc<HistoryService>>,
     out: &mut dyn Write,
     wait: &mut dyn FnMut(Duration) -> bool,
 ) -> Result<()> {
@@ -138,6 +147,10 @@ pub(crate) fn run_loop(
     let setup = compose(&args.process, mediasort_bootstrap::Kind::Auto, settings)?;
     let fs = Arc::new(LocalFileSystem);
     let mut watch = WatchService::new(setup.service, fs, Arc::new(SystemClock), config.settle);
+    if let Some(history) = history {
+        watch = watch.with_history(history);
+    }
+    watch = watch.with_post(setup.post);
 
     let names: Vec<String> = config
         .folders
@@ -197,9 +210,7 @@ pub(crate) fn run_loop(
                 &mut counts,
             )?;
         }
-        let reports = setup
-            .post
-            .run(events.iter().map(|e| (&e.item, &e.result)), config.action);
+        let reports = watch.take_post_reports();
         crate::rename_cmd::write_post(out, &prefix, &reports)?;
         out.flush()?;
         if args.once {
@@ -311,7 +322,7 @@ mod tests {
 
         let mut out = Vec::new();
         let mut sleeps = Vec::new();
-        run_loop(&a, &Settings::default(), &mut out, &mut |d| {
+        run_loop(&a, &Settings::default(), None, &mut out, &mut |d| {
             sleeps.push(d);
             sleeps.len() < 3
         })
@@ -338,7 +349,7 @@ mod tests {
             "{n}",
         ]);
         let mut out = Vec::new();
-        run_loop(&a, &Settings::default(), &mut out, &mut |_| {
+        run_loop(&a, &Settings::default(), None, &mut out, &mut |_| {
             panic!("no sleep with --once")
         })
         .unwrap();

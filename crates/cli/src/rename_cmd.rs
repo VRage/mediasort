@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use clap::Args;
+use mediasort_application::history::HistoryService;
 use mediasort_application::postprocess::PostReport;
 use mediasort_application::rename::{ExecResult, PlanItem, PlanOutcome, RenameAction};
 use mediasort_bootstrap::{Kind, Overrides, Setup};
@@ -121,10 +122,11 @@ pub(crate) fn compose(args: &ProcessArgs, kind: Kind, settings: &Settings) -> Re
 pub fn run(
     args: &RenameArgs,
     settings: &Settings,
+    history: Option<&HistoryService>,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let result = run_inner(args, settings, input, out);
+    let result = run_inner(args, settings, history, input, out);
     if args.pause {
         if let Err(e) = &result {
             writeln!(out, "error: {e:#}")?;
@@ -144,6 +146,7 @@ Press Enter to close."
 fn run_inner(
     args: &RenameArgs,
     settings: &Settings,
+    history: Option<&HistoryService>,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<()> {
@@ -163,7 +166,13 @@ fn run_inner(
     } else {
         args.action
     };
+    let created = history.map(|h| h.missing_dirs(&plan)).unwrap_or_default();
     let results = setup.service.execute(&plan, first);
+    let recorded = if confirm {
+        None
+    } else {
+        record(history, first, &results, created.clone(), out)?
+    };
     let mut counts = Counts::default();
     for (item, result) in plan.iter().zip(&results) {
         write_item(
@@ -176,7 +185,9 @@ fn run_inner(
             &mut counts,
         )?;
     }
-    write_post(out, "", &setup.post.run(plan.iter().zip(&results), first))?;
+    let reports = setup.post.run(plan.iter().zip(&results), first);
+    remember_generated(history, recorded, &reports);
+    write_post(out, "", &reports)?;
     writeln!(out)?;
     if confirm {
         writeln!(
@@ -204,6 +215,7 @@ fn run_inner(
             return Ok(());
         }
         let results = setup.service.execute(&plan, args.action);
+        let recorded = record(history, args.action, &results, created, out)?;
         let mut done = Counts::default();
         for (item, result) in plan.iter().zip(&results) {
             match result {
@@ -231,11 +243,9 @@ fn run_inner(
                 }
             }
         }
-        write_post(
-            out,
-            "",
-            &setup.post.run(plan.iter().zip(&results), args.action),
-        )?;
+        let reports = setup.post.run(plan.iter().zip(&results), args.action);
+        remember_generated(history, recorded, &reports);
+        write_post(out, "", &reports)?;
         writeln!(
             out,
             "{} renamed, {} skipped, {} failed",
@@ -260,6 +270,40 @@ fn run_inner(
         )?;
     }
     Ok(())
+}
+
+/// Stores the run in the history and tells how to undo it.
+fn record(
+    history: Option<&HistoryService>,
+    action: RenameAction,
+    results: &[ExecResult],
+    created: Vec<PathBuf>,
+    out: &mut dyn Write,
+) -> Result<Option<u64>> {
+    let Some(history) = history else {
+        return Ok(None);
+    };
+    match history.record(action, "cli", results, created) {
+        Ok(Some(id)) => {
+            writeln!(out, "Saved in the history; undo with: mediasort undo {id}")?;
+            Ok(Some(id))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => {
+            writeln!(out, "! could not record this run in the history: {e}")?;
+            Ok(None)
+        }
+    }
+}
+
+/// Lets undo delete what post-processing created (playlists …).
+fn remember_generated(history: Option<&HistoryService>, run: Option<u64>, reports: &[PostReport]) {
+    if let (Some(history), Some(run)) = (history, run) {
+        let _ = history.add_generated(
+            run,
+            mediasort_application::postprocess::created_files(reports),
+        );
+    }
 }
 
 /// Prints what the post-processing steps did.

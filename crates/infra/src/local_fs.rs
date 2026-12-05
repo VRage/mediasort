@@ -87,6 +87,14 @@ impl FileSystem for LocalFileSystem {
         fs::write(path, contents)
     }
 
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        fs::remove_dir(path)
+    }
+
     fn touch(&self, path: &Path) -> io::Result<()> {
         fs::File::options()
             .write(true)

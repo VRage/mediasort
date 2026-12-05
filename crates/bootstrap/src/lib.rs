@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::{MAIN_SEPARATOR, PathBuf};
 use std::sync::Arc;
 
+use mediasort_application::history::HistoryService;
 use mediasort_application::ports::{EpisodeResolver, MovieResolver};
 use mediasort_application::postprocess::PostProcessor;
 use mediasort_application::rename::{Formats, RenameService};
@@ -12,7 +13,8 @@ use mediasort_application::resolver::ParsedNameResolver;
 use mediasort_format::{Format, ParseError, RenderOptions};
 use mediasort_infra::settings::Settings;
 use mediasort_infra::{
-    FfprobeInspector, LocalFileSystem, LoftyTagReader, ReleaseNameParser, ShellScriptRunner,
+    FfprobeInspector, JsonlHistoryStore, LocalFileSystem, LoftyTagReader, ReleaseNameParser,
+    ShellScriptRunner, SystemClock,
 };
 use mediasort_providers::http::UreqHttpClient;
 use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
@@ -97,6 +99,15 @@ fn parse(kind: &'static str, format: String) -> Result<Format, FormatError> {
         format,
         error,
     })
+}
+
+/// The rename history, stored as `history.jsonl` next to the settings file.
+pub fn history(config_path: &std::path::Path) -> HistoryService {
+    HistoryService::new(
+        Arc::new(JsonlHistoryStore::next_to(config_path)),
+        Arc::new(LocalFileSystem),
+        Arc::new(SystemClock),
+    )
 }
 
 /// True if a TMDb lookup will be used.

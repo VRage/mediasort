@@ -11,8 +11,10 @@ use std::time::Duration;
 
 use mediasort_format::RenderOptions;
 
+use crate::history::HistoryService;
 use crate::media_files::{MediaKind, companion_video, media_kind};
 use crate::ports::{Clock, FileStat, FileSystem};
+use crate::postprocess::{PostProcessor, PostReport, created_files};
 use crate::rename::{ExecResult, Formats, PlanItem, RenameAction, RenameService};
 
 /// What one check of the folders did.
@@ -37,6 +39,9 @@ pub struct WatchService {
     /// Files already handled (renamed, skipped or shown), with their state at that time.
     /// A file that changes afterwards (replaced by a new download) is handled again.
     handled: HashMap<PathBuf, FileStat>,
+    history: Option<Arc<HistoryService>>,
+    post: Option<PostProcessor>,
+    post_reports: Vec<PostReport>,
 }
 
 impl WatchService {
@@ -53,7 +58,27 @@ impl WatchService {
             settle,
             pending: HashMap::new(),
             handled: HashMap::new(),
+            history: None,
+            post: None,
+            post_reports: Vec::new(),
         }
+    }
+
+    /// Runs the post-processing steps after each check that renamed files.
+    pub fn with_post(mut self, post: PostProcessor) -> Self {
+        self.post = Some(post);
+        self
+    }
+
+    /// What post-processing did since the last call.
+    pub fn take_post_reports(&mut self) -> Vec<PostReport> {
+        std::mem::take(&mut self.post_reports)
+    }
+
+    /// Records every check that renamed files in the history (origin "watcher").
+    pub fn with_history(mut self, history: Arc<HistoryService>) -> Self {
+        self.history = Some(history);
+        self
     }
 
     /// Files seen but not complete yet.
@@ -107,7 +132,25 @@ impl WatchService {
         ready.sort();
 
         let plan = self.rename.plan(&ready, formats, options);
+        let created = self
+            .history
+            .as_ref()
+            .map(|h| h.missing_dirs(&plan))
+            .unwrap_or_default();
         let results = self.rename.execute(&plan, action);
+        // A history that cannot be written must not stop the watcher.
+        let recorded = self.history.as_ref().and_then(|h| {
+            h.record(action, "watcher", &results, created)
+                .ok()
+                .flatten()
+        });
+        if let Some(post) = &self.post {
+            let reports = post.run(plan.iter().zip(&results), action);
+            if let (Some(history), Some(id)) = (&self.history, recorded) {
+                let _ = history.add_generated(id, created_files(&reports));
+            }
+            self.post_reports.extend(reports);
+        }
         for file in &ready {
             if let Some(p) = self.pending.remove(file) {
                 self.handled.insert(file.clone(), p.stat);
@@ -228,6 +271,33 @@ mod tests {
                 .contains(&PathBuf::from("/tv/Dark/Dark S01E01.mkv"))
         );
         assert_eq!(s.watch.pending(), 0);
+    }
+
+    #[test]
+    fn renamed_files_are_recorded_in_the_history() {
+        let mut s = setup(0);
+        let history = Arc::new(HistoryService::new(
+            Arc::new(crate::testing::MemoryHistoryStore::default()),
+            s.fs.clone(),
+            s.clock.clone(),
+        ));
+        let watch = setup(0).watch;
+        s.watch = std::mem::replace(&mut s.watch, watch).with_history(history.clone());
+        s.fs.set_size("/in/Dark.S01E01.mkv", 1);
+        assert_eq!(tick(&mut s, RenameAction::Test).len(), 1);
+        assert!(
+            history.list().unwrap().is_empty(),
+            "test mode is not recorded"
+        );
+        s.fs.set_size("/in/Dark.S01E02.mkv", 1);
+        assert_eq!(tick(&mut s, RenameAction::Move).len(), 1);
+        let runs = history.list().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].origin, "watcher");
+        assert_eq!(
+            runs[0].created,
+            vec![PathBuf::from("/tv/Dark"), PathBuf::from("/tv")]
+        );
     }
 
     #[test]

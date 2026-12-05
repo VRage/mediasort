@@ -16,6 +16,7 @@
       <button role="tab" data-tab="watch" class="active">Watcher</button>
       <button role="tab" data-tab="rename">Rename</button>
       <button role="tab" data-tab="formats">Formats</button>
+      <button role="tab" data-tab="history">History</button>
       <button role="tab" data-tab="settings">Settings</button>
     </nav>
     <div class="badges">
@@ -91,6 +92,7 @@
         </div>
         <p id="rename-note" class="muted small hidden"></p>
         <ul id="rename-post" class="post-report hidden"></ul>
+        <div id="rename-undo-row" class="row hidden"><button id="rename-undo">Undo this run</button></div>
         <div id="rename-groups" class="groups"></div>
       </div>
     </section>
@@ -145,6 +147,20 @@
     </section>
 
     <!-- Settings -->
+    <!-- History -->
+    <section id="tab-history" class="tab">
+      <div class="card">
+        <div class="card-head">
+          <h3>History</h3>
+          <button id="history-refresh">Refresh</button>
+        </div>
+        <p class="muted small">Every move, copy and hard link from the Rename tab, the watcher and the command line.
+          Undo moves files back; copies and hard links are deleted while the original still exists.
+          Folders mediasort created are removed when they are empty again.</p>
+        <div id="history-list" class="history"></div>
+      </div>
+    </section>
+
     <section id="tab-settings" class="tab">
       <form id="settings-form" class="card form" autocomplete="off">
         <h3>Metadata</h3>

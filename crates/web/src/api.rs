@@ -9,8 +9,9 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use mediasort_application::history::{HistoryService, UndoStatus};
 use mediasort_application::media_files::media_kind;
-use mediasort_application::postprocess::{BUILTINS, PostReport};
+use mediasort_application::postprocess::{BUILTINS, PostReport, created_files};
 use mediasort_application::preview::{check_format, preview_episode, preview_movie, preview_track};
 use mediasort_application::rename::{
     ExecProgress, ExecResult, PlanItem, PlanOutcome, RenameAction,
@@ -454,6 +455,8 @@ pub struct ApplyView {
     results: Vec<ResultView>,
     /// What the post-processing steps did.
     post: Vec<PostView>,
+    /// History entry of this run (to undo it); none in test mode or when nothing was done.
+    history: Option<u64>,
 }
 
 impl ApplyView {
@@ -530,10 +533,12 @@ fn run_apply(
     items: Vec<PlanItem>,
     action: RenameAction,
     setup: mediasort_bootstrap::Setup,
+    history: &HistoryService,
     job: &Mutex<ApplyView>,
 ) {
     let lock = || job.lock().expect("job lock");
     lock().results = items.iter().map(waiting).collect();
+    let created = history.missing_dirs(&items);
     let results = setup
         .service
         .execute_with_progress(&items, action, &mut |index, progress| {
@@ -550,9 +555,23 @@ fn run_apply(
                 ExecProgress::Finished(result) => finish(row, result),
             }
         });
+    let recorded = history.record(action, "rename", &results, created);
     let post = setup.post.run(items.iter().zip(&results), action);
+    if let Ok(Some(id)) = recorded {
+        let _ = history.add_generated(id, created_files(&post));
+    }
     let mut view = lock();
     view.post = post.into_iter().map(PostView::from).collect();
+    match recorded {
+        Ok(id) => view.history = id,
+        Err(e) => view.post.push(PostView {
+            kind: "history",
+            step: "history".into(),
+            label: "History".into(),
+            ok: false,
+            message: format!("could not record this run: {e}"),
+        }),
+    }
     view.finished = true;
 }
 
@@ -565,7 +584,8 @@ pub async fn apply(
     let (items, action, setup) = prepare_apply(&state, req)?;
     let job = Arc::new(Mutex::new(ApplyView::default()));
     let shared = job.clone();
-    blocking(move || run_apply(items, action, setup, &shared)).await?;
+    let history = state.history.clone();
+    blocking(move || run_apply(items, action, setup, &history, &shared)).await?;
     let view = job.lock().expect("job lock").clone();
     Ok(Json(view))
 }
@@ -583,7 +603,8 @@ pub async fn apply_start(
     let (items, action, setup) = prepare_apply(&state, req)?;
     let (id, job) = state.new_job();
     job.lock().expect("job lock").results = items.iter().map(waiting).collect();
-    std::thread::spawn(move || run_apply(items, action, setup, &job));
+    let history = state.history.clone();
+    std::thread::spawn(move || run_apply(items, action, setup, &history, &job));
     Ok(Json(JobView { job: id }))
 }
 
@@ -596,6 +617,101 @@ pub async fn apply_progress(
         .ok_or_else(|| ApiError::bad_request(format!("unknown apply job {id}")))?;
     let view = job.lock().expect("job lock").clone();
     Ok(Json(view))
+}
+
+// ---- history ----
+
+#[derive(Serialize)]
+pub struct HistoryFileView {
+    from: String,
+    to: String,
+}
+
+#[derive(Serialize)]
+pub struct HistoryRunView {
+    id: u64,
+    /// Seconds since 1970.
+    time: u64,
+    action: &'static str,
+    origin: String,
+    files: Vec<HistoryFileView>,
+    undone: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct HistoryQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Rename runs, newest first (default: the latest 200).
+pub async fn history_list(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HistoryQuery>,
+) -> ApiResult<Vec<HistoryRunView>> {
+    let history = state.history.clone();
+    let runs = blocking(move || history.list())
+        .await?
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(
+        runs.into_iter()
+            .take(q.limit.unwrap_or(200))
+            .map(|r| HistoryRunView {
+                id: r.id,
+                time: r.time,
+                action: r.action.as_str(),
+                origin: r.origin,
+                files: r
+                    .files
+                    .iter()
+                    .map(|f| HistoryFileView {
+                        from: f.from.display().to_string(),
+                        to: f.to.display().to_string(),
+                    })
+                    .collect(),
+                undone: r.undone,
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Serialize)]
+pub struct UndoView {
+    from: String,
+    to: String,
+    /// restored, removed, skipped or failed
+    status: &'static str,
+    message: Option<String>,
+}
+
+/// Undoes one run: moved files go back, copies and links are deleted.
+pub async fn history_undo(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<u64>,
+) -> ApiResult<Vec<UndoView>> {
+    let history = state.history.clone();
+    let results = blocking(move || history.undo(id))
+        .await?
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(
+        results
+            .into_iter()
+            .map(|r| {
+                let (status, message) = match r.status {
+                    UndoStatus::Restored => ("restored", None),
+                    UndoStatus::Removed => ("removed", None),
+                    UndoStatus::Skipped(m) => ("skipped", Some(m)),
+                    UndoStatus::Failed(m) => ("failed", Some(m)),
+                };
+                UndoView {
+                    from: r.file.from.display().to_string(),
+                    to: r.file.to.display().to_string(),
+                    status,
+                    message,
+                }
+            })
+            .collect(),
+    ))
 }
 
 // ---- post-processing ----

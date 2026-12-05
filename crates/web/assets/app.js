@@ -57,6 +57,7 @@ function showTab(name) {
   history.replaceState(null, "", `#${name}`);
   if (name === "formats") { Formats.load(); if (!Post.cfg) Post.load(); }
   if (name === "settings") Settings.load();
+  if (name === "history") History.load();
 }
 $$(".tabs button").forEach(b => b.addEventListener("click", () => showTab(b.dataset.tab)));
 
@@ -227,6 +228,7 @@ const Rename = {
     this.applied = false;
     $("#rename-result").classList.remove("hidden");
     $("#rename-post").classList.add("hidden");
+    $("#rename-undo-row").classList.add("hidden");
     const note = $("#rename-note");
     note.textContent = plan.note || "";
     note.classList.toggle("hidden", !plan.note);
@@ -352,6 +354,9 @@ const Rename = {
     report.replaceChildren(...view.post.map(p => h("li", { class: p.ok ? "ok" : "bad" },
       `Post-processing ${p.kind} · ${p.label}` + (p.message ? `: ${p.message}` : ""))));
     report.classList.toggle("hidden", !view.post.length);
+    this.historyId = view.history;
+    $("#rename-undo-row").classList.toggle("hidden", !view.history);
+    $("#rename-undo").disabled = false;
     const done = view.results.filter(r => r.status === "done").length;
     const failed = view.results.filter(r => r.status === "failed").length;
     $("#rename-summary").textContent = `${done} renamed` + (failed ? `, ${failed} failed` : "");
@@ -409,6 +414,25 @@ $("#rename-preview").addEventListener("click", () => Rename.preview());
 $("#rename-input").addEventListener("keydown", e => { if (e.key === "Enter" && e.ctrlKey) Rename.preview(); });
 $("#rename-clear").addEventListener("click", () => { Rename.add([], true); $("#rename-result").classList.add("hidden"); });
 $("#rename-apply").addEventListener("click", () => Rename.apply());
+$("#rename-undo").addEventListener("click", async () => {
+  const action = $("#rename-action").value;
+  const verb = action === "move" ? "move the files back" : "delete the copies";
+  if (!confirm(`Undo this run? This will ${verb}.`)) return;
+  try {
+    const results = await api("POST", `/api/history/${Rename.historyId}/undo`);
+    const ok = results.filter(r => r.status === "restored" || r.status === "removed").length;
+    $("#rename-undo").disabled = true;
+    $("#rename-summary").textContent = `${ok} of ${results.length} file(s) undone`;
+    const rows = new Map($$("#rename-groups tr").map(tr => [tr.dataset.source, tr]));
+    for (const r of results) {
+      const status = rows.get(r.from) && $(".status", rows.get(r.from));
+      if (!status) continue;
+      status.textContent = { restored: "↶ moved back", removed: "↶ deleted" }[r.status] || r.status;
+      status.className = `status ${r.status === "failed" ? "failed" : "skipped"}`;
+    }
+    notify(`${ok} of ${results.length} file(s) undone.`, ok === results.length ? "ok" : "error");
+  } catch (e) { notify(e.message); }
+});
 $("#rename-browse").addEventListener("click", async () => {
   const last = Rename.paths().slice(-1)[0] || "";
   const picked = await Browser.open(last);
@@ -703,6 +727,62 @@ const Post = {
 $("#bindings").replaceChildren(...BINDINGS.map(([code, label]) =>
   h("button", { type: "button", onclick: () => Formats.insert(code) }, code, h("span", {}, label))));
 
+// ---------- history ----------
+const History = {
+  async load() {
+    try {
+      const runs = await api("GET", "/api/history");
+      const list = $("#history-list");
+      if (!runs.length) {
+        list.replaceChildren(h("p", { class: "muted" }, "Nothing renamed yet."));
+        return;
+      }
+      list.replaceChildren(...runs.map(run => this.run(run)));
+    } catch (e) { notify(e.message); }
+  },
+
+  when(seconds) {
+    return new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  },
+
+  run(run) {
+    const undoBtn = run.undone ? null : h("button", { type: "button", onclick: e => { e.preventDefault(); this.undo(run, box); } }, "Undo");
+    const box = h("details", { class: "run" + (run.undone ? " is-undone" : ""), "data-id": run.id },
+      h("summary", {},
+        h("span", { class: "when" }, this.when(run.time)),
+        h("span", { class: "what" }, `${run.action} · ${run.files.length} file(s) · ${run.origin}`),
+        run.undone ? h("span", { class: "undone", title: this.when(run.undone) }, "undone") : null,
+        undoBtn),
+      h("ul", {}, ...run.files.map(f => h("li", { "data-to": f.to },
+        f.from, h("span", { class: "arrow" }, "  →  "), f.to))));
+    return box;
+  },
+
+  async undo(run, box) {
+    const verb = run.action === "move" ? "move them back" : "delete the copies";
+    if (!confirm(`Undo ${run.files.length} file(s) from ${this.when(run.time)}? This will ${verb}.`)) return;
+    try {
+      const results = await api("POST", `/api/history/${run.id}/undo`);
+      const ok = results.filter(r => r.status === "restored" || r.status === "removed").length;
+      notify(`${ok} of ${results.length} file(s) undone.`, ok === results.length ? "ok" : "error");
+      await this.load();
+      const fresh = $(`#history-list .run[data-id="${run.id}"]`);
+      if (fresh) {
+        fresh.open = true;
+        for (const r of results) {
+          const li = $$("li", fresh).find(l => l.dataset.to === r.to);
+          if (!li) continue;
+          const cls = { restored: "ok", removed: "ok", skipped: "skip", failed: "bad" }[r.status];
+          const text = { restored: "✓ moved back", removed: "✓ deleted" }[r.status] || `${r.status}: ${r.message}`;
+          li.append(h("span", { class: `undo-status ${cls}` }, text));
+        }
+      }
+      return results;
+    } catch (e) { notify(e.message); }
+  },
+};
+$("#history-refresh").addEventListener("click", () => History.load());
+
 // ---------- settings ----------
 const Settings = {
   current: null,
@@ -761,7 +841,7 @@ const Settings = {
 $("#settings-form").addEventListener("submit", e => Settings.save(e));
 
 // ---------- start ----------
-const TABS = ["watch", "rename", "formats", "settings"];
+const TABS = ["watch", "rename", "formats", "history", "settings"];
 /** `#rename?path=D:%5CDownloads&path=…` opens the Rename tab with these paths and previews them. */
 function openFromHash() {
   const [name, query] = location.hash.slice(1).split("?");

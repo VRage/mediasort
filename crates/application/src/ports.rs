@@ -42,6 +42,9 @@ pub trait FileSystem: Send + Sync {
     fn write_file(&self, path: &Path, contents: &[u8]) -> io::Result<()>;
     /// Sets the modification time of a file to now.
     fn touch(&self, path: &Path) -> io::Result<()>;
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+    /// Removes a folder only when it is empty.
+    fn remove_dir(&self, path: &Path) -> io::Result<()>;
 
     /// Like [`FileSystem::move_file`], reporting progress while data is copied
     /// (to another drive or share; a plain rename may report nothing).

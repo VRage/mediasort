@@ -2,6 +2,7 @@
 
 mod commands;
 mod config_cmd;
+mod history_cmd;
 mod parse;
 mod rename_cmd;
 mod serve_cmd;

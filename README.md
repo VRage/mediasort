@@ -180,6 +180,22 @@ command = 'Invoke-RestMethod -Method Post "http://localhost:8096/Library/Refresh
 
 Whoever can open the web UI can edit and run these scripts – keep the UI on localhost or set a password.
 
+## History and undo
+
+Every move, copy and hard link – from the Rename tab, the watcher and `rename` – is saved as one
+run in `history.jsonl` next to the settings file. Undo a run in the *History* tab, with *Undo this
+run* right after Apply, or on the command line:
+
+```powershell
+.	argetelease\mediasort.exe history --files
+.	argetelease\mediasort.exe undo            # the latest run; or: undo <ID>, --yes skips the question
+```
+
+Undo moves files back; copies and hard links are deleted, but only while the original still
+exists. Files that came back in the meantime are never overwritten. Folders mediasort created and
+playlists from post-processing are removed again (folders only when empty). Script effects
+(e.g. a library refresh) are not undone.
+
 ## Rename files
 
 Test mode is the default – it only shows what would happen:

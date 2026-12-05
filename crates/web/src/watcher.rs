@@ -197,6 +197,10 @@ impl Watcher {
                 Arc::new(SystemClock),
                 settle,
             );
+            if let Some(config) = &config {
+                watch = watch.with_history(Arc::new(mediasort_bootstrap::history(config)));
+            }
+            watch = watch.with_post(setup.post);
             let mut folders = folders;
             while !stop_flag.load(Ordering::SeqCst) {
                 if let Some(changed) = config.as_deref().and_then(|c| reload_folders(c, &folders)) {
@@ -219,10 +223,7 @@ impl Watcher {
                 for event in &events {
                     log.push_event(event);
                 }
-                for r in setup
-                    .post
-                    .run(events.iter().map(|e| (&e.item, &e.result)), action)
-                {
+                for r in watch.take_post_reports() {
                     log.push(
                         if r.ok { "info" } else { "fail" },
                         None,

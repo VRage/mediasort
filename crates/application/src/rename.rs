@@ -27,6 +27,17 @@ pub enum RenameAction {
     HardLink,
 }
 
+impl RenameAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RenameAction::Test => "test",
+            RenameAction::Move => "move",
+            RenameAction::Copy => "copy",
+            RenameAction::HardLink => "hardlink",
+        }
+    }
+}
+
 impl FromStr for RenameAction {
     type Err = String;
 

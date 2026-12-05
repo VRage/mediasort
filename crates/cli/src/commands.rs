@@ -54,6 +54,10 @@ pub enum Command {
     /// Show or edit the settings (API keys, languages, default format, ffprobe path)
     #[command(subcommand)]
     Config(crate::config_cmd::ConfigCommand),
+    /// List what was renamed (newest first)
+    History(crate::history_cmd::HistoryArgs),
+    /// Undo a rename run from the history (default: the latest one)
+    Undo(crate::history_cmd::UndoArgs),
     /// Add or remove the "mediasort" entry in the Explorer context menu (Windows)
     #[command(subcommand)]
     Shell(crate::shell_cmd::ShellCommand),
@@ -295,14 +299,25 @@ pub fn run_io(cli: Cli, input: &mut dyn std::io::BufRead, out: &mut dyn Write) -
         Command::Config(command) => crate::config_cmd::run(&command, &config_path, out)?,
         Command::Rename(args) => {
             let settings = mediasort_infra::settings::load(&config_path)?;
-            crate::rename_cmd::run(&args, &settings, input, out)?
+            let history = mediasort_bootstrap::history(&config_path);
+            crate::rename_cmd::run(&args, &settings, Some(&history), input, out)?
         }
         Command::Serve(args) => crate::serve_cmd::run(&args, config_path, out)?,
         Command::Watch(args) => {
             crate::watch_cmd::require_settings(&args, &config_path)?;
             let settings = mediasort_infra::settings::load(&config_path)?;
-            crate::watch_cmd::run(&args, &settings, out)?
+            let history = std::sync::Arc::new(mediasort_bootstrap::history(&config_path));
+            crate::watch_cmd::run(&args, &settings, Some(history), out)?
         }
+        Command::History(args) => {
+            crate::history_cmd::list(&mediasort_bootstrap::history(&config_path), &args, out)?
+        }
+        Command::Undo(args) => crate::history_cmd::undo(
+            &mediasort_bootstrap::history(&config_path),
+            &args,
+            input,
+            out,
+        )?,
         Command::Check(source) => {
             let format = source.load()?;
             check_format(&format).map_err(|e| anyhow!(describe(&format, &e)))?;

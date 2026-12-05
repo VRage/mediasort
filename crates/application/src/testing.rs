@@ -168,11 +168,56 @@ impl FileSystem for InMemoryFileSystem {
         Ok(())
     }
 
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.check(path)?;
+        if self.files.lock().unwrap().remove(path) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                path.display().to_string(),
+            ))
+        }
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        if self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|f| f.starts_with(path))
+        {
+            return Err(io::Error::other(format!("{} is not empty", path.display())));
+        }
+        let mut dirs = self.dirs.lock().unwrap();
+        if dirs.iter().any(|d| d != path && d.starts_with(path)) {
+            return Err(io::Error::other(format!("{} is not empty", path.display())));
+        }
+        dirs.remove(path);
+        Ok(())
+    }
+
     fn touch(&self, path: &Path) -> io::Result<()> {
         self.check(path)?;
         self.stat(path)?;
         self.touched.lock().unwrap().push(path.to_path_buf());
         Ok(())
+    }
+}
+
+/// History kept in memory.
+#[derive(Debug, Default)]
+pub struct MemoryHistoryStore(pub Mutex<Vec<crate::history::HistoryRecord>>);
+
+impl crate::history::HistoryStore for MemoryHistoryStore {
+    fn append(&self, record: &crate::history::HistoryRecord) -> Result<(), PortError> {
+        self.0.lock().unwrap().push(record.clone());
+        Ok(())
+    }
+
+    fn load(&self) -> Result<Vec<crate::history::HistoryRecord>, PortError> {
+        Ok(self.0.lock().unwrap().clone())
     }
 }
 

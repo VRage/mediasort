@@ -1,0 +1,455 @@
+//! Use case: remember what was renamed (one entry per run) and undo a run.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+
+use crate::ports::{Clock, FileSystem, PortError};
+use crate::rename::{ExecResult, PlanItem, PlanOutcome, RenameAction};
+
+/// One file of a run: where it came from and where it went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryFile {
+    pub from: PathBuf,
+    pub to: PathBuf,
+}
+
+/// One executed rename run (Apply in the UI, one watcher check, one `rename` call).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRun {
+    /// Unique, increasing (milliseconds since 1970 when it was recorded).
+    pub id: u64,
+    /// Seconds since 1970.
+    pub time: u64,
+    pub action: RenameAction,
+    /// Who renamed: "rename" (UI), "watcher", "cli" …
+    pub origin: String,
+    pub files: Vec<HistoryFile>,
+    /// Folders the run created; undo removes them again when they are empty.
+    pub created: Vec<PathBuf>,
+    /// Files post-processing created (playlists …); undo deletes them.
+    pub generated: Vec<PathBuf>,
+    /// When the run was undone (seconds since 1970).
+    pub undone: Option<u64>,
+}
+
+/// What the history file stores, line by line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryRecord {
+    Run(HistoryRun),
+    Undo {
+        run: u64,
+        time: u64,
+    },
+    /// Files post-processing created for a run (recorded after it).
+    Generated {
+        run: u64,
+        files: Vec<PathBuf>,
+    },
+}
+
+/// Persistent, append-only storage of the history.
+pub trait HistoryStore: Send + Sync {
+    fn append(&self, record: &HistoryRecord) -> Result<(), PortError>;
+    /// All records in the order they were appended.
+    fn load(&self) -> Result<Vec<HistoryRecord>, PortError>;
+}
+
+/// What undo did with one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoStatus {
+    /// Moved back to where it came from.
+    Restored,
+    /// The copy or hard link was deleted (the original is still there).
+    Removed,
+    Skipped(String),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoResult {
+    pub file: HistoryFile,
+    pub status: UndoStatus,
+}
+
+pub struct HistoryService {
+    store: Arc<dyn HistoryStore>,
+    fs: Arc<dyn FileSystem>,
+    clock: Arc<dyn Clock>,
+    last_id: Mutex<u64>,
+}
+
+impl HistoryService {
+    pub fn new(
+        store: Arc<dyn HistoryStore>,
+        fs: Arc<dyn FileSystem>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            store,
+            fs,
+            clock,
+            last_id: Mutex::new(0),
+        }
+    }
+
+    fn now_millis(&self) -> u64 {
+        self.clock
+            .now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+    }
+
+    /// Folders the plan will create (call before executing it), deepest first.
+    pub fn missing_dirs(&self, plan: &[PlanItem]) -> Vec<PathBuf> {
+        let mut missing = BTreeSet::new();
+        for item in plan {
+            if let PlanOutcome::Rename { target, .. } = &item.outcome {
+                let mut dir = target.parent();
+                while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+                    if self.fs.exists(d) {
+                        break;
+                    }
+                    missing.insert(d.to_path_buf());
+                    dir = d.parent();
+                }
+            }
+        }
+        deepest_first(missing)
+    }
+
+    /// Stores the files a run renamed. Nothing is stored in test mode or when nothing was done.
+    pub fn record(
+        &self,
+        action: RenameAction,
+        origin: &str,
+        results: &[ExecResult],
+        created: Vec<PathBuf>,
+    ) -> Result<Option<u64>, PortError> {
+        let files: Vec<HistoryFile> = results
+            .iter()
+            .filter_map(|r| match r {
+                ExecResult::Done { source, target } => Some(HistoryFile {
+                    from: source.clone(),
+                    to: target.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        if action == RenameAction::Test || files.is_empty() {
+            return Ok(None);
+        }
+        let now = self.now_millis();
+        let id = {
+            let mut last = self.last_id.lock().expect("history id lock");
+            *last = now.max(*last + 1);
+            *last
+        };
+        let created = created.into_iter().filter(|d| self.fs.is_dir(d)).collect();
+        self.store.append(&HistoryRecord::Run(HistoryRun {
+            id,
+            time: now / 1000,
+            action,
+            origin: origin.to_string(),
+            files,
+            created,
+            generated: vec![],
+            undone: None,
+        }))?;
+        Ok(Some(id))
+    }
+
+    /// Adds the files post-processing created for a run, so undo deletes them too.
+    pub fn add_generated(&self, run: u64, files: Vec<PathBuf>) -> Result<(), PortError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        self.store.append(&HistoryRecord::Generated { run, files })
+    }
+
+    /// All runs, newest first, with their undo state.
+    pub fn list(&self) -> Result<Vec<HistoryRun>, PortError> {
+        let mut runs: Vec<HistoryRun> = Vec::new();
+        for record in self.store.load()? {
+            match record {
+                HistoryRecord::Run(run) => runs.push(run),
+                HistoryRecord::Undo { run, time } => {
+                    if let Some(r) = runs.iter_mut().find(|r| r.id == run) {
+                        r.undone = Some(time);
+                    }
+                }
+                HistoryRecord::Generated { run, files } => {
+                    if let Some(r) = runs.iter_mut().find(|r| r.id == run) {
+                        r.generated.extend(files);
+                    }
+                }
+            }
+        }
+        runs.reverse();
+        Ok(runs)
+    }
+
+    /// Reverts a run: moved files go back, copies and hard links are deleted (only while the
+    /// original still exists), then empty folders the run created are removed.
+    pub fn undo(&self, id: u64) -> Result<Vec<UndoResult>, String> {
+        let run = self
+            .list()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| format!("there is no history entry {id}"))?;
+        if run.undone.is_some() {
+            return Err("this run was already undone".into());
+        }
+        let results: Vec<UndoResult> = run
+            .files
+            .iter()
+            .rev()
+            .map(|file| UndoResult {
+                status: self.undo_file(run.action, file),
+                file: file.clone(),
+            })
+            .collect();
+        for file in run.generated.iter().filter(|f| self.fs.exists(f)) {
+            let _ = self.fs.remove_file(file);
+        }
+        for dir in &run.created {
+            let _ = self.fs.remove_dir(dir);
+        }
+        self.store
+            .append(&HistoryRecord::Undo {
+                run: id,
+                time: self.now_millis() / 1000,
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(results)
+    }
+
+    fn undo_file(&self, action: RenameAction, file: &HistoryFile) -> UndoStatus {
+        let (from, to) = (&file.from, &file.to);
+        if !self.fs.exists(to) {
+            return UndoStatus::Skipped(format!("{} no longer exists", to.display()));
+        }
+        match action {
+            RenameAction::Move => {
+                if self.fs.exists(from) {
+                    return UndoStatus::Skipped(format!("{} exists again", from.display()));
+                }
+                let moved = from
+                    .parent()
+                    .map_or(Ok(()), |dir| self.fs.create_dir_all(dir))
+                    .and_then(|()| self.fs.move_file(to, from));
+                match moved {
+                    Ok(()) => UndoStatus::Restored,
+                    Err(e) => UndoStatus::Failed(e.to_string()),
+                }
+            }
+            RenameAction::Copy | RenameAction::HardLink => {
+                if !self.fs.exists(from) {
+                    return UndoStatus::Skipped(format!(
+                        "the original {} is gone, the copy is kept",
+                        from.display()
+                    ));
+                }
+                match self.fs.remove_file(to) {
+                    Ok(()) => UndoStatus::Removed,
+                    Err(e) => UndoStatus::Failed(e.to_string()),
+                }
+            }
+            RenameAction::Test => UndoStatus::Skipped("test mode changed nothing".into()),
+        }
+    }
+}
+
+fn deepest_first(dirs: BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = dirs.into_iter().collect();
+    dirs.sort_by_key(|d| std::cmp::Reverse(depth(d)));
+    dirs
+}
+
+fn depth(path: &Path) -> usize {
+    path.components().count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{InMemoryFileSystem, ManualClock, MemoryHistoryStore};
+
+    fn rename(from: &str, to: &str) -> PlanItem {
+        PlanItem {
+            source: from.into(),
+            outcome: PlanOutcome::Rename {
+                target: to.into(),
+                failures: vec![],
+            },
+            warnings: vec![],
+            extra: false,
+            category: None,
+        }
+    }
+
+    fn setup(files: &[&str]) -> (Arc<InMemoryFileSystem>, HistoryService) {
+        let fs = Arc::new(InMemoryFileSystem::with_files(files));
+        let service = HistoryService::new(
+            Arc::new(MemoryHistoryStore::default()),
+            fs.clone(),
+            Arc::new(ManualClock::default()),
+        );
+        (fs, service)
+    }
+
+    fn done(from: &str, to: &str) -> ExecResult {
+        ExecResult::Done {
+            source: from.into(),
+            target: to.into(),
+        }
+    }
+
+    #[test]
+    fn records_only_done_files_and_never_in_test_mode() {
+        let (_, h) = setup(&[]);
+        let results = [
+            done("/in/a.mkv", "/tv/A/a.mkv"),
+            ExecResult::Skipped {
+                source: "/in/b.mkv".into(),
+                reason: "x".into(),
+            },
+        ];
+        assert_eq!(
+            h.record(RenameAction::Test, "cli", &results, vec![]),
+            Ok(None)
+        );
+        assert_eq!(
+            h.record(RenameAction::Move, "cli", &results[1..], vec![]),
+            Ok(None)
+        );
+        let first = h
+            .record(RenameAction::Move, "rename", &results, vec![])
+            .unwrap()
+            .unwrap();
+        let second = h
+            .record(RenameAction::Copy, "watcher", &results, vec![])
+            .unwrap()
+            .unwrap();
+        assert!(
+            second > first,
+            "ids increase even within the same millisecond"
+        );
+        let runs = h.list().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].id, second, "newest first");
+        assert_eq!(runs[1].origin, "rename");
+        assert_eq!(
+            runs[1].files,
+            vec![HistoryFile {
+                from: "/in/a.mkv".into(),
+                to: "/tv/A/a.mkv".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn undo_moves_back_and_removes_created_folders() {
+        let (fs, h) = setup(&["/in/a.mkv", "/in/b.mkv", "/tv/Other/x.mkv"]);
+        let plan = [
+            rename("/in/a.mkv", "/tv/Dark/Season 1/a.mkv"),
+            rename("/in/b.mkv", "/tv/Other/b.mkv"),
+        ];
+        let created = h.missing_dirs(&plan);
+        assert_eq!(
+            created,
+            vec![
+                PathBuf::from("/tv/Dark/Season 1"),
+                PathBuf::from("/tv/Dark")
+            ]
+        );
+        for dir in &created {
+            fs.create_dir_all(dir).unwrap();
+        }
+        fs.move_file(Path::new("/in/a.mkv"), Path::new("/tv/Dark/Season 1/a.mkv"))
+            .unwrap();
+        fs.move_file(Path::new("/in/b.mkv"), Path::new("/tv/Other/b.mkv"))
+            .unwrap();
+        let results = [
+            done("/in/a.mkv", "/tv/Dark/Season 1/a.mkv"),
+            done("/in/b.mkv", "/tv/Other/b.mkv"),
+        ];
+        let id = h
+            .record(RenameAction::Move, "rename", &results, created)
+            .unwrap()
+            .unwrap();
+        fs.write_file(Path::new("/tv/Dark/Season 1/Season 1.m3u"), b"#EXTM3U\n")
+            .unwrap();
+        h.add_generated(id, vec!["/tv/Dark/Season 1/Season 1.m3u".into()])
+            .unwrap();
+        h.add_generated(id, vec![]).unwrap();
+        assert_eq!(h.list().unwrap()[0].generated.len(), 1);
+
+        let undone = h.undo(id).unwrap();
+        assert!(
+            undone.iter().all(|r| r.status == UndoStatus::Restored),
+            "{undone:?}"
+        );
+        assert_eq!(
+            fs.files(),
+            vec![
+                PathBuf::from("/in/a.mkv"),
+                PathBuf::from("/in/b.mkv"),
+                PathBuf::from("/tv/Other/x.mkv")
+            ]
+        );
+        assert!(
+            !fs.is_dir(Path::new("/tv/Dark")),
+            "created folders are gone"
+        );
+        assert!(
+            fs.is_dir(Path::new("/tv/Other")),
+            "an existing folder stays"
+        );
+        assert!(h.list().unwrap()[0].undone.is_some());
+        assert_eq!(h.undo(id).unwrap_err(), "this run was already undone");
+        assert!(h.undo(42).unwrap_err().contains("no history entry"));
+    }
+
+    #[test]
+    fn undo_deletes_copies_only_while_the_original_exists() {
+        let (fs, h) = setup(&["/in/a.mkv", "/tv/a.mkv", "/tv/b.mkv"]);
+        let results = [
+            done("/in/a.mkv", "/tv/a.mkv"),
+            done("/in/b.mkv", "/tv/b.mkv"),
+            done("/in/c.mkv", "/tv/c.mkv"),
+        ];
+        let id = h
+            .record(RenameAction::Copy, "rename", &results, vec![])
+            .unwrap()
+            .unwrap();
+        let undone = h.undo(id).unwrap();
+        let status: Vec<_> = undone.iter().map(|r| &r.status).collect();
+        assert!(matches!(status[0], UndoStatus::Skipped(m) if m.contains("no longer exists")));
+        assert!(matches!(status[1], UndoStatus::Skipped(m) if m.contains("copy is kept")));
+        assert_eq!(status[2], &UndoStatus::Removed);
+        assert_eq!(
+            fs.files(),
+            vec![PathBuf::from("/in/a.mkv"), PathBuf::from("/tv/b.mkv")]
+        );
+    }
+
+    #[test]
+    fn undo_never_overwrites_a_file_that_came_back() {
+        let (fs, h) = setup(&["/in/a.mkv", "/tv/a.mkv"]);
+        let id = h
+            .record(
+                RenameAction::Move,
+                "watcher",
+                &[done("/in/a.mkv", "/tv/a.mkv")],
+                vec![],
+            )
+            .unwrap()
+            .unwrap();
+        let undone = h.undo(id).unwrap();
+        assert!(matches!(&undone[0].status, UndoStatus::Skipped(m) if m.contains("exists again")));
+        assert_eq!(fs.files().len(), 2);
+    }
+}
