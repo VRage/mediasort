@@ -3,8 +3,10 @@
 
 use std::path::Path;
 
+use lofty::config::ParseOptions;
 use lofty::file::TaggedFileExt;
 use lofty::prelude::{Accessor, ItemKey};
+use lofty::probe::Probe;
 use lofty::tag::Tag;
 use mediasort_application::ports::{PortError, TagReader};
 use mediasort_domain::Track;
@@ -15,7 +17,14 @@ pub struct LoftyTagReader;
 
 impl TagReader for LoftyTagReader {
     fn read_tags(&self, path: &Path) -> Result<Option<Track>, PortError> {
-        let file = lofty::read_from_path(path).map_err(|e| PortError(e.to_string()))?;
+        // Only the tags: no audio properties, no embedded pictures (several MB each over a
+        // network share).
+        let options = ParseOptions::new()
+            .read_properties(false)
+            .read_cover_art(false);
+        let file = Probe::open(path)
+            .and_then(|probe| probe.options(options).read())
+            .map_err(|e| PortError(e.to_string()))?;
         // The primary tag first (ID3v2 for mp3); others (e.g. ID3v1) only fill gaps.
         let mut tags: Vec<&Tag> = file.tags().iter().collect();
         if let Some(primary) = file.primary_tag() {
