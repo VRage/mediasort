@@ -14,6 +14,7 @@ use crate::bindings::{FileContext, episode_bindings, movie_bindings, music_bindi
 use crate::media_files::{MediaKind, companion_video, extension, media_kind, subtitle_language};
 use crate::ports::{
     EpisodeResolver, FileSystem, MediaInspector, MovieResolver, ReleaseParser, TagReader,
+    TrackResolver,
 };
 
 /// What to do with a planned rename.
@@ -257,6 +258,7 @@ pub struct RenameService {
     movie_resolver: Option<Arc<dyn MovieResolver>>,
     inspector: Option<Arc<dyn MediaInspector>>,
     tag_reader: Option<Arc<dyn TagReader>>,
+    track_resolver: Option<Arc<dyn TrackResolver>>,
     /// Matches picked by the user: (category, title key) → database id.
     matches: HashMap<(Category, String), u64>,
 }
@@ -274,6 +276,7 @@ impl RenameService {
             movie_resolver: None,
             inspector: None,
             tag_reader: None,
+            track_resolver: None,
             matches: HashMap::new(),
         }
     }
@@ -287,6 +290,13 @@ impl RenameService {
     /// Enables music (audio files, named from their tags).
     pub fn with_tag_reader(mut self, reader: Arc<dyn TagReader>) -> Self {
         self.tag_reader = Some(reader);
+        self
+    }
+
+    /// Completes incomplete music tags online (album, year, track number); files without tags
+    /// are looked up by the `Artist - Title` in their name.
+    pub fn with_track_resolver(mut self, resolver: Arc<dyn TrackResolver>) -> Self {
+        self.track_resolver = Some(resolver);
         self
     }
 
@@ -440,7 +450,7 @@ impl RenameService {
         let release = self.parser.parse(&name);
         let kind = media_kind(path);
         let found = if kind == Some(MediaKind::Audio) {
-            self.identify_track(path, formats)
+            self.identify_track(path, formats, warnings)
         } else {
             self.identify(&release, formats)
         };
@@ -590,6 +600,7 @@ impl RenameService {
         &self,
         path: &Path,
         formats: &'f Formats,
+        warnings: &mut Vec<String>,
     ) -> Result<(Identified, &'f Format), SkipReason> {
         let format = formats
             .music
@@ -599,11 +610,33 @@ impl RenameService {
             .tag_reader
             .as_ref()
             .ok_or(SkipReason::OtherKind("music"))?;
-        let track = reader
+        let mut track = reader
             .read_tags(path)
             .map_err(|e| SkipReason::TagsUnreadable(e.to_string()))?
-            .filter(Track::is_identified)
-            .ok_or(SkipReason::NoTags)?;
+            .unwrap_or_default();
+        let incomplete = !track.is_identified()
+            || track.album.is_none()
+            || track.year.is_none()
+            || track.track.is_none();
+        if let (Some(resolver), true) = (&self.track_resolver, incomplete) {
+            // Without tags, the file name may say who and what it is.
+            let query = if track.is_identified() {
+                track.clone()
+            } else {
+                fill_track(track.clone(), track_from_name(path))
+            };
+            if query.is_identified() {
+                match resolver.resolve_track(&query) {
+                    // Tags win; the database fills the gaps.
+                    Ok(Some(found)) => track = fill_track(track, found),
+                    Ok(None) => {}
+                    Err(e) => warnings.push(format!("MusicBrainz lookup failed: {e}")),
+                }
+            }
+        }
+        if !track.is_identified() {
+            return Err(SkipReason::NoTags);
+        }
         Ok((Identified::Track(track), format))
     }
 
@@ -697,6 +730,55 @@ fn mark_duplicates(items: &mut [PlanItem]) {
     }
 }
 
+/// Every field of `base` that is missing, taken from `other`.
+fn fill_track(base: Track, other: Track) -> Track {
+    let text = |a: Option<String>, b: Option<String>| a.filter(|s| !s.trim().is_empty()).or(b);
+    Track {
+        artist: text(base.artist, other.artist),
+        album_artist: text(base.album_artist, other.album_artist),
+        album: text(base.album, other.album),
+        title: text(base.title, other.title),
+        track: base.track.or(other.track),
+        track_total: base.track_total.or(other.track_total),
+        disc: base.disc.or(other.disc),
+        disc_total: base.disc_total.or(other.disc_total),
+        year: base.year.or(other.year),
+        genre: text(base.genre, other.genre),
+    }
+}
+
+/// Artist and title from a file name like `03 - Queen - Bohemian Rhapsody` (first and last part).
+fn track_from_name(path: &Path) -> Track {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let digits = stem.chars().take_while(char::is_ascii_digit).count();
+    let rest = if (1..=3).contains(&digits) {
+        let after = &stem[digits..];
+        if after.starts_with([' ', '.', '-', '_']) {
+            after.trim_start_matches([' ', '.', '-', '_'])
+        } else {
+            stem.as_str()
+        }
+    } else {
+        stem.as_str()
+    };
+    let parts: Vec<&str> = rest
+        .split(" - ")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [artist, .., title] => Track {
+            artist: Some(artist.to_string()),
+            title: Some(title.to_string()),
+            ..Default::default()
+        },
+        _ => Track::default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,6 +865,136 @@ mod tests {
             },
         );
         service(fs(files)).with_tag_reader(Arc::new(reader))
+    }
+
+    /// Knows one song; records what it was asked.
+    #[derive(Default)]
+    struct OneSong {
+        asked: std::sync::Mutex<Vec<String>>,
+        broken: bool,
+    }
+
+    impl TrackResolver for OneSong {
+        fn resolve_track(&self, track: &Track) -> Result<Option<Track>, PortError> {
+            let artist = track.artist.clone().unwrap_or_default();
+            let title = track.title.clone().unwrap_or_default();
+            self.asked.lock().unwrap().push(format!("{artist}|{title}"));
+            if self.broken {
+                return Err(PortError("timeout".into()));
+            }
+            Ok((artist == "Queen" && title.eq_ignore_ascii_case("bohemian rhapsody")).then(queen))
+        }
+    }
+
+    #[test]
+    fn incomplete_or_missing_tags_are_completed_online() {
+        let files = [
+            "/in/no album.flac",
+            "/in/track11.MP3",
+            "/in/03 - Queen - BOHEMIAN RHAPSODY.ogg",
+            "/in/Nobody - Nothing.mp3",
+            "/in/untagged.mp3",
+        ];
+        let reader = StubTagReader::default()
+            .with(
+                "/in/no album.flac",
+                Track {
+                    artist: Some("Queen".into()),
+                    title: Some("Bohemian Rhapsody".into()),
+                    genre: Some("Rock".into()),
+                    ..Default::default()
+                },
+            )
+            .with("/in/track11.MP3", queen());
+        let songs = Arc::new(OneSong::default());
+        let s = service(fs(&files))
+            .with_tag_reader(Arc::new(reader))
+            .with_track_resolver(songs.clone());
+        let plan = s.plan(&[PathBuf::from("/in")], &music_format(), &SLASH);
+        let outcome = |name: &str| {
+            plan.iter()
+                .find(|i| i.source.ends_with(name))
+                .unwrap()
+                .outcome
+                .clone()
+        };
+        let renamed = |target: &str| PlanOutcome::Rename {
+            target: PathBuf::from(target),
+            failures: vec![],
+        };
+        assert_eq!(
+            outcome("no album.flac"),
+            renamed("/music/Queen/A Night at the Opera (1975)/11 - Bohemian Rhapsody.flac")
+        );
+        assert_eq!(
+            outcome("03 - Queen - BOHEMIAN RHAPSODY.ogg"),
+            renamed("/music/Queen/A Night at the Opera (1975)/11 - Bohemian Rhapsody.ogg"),
+            "no tags: name from the file name, spelling from the database"
+        );
+        assert_eq!(
+            outcome("Nobody - Nothing.mp3"),
+            PlanOutcome::Skip(SkipReason::NoTags)
+        );
+        assert_eq!(
+            outcome("untagged.mp3"),
+            PlanOutcome::Skip(SkipReason::NoTags)
+        );
+        let mut asked = songs.asked.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(
+            asked,
+            vec![
+                "Nobody|Nothing",
+                "Queen|BOHEMIAN RHAPSODY",
+                "Queen|Bohemian Rhapsody"
+            ],
+            "complete tags and names without artist are not looked up"
+        );
+    }
+
+    #[test]
+    fn a_failed_music_lookup_keeps_the_tags_and_warns() {
+        let reader = StubTagReader::default().with(
+            "/in/a.mp3",
+            Track {
+                artist: Some("Queen".into()),
+                title: Some("Bohemian Rhapsody".into()),
+                ..Default::default()
+            },
+        );
+        let s = service(fs(&["/in/a.mp3"]))
+            .with_tag_reader(Arc::new(reader))
+            .with_track_resolver(Arc::new(OneSong {
+                broken: true,
+                ..Default::default()
+            }));
+        let plan = s.plan(&[PathBuf::from("/in")], &music_format(), &SLASH);
+        assert!(
+            matches!(plan[0].outcome, PlanOutcome::Rename { .. }),
+            "{plan:?}"
+        );
+        assert_eq!(plan[0].warnings, vec!["MusicBrainz lookup failed: timeout"]);
+    }
+
+    #[test]
+    fn artist_and_title_from_file_names() {
+        let name = |n: &str| {
+            let t = track_from_name(Path::new(n));
+            (t.artist.unwrap_or_default(), t.title.unwrap_or_default())
+        };
+        assert_eq!(
+            name("/a/01 - Queen - Love of My Life.flac"),
+            ("Queen".into(), "Love of My Life".into())
+        );
+        assert_eq!(
+            name("/a/Queen - Opera - 02 - Love.mp3"),
+            ("Queen".into(), "Love".into())
+        );
+        assert_eq!(name("/a/02. Love.mp3"), (String::new(), String::new()));
+        assert_eq!(
+            name("/a/2001 - A Space Odyssey.mp3"),
+            ("2001".into(), "A Space Odyssey".into())
+        );
     }
 
     fn music_format() -> Formats {

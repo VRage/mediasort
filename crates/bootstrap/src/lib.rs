@@ -17,6 +17,7 @@ use mediasort_infra::{
     ShellScriptRunner, SystemClock,
 };
 use mediasort_providers::http::UreqHttpClient;
+use mediasort_providers::musicbrainz::MusicBrainzResolver;
 use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
 use mediasort_providers::tmdb_meta::TmdbMetadata;
 use mediasort_providers::tmdb_movie::TmdbMovieResolver;
@@ -182,6 +183,11 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
     )
     .with_movie_resolver(movies.clone())
     .with_tag_reader(Arc::new(LoftyTagReader));
+    if settings.musicbrainz.enabled && !overrides.offline {
+        service = service.with_track_resolver(Arc::new(MusicBrainzResolver::new(Arc::new(
+            UreqHttpClient::new(),
+        ))));
+    }
     if !overrides.no_media_info {
         let ffprobe = overrides
             .ffprobe

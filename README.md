@@ -137,8 +137,14 @@ For long formats edit the file directly (use single-quoted TOML strings `'...'` 
 
 ## Music
 
-Audio files (`mp3 flac m4a aac ogg oga opus wav aif aiff ape mpc wv`) are named from their own tags –
-no file name parsing, no online lookup (yet). Files without artist and title tags are skipped.
+Audio files (`mp3 flac m4a aac ogg oga opus wav aif aiff ape mpc wv`) are named from their own tags.
+When album, year or track number is missing, mediasort completes them from
+[MusicBrainz](https://musicbrainz.org) (free, no key): it prefers the original official studio album
+and its first release year, unless the tags name another album. Files without tags are looked up by
+their name (`03 - Queen - Bohemian Rhapsody.mp3` → artist and title); without a match they are
+skipped. Tags always win over MusicBrainz; the files themselves are not changed. MusicBrainz allows
+one request per second, so the first preview of a large untagged folder takes a while. Turn it off
+in Settings (`musicbrainz.enabled = false`); `--offline` skips it too.
 Format `formats.music` (Formats tab, or `--music-format EXPR` / `--music-format-file FILE`), default:
 
 ```

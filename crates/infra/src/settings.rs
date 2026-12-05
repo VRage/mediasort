@@ -22,6 +22,7 @@ pub struct Settings {
     pub general: General,
     pub formats: Formats,
     pub tmdb: Tmdb,
+    pub musicbrainz: MusicBrainz,
     pub ffprobe: Ffprobe,
     pub watch: Watch,
     pub web: Web,
@@ -102,6 +103,19 @@ pub struct Formats {
 #[serde(default)]
 pub struct Tmdb {
     pub api_key: String,
+}
+
+/// Completing music tags online (no key needed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MusicBrainz {
+    pub enabled: bool,
+}
+
+impl Default for MusicBrainz {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// `mediasort serve` (web UI) and the desktop app.
@@ -255,6 +269,11 @@ music = '{n}/{album}{" ("+y+")"}/{pi.pad(2)+" - "}{t}'
 # Free API key from https://www.themoviedb.org/settings/api (v3 key or v4 read access token)
 api_key = ""
 
+[musicbrainz]
+# Complete music files with missing album, year or track number (and files without tags, from an
+# "Artist - Title" file name) from MusicBrainz. Free, no key; one request per second.
+enabled = true
+
 [ffprobe]
 # ffprobe executable (part of FFmpeg) used to read media info
 path = "ffprobe"
@@ -353,6 +372,7 @@ pub const KEYS: &[&str] = &[
     "formats.movie",
     "formats.music",
     "tmdb.api_key",
+    "musicbrainz.enabled",
     "ffprobe.path",
     "watch.folders",
     "watch.action",
@@ -432,6 +452,15 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
                 })?;
             value(seconds)
         }
+        "musicbrainz.enabled" => match new_value.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => value(true),
+            "false" | "no" | "off" | "0" => value(false),
+            _ => {
+                return Err(SettingsError(format!(
+                    "{key} must be true or false, got '{new_value}'"
+                )));
+            }
+        },
         "web.listen" => {
             new_value
                 .trim()
@@ -664,6 +693,10 @@ mod tests {
         set(&path, "formats.music", "M:/{n}/{t}").unwrap();
         assert_eq!(load(&path).unwrap().formats.music, "M:/{n}/{t}");
         assert_eq!(s.ffprobe.path, "/usr/bin/ffprobe");
+        assert!(s.musicbrainz.enabled, "on by default");
+        set(&path, "musicbrainz.enabled", "Off").unwrap();
+        assert!(!load(&path).unwrap().musicbrainz.enabled);
+        assert!(set(&path, "musicbrainz.enabled", "maybe").is_err());
 
         assert!(
             set(&path, "tmdb.secret", "x")

@@ -150,6 +150,12 @@ pub trait TagReader: Send + Sync {
     fn read_tags(&self, path: &Path) -> Result<Option<Track>, PortError>;
 }
 
+/// Completes music tags from an online database (MusicBrainz).
+pub trait TrackResolver: Send + Sync {
+    /// The best match for the artist and title (and album, if known) of `track`.
+    fn resolve_track(&self, track: &Track) -> Result<Option<Track>, PortError>;
+}
+
 /// Finds the movie a parsed release refers to (online database or offline).
 pub trait MovieResolver: Send + Sync {
     fn resolve_movie(&self, release: &ReleaseInfo) -> Result<Option<Movie>, PortError>;

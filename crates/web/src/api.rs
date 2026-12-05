@@ -96,6 +96,7 @@ pub struct SettingsView {
     /// Masked (`****1234`); the key itself never leaves the server.
     tmdb_key: String,
     has_tmdb_key: bool,
+    musicbrainz: bool,
     ffprobe: String,
     watch_folders: Vec<String>,
     watch_action: String,
@@ -116,6 +117,7 @@ fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
         music_format: s.formats.music.clone(),
         tmdb_key: s.masked().tmdb.api_key,
         has_tmdb_key: s.has_tmdb_key(),
+        musicbrainz: s.musicbrainz.enabled,
         ffprobe: s.ffprobe.path.clone(),
         watch_folders: s.watch.folders.clone(),
         watch_action: s.watch.action.clone(),
