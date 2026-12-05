@@ -28,6 +28,9 @@ is empty there. mediasort supports it as the zero-padded season (`01`), plus `s.
 | hdr | HDR10 / Dolby Vision … | ☑ |
 | ac | audio codec | ☑ |
 
+`n`, `y`, `t`, `localize.*`, `absolute`, `anime` and the ids come from TMDb when an API key is set;
+offline only the file name is used (`t` and translations stay empty, `n` is the parsed title).
+
 ## Priority 2 – general / episode / movie
 Done (☑): e, sxe, ny, absolute, special, regular, anime, type, id, tmdbid, tvdbid, imdbid, primaryTitle
 Open: d, startdate, es, sn, sy, sc, di, dc, age, alias, pc, subt, az, actors, director, collection,

@@ -6,12 +6,16 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use clap::Args;
+use mediasort_application::ports::EpisodeResolver;
 use mediasort_application::rename::{
     ExecResult, PlanItem, PlanOutcome, RenameAction, RenameService,
 };
 use mediasort_application::resolver::ParsedNameResolver;
 use mediasort_format::{Format, RenderOptions};
+use mediasort_infra::settings::Settings;
 use mediasort_infra::{FfprobeInspector, LocalFileSystem, ReleaseNameParser};
+use mediasort_providers::http::UreqHttpClient;
+use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
 
 use crate::commands::{FormatSource, describe};
 
@@ -28,9 +32,13 @@ pub struct RenameArgs {
     #[arg(long, default_value = "test", value_parser = parse_action)]
     pub action: RenameAction,
 
-    /// ffprobe executable used to read media info
-    #[arg(long, default_value = "ffprobe")]
-    pub ffprobe: PathBuf,
+    /// ffprobe executable used to read media info (default: ffprobe.path from the settings)
+    #[arg(long)]
+    pub ffprobe: Option<PathBuf>,
+
+    /// Do not query online databases; trust the file name only
+    #[arg(long)]
+    pub offline: bool,
 
     /// Do not read media info (vf, ac, audio languages … stay empty)
     #[arg(long)]
@@ -58,16 +66,44 @@ fn label(action: RenameAction) -> &'static str {
     }
 }
 
-pub fn run(args: &RenameArgs, out: &mut dyn Write) -> Result<()> {
-    let source = args.source.load()?;
+/// TMDb when an API key is configured (and not `--offline`), else the file name only.
+fn resolver(
+    args: &RenameArgs,
+    settings: &Settings,
+) -> (Arc<dyn EpisodeResolver>, Option<&'static str>) {
+    if !args.offline && settings.has_tmdb_key() {
+        let client = TmdbClient::new(
+            Arc::new(UreqHttpClient::new()),
+            settings.tmdb.api_key.clone(),
+        );
+        let tmdb = TmdbEpisodeResolver::new(client, settings.language(), settings.localize());
+        return (Arc::new(tmdb), None);
+    }
+    let note = (!args.offline).then_some(OFFLINE_NOTE);
+    (Arc::new(ParsedNameResolver), note)
+}
+
+const OFFLINE_NOTE: &str = "Offline: no TMDb API key set, titles and translations stay empty (mediasort config set tmdb.api_key <KEY>).";
+
+pub fn run(args: &RenameArgs, settings: &Settings, out: &mut dyn Write) -> Result<()> {
+    let source = if args.source.is_given() {
+        args.source.load()?
+    } else {
+        settings.formats.series.clone()
+    };
     let format = Format::parse(&source).map_err(|e| anyhow!(describe(&source, &e)))?;
+    let (resolver, note) = resolver(args, settings);
     let mut service = RenameService::new(
         Arc::new(LocalFileSystem),
         Arc::new(ReleaseNameParser),
-        Arc::new(ParsedNameResolver),
+        resolver,
     );
     if !args.no_media_info {
-        service = service.with_inspector(Arc::new(FfprobeInspector::new(args.ffprobe.clone())));
+        let ffprobe = args
+            .ffprobe
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&settings.ffprobe.path));
+        service = service.with_inspector(Arc::new(FfprobeInspector::new(ffprobe)));
     }
     let options = RenderOptions {
         separator: args.separator.unwrap_or(MAIN_SEPARATOR),
@@ -76,6 +112,9 @@ pub fn run(args: &RenameArgs, out: &mut dyn Write) -> Result<()> {
     if plan.is_empty() {
         writeln!(out, "No media files found.")?;
         return Ok(());
+    }
+    if let Some(note) = note {
+        writeln!(out, "{note}")?;
     }
     let results = service.execute(&plan, args.action);
     report(out, &plan, &results, args)
@@ -147,8 +186,20 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    /// Runs with a settings file that does not exist (defaults, no API key → no network).
     fn run_args(args: &[&str]) -> anyhow::Result<String> {
-        let cli = Cli::try_parse_from(std::iter::once("mediasort").chain(args.iter().copied()))?;
+        let none = std::env::temp_dir()
+            .join("mediasort-no-such-dir-7f3a")
+            .join("config.toml");
+        run_with_config(&none, args)
+    }
+
+    fn run_with_config(config: &Path, args: &[&str]) -> anyhow::Result<String> {
+        let cli = Cli::try_parse_from(
+            ["mediasort", "--config", config.to_str().unwrap()]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
         let mut out = Vec::new();
         run(cli, &mut out)?;
         Ok(String::from_utf8(out)?)
@@ -324,5 +375,61 @@ mod tests {
         .unwrap();
         assert!(out.contains("[FAIL] "), "{out}");
         assert!(out.contains("0 renamed, 0 skipped, 1 failed"), "{out}");
+    }
+
+    #[test]
+    fn format_and_ffprobe_come_from_settings() {
+        let dir = library();
+        let input = dir.path().join("in").join("Dark.S01E02.mkv");
+        let config = dir.path().join("config.toml");
+        fs::write(
+            &config,
+            "[formats]
+series = '{n} [{s00e00}]{\"_\"+vf}'
+[ffprobe]
+path = 'no-such-ffprobe-xyz'
+",
+        )
+        .unwrap();
+        let out = run_with_config(&config, &["rename", s(&input)]).unwrap();
+        assert!(out.contains("Dark [S01E02].mkv"), "{out}");
+        assert!(
+            out.contains("no-such-ffprobe-xyz"),
+            "ffprobe path from settings: {out}"
+        );
+        assert!(out.contains("Offline: no TMDb API key set"), "{out}");
+    }
+
+    #[test]
+    fn offline_flag_skips_tmdb_and_note() {
+        let dir = library();
+        let input = dir.path().join("in").join("Dark.S01E02.mkv");
+        let config = dir.path().join("config.toml");
+        fs::write(
+            &config,
+            "[tmdb]
+api_key = 'some-key'
+",
+        )
+        .unwrap();
+        let out = run_with_config(
+            &config,
+            &["rename", s(&input), "--offline", "--no-media-info"],
+        )
+        .unwrap();
+        assert!(
+            out.contains("Dark - S01E02 - .mkv") || out.contains("1 to rename"),
+            "{out}"
+        );
+        assert!(!out.contains("Offline:"), "{out}");
+    }
+
+    #[test]
+    fn invalid_settings_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        fs::write(&config, "[broken").unwrap();
+        let err = run_with_config(&config, &["rename", s(dir.path())]).unwrap_err();
+        assert!(err.to_string().contains("invalid settings"), "{err}");
     }
 }

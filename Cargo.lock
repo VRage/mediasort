@@ -418,6 +418,7 @@ dependencies = [
  "mediasort-domain",
  "mediasort-format",
  "mediasort-infra",
+ "mediasort-providers",
  "tempfile",
 ]
 

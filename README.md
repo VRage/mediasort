@@ -7,8 +7,9 @@ Windows, Linux, QNAP and Docker.
 - Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Format binding coverage: [docs/FORMAT-BINDINGS.md](docs/FORMAT-BINDINGS.md)
 
-Status: early development. Episodes are recognized from file names (offline, no online database yet);
-media info is read with `ffprobe` (FFmpeg must be installed).
+Status: early development. Series episodes are recognized from file names and looked up on
+[TMDb](https://www.themoviedb.org) (free API key required, see *Settings*); media info is read with
+`ffprobe` (FFmpeg must be installed).
 
 ## Build
 
@@ -41,6 +42,32 @@ Check a format for syntax errors:
 .\target\release\mediasort.exe check -f "{n} - {s00e00} - {t}"
 ```
 
+## Settings
+
+Settings live in a TOML file: `%APPDATA%\mediasort\config.toml` on Windows,
+`~/.config/mediasort/config.toml` on Linux/QNAP/Docker, or wherever `MEDIASORT_CONFIG` / `--config FILE` points.
+
+```powershell
+.	argetelease\mediasort.exe config init          # create a commented file with the defaults
+.	argetelease\mediasort.exe config path          # where is it?
+.	argetelease\mediasort.exe config show          # effective settings, API key masked
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `general.language` | `en` | language of `{n}` and `{t}` |
+| `general.localize` | `["de"]` | languages for `{localize.de.n}` / `{localize.de.t}` |
+| `formats.series` | `{n} ({y})/Season {s.pad(2)}/{n} - {s00e00} - {t}` | format used when `rename` gets no `-f`/`-F` |
+| `tmdb.api_key` | empty | TMDb v3 API key or v4 read access token |
+| `ffprobe.path` | `ffprobe` | ffprobe executable |
+
+**TMDb key:** create a free account on themoviedb.org, then *Settings → API* and request a key.
+Put it into the file with an editor (or `config set tmdb.api_key <KEY>` – note that this ends up in
+your shell history). Without a key `rename` works offline: episode titles and translations stay empty.
+
+Change other values with `config set`, e.g. `config set general.localize de,fr`.
+For long formats edit the file directly (use single-quoted TOML strings `'...'` so backslashes stay as they are).
+
 ## Rename files
 
 Test mode is the default – it only shows what would happen:
@@ -51,7 +78,8 @@ Test mode is the default – it only shows what would happen:
 
 Apply with `--action move` (or `copy`, `hardlink`). Folders are searched recursively; subtitles
 (`Show.S01E01.de.srt`) are renamed with their video's media info and `{lang}`.
-Options: `--explain` (list empty blocks), `--no-media-info`, `--ffprobe PATH`.
+Without `-f`/`-F` the format `formats.series` from the settings is used.
+Options: `--explain` (list empty blocks), `--no-media-info`, `--ffprobe PATH`, `--offline` (no TMDb).
 Existing target files are never overwritten.
 
 **Windows PowerShell 5.1:** double quotes inside an argument are stripped when calling programs.

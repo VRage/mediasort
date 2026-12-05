@@ -21,8 +21,20 @@ use crate::parse::{self, LangText};
     about = "Classify, rename and move media files"
 )]
 pub struct Cli {
+    /// Settings file (default: $MEDIASORT_CONFIG or the user's config folder)
+    #[arg(long, global = true, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl Cli {
+    pub fn config_path(&self) -> PathBuf {
+        self.config
+            .clone()
+            .unwrap_or_else(mediasort_infra::settings::default_config_path)
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -35,17 +47,15 @@ pub enum Command {
     Check(FormatSource),
     /// Rename media files (test mode by default: nothing is changed)
     Rename(crate::rename_cmd::RenameArgs),
+    /// Show or edit the settings (API keys, languages, default format, ffprobe path)
+    #[command(subcommand)]
+    Config(crate::config_cmd::ConfigCommand),
 }
 
 #[derive(Args, Debug)]
 pub struct FormatSource {
     /// Format expression, e.g. "{n} - {s00e00} - {t}"
-    #[arg(
-        short,
-        long,
-        required_unless_present = "format_file",
-        conflicts_with = "format_file"
-    )]
+    #[arg(short, long, conflicts_with = "format_file")]
     pub format: Option<String>,
 
     /// Read the format from a file (avoids shell quoting problems)
@@ -54,6 +64,10 @@ pub struct FormatSource {
 }
 
 impl FormatSource {
+    pub(crate) fn is_given(&self) -> bool {
+        self.format.is_some() || self.format_file.is_some()
+    }
+
     pub(crate) fn load(&self) -> Result<String> {
         match (&self.format, &self.format_file) {
             (Some(format), _) => Ok(format.clone()),
@@ -251,8 +265,13 @@ pub(crate) fn describe(format: &str, error: &ParseError) -> String {
 }
 
 pub fn run(cli: Cli, out: &mut dyn Write) -> Result<()> {
+    let config_path = cli.config_path();
     match cli.command {
-        Command::Rename(args) => crate::rename_cmd::run(&args, out)?,
+        Command::Config(command) => crate::config_cmd::run(&command, &config_path, out)?,
+        Command::Rename(args) => {
+            let settings = mediasort_infra::settings::load(&config_path)?;
+            crate::rename_cmd::run(&args, &settings, out)?
+        }
         Command::Check(source) => {
             let format = source.load()?;
             check_format(&format).map_err(|e| anyhow!(describe(&format, &e)))?;

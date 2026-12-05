@@ -1,0 +1,137 @@
+//! `mediasort config`: show and edit the settings file.
+
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::Result;
+use clap::Subcommand;
+use mediasort_infra::settings;
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCommand {
+    /// Print the location of the settings file
+    Path,
+    /// Create a commented settings file with the defaults
+    Init {
+        /// Overwrite an existing file
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the effective settings (API keys masked)
+    Show,
+    /// Change one setting, e.g. `config set tmdb.api_key <KEY>`
+    Set {
+        /// general.language, general.localize, formats.series, tmdb.api_key or ffprobe.path
+        key: String,
+        /// New value (general.localize: comma-separated, e.g. "de,fr")
+        value: String,
+    },
+}
+
+pub fn run(command: &ConfigCommand, path: &Path, out: &mut dyn Write) -> Result<()> {
+    match command {
+        ConfigCommand::Path => writeln!(out, "{}", path.display())?,
+        ConfigCommand::Init { force } => {
+            settings::init(path, *force)?;
+            writeln!(out, "Created {}", path.display())?;
+        }
+        ConfigCommand::Show => {
+            let current = settings::load(path)?;
+            if path.exists() {
+                writeln!(out, "# {}", path.display())?;
+            } else {
+                writeln!(out, "# {} does not exist, showing defaults", path.display())?;
+            }
+            write!(out, "{}", current.to_masked_toml())?;
+        }
+        ConfigCommand::Set { key, value } => {
+            settings::set(path, key, value)?;
+            // Never echo secrets.
+            writeln!(out, "Set {key} in {}", path.display())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::commands::{Cli, run};
+    use clap::Parser;
+    use std::path::Path;
+
+    fn run_with(config: &Path, args: &[&str]) -> anyhow::Result<String> {
+        let cli = Cli::try_parse_from(
+            ["mediasort", "--config", config.to_str().unwrap()]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
+        let mut out = Vec::new();
+        run(cli, &mut out)?;
+        Ok(String::from_utf8(out)?)
+    }
+
+    #[test]
+    fn path_init_show_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("mediasort").join("config.toml");
+
+        assert_eq!(
+            run_with(&config, &["config", "path"]).unwrap().trim(),
+            config.display().to_string()
+        );
+        assert!(
+            run_with(&config, &["config", "show"])
+                .unwrap()
+                .contains("does not exist, showing defaults")
+        );
+
+        assert!(
+            run_with(&config, &["config", "init"])
+                .unwrap()
+                .starts_with("Created ")
+        );
+        assert!(
+            run_with(&config, &["config", "init"])
+                .unwrap_err()
+                .to_string()
+                .contains("already exists")
+        );
+        assert!(run_with(&config, &["config", "init", "--force"]).is_ok());
+
+        let out = run_with(&config, &["config", "set", "tmdb.api_key", "abcdefgh1234"]).unwrap();
+        assert!(out.starts_with("Set tmdb.api_key in "), "{out}");
+        assert!(!out.contains("abcdefgh"), "key is not echoed");
+
+        let shown = run_with(&config, &["config", "show"]).unwrap();
+        assert!(shown.contains("****1234"), "{shown}");
+        assert!(!shown.contains("abcdefgh"), "{shown}");
+        assert!(shown.contains("language = \"en\""), "{shown}");
+
+        assert!(
+            run_with(&config, &["config", "set", "nope", "x"])
+                .unwrap_err()
+                .to_string()
+                .contains("unknown key")
+        );
+    }
+
+    #[test]
+    fn config_option_is_global() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("c.toml");
+        let cli = Cli::try_parse_from([
+            "mediasort",
+            "config",
+            "path",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        run(cli, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap().trim(),
+            config.display().to_string()
+        );
+    }
+}

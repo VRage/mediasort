@@ -1,6 +1,7 @@
 //! `mediasort` command line – the composition root. It only parses arguments and calls use cases.
 
 mod commands;
+mod config_cmd;
 mod parse;
 mod rename_cmd;
 

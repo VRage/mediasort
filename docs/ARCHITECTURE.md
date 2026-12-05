@@ -10,12 +10,12 @@ The Rust equivalent of the C# "MVVM + interfaces + DI" approach:
 
 | C# concept            | mediasort                                                    |
 |-----------------------|--------------------------------------------------------------|
-| Interface             | `trait` (a *port*), defined in `domain`                      |
+| Interface             | `trait` (a *port*), defined in `application::ports`          |
 | Implementation        | struct implementing the trait (an *adapter*), in `providers`/`infra` |
 | ViewModel / Service   | use case in `application`, UI-agnostic                       |
 | View                  | `cli`, `daemon`, later `web` – thin, only calls use cases    |
-| DI container          | constructor injection (`Box<dyn Port>` / generics) in each binary's `main` (composition root) |
-| Moq                   | `mockall` (`#[automock]` on port traits)                     |
+| DI container          | constructor injection (`Arc<dyn Port>`) in each binary's composition root |
+| Moq                   | hand-written fakes implementing the port traits              |
 
 Dependencies always point **inwards**:
 
@@ -35,6 +35,13 @@ Dependencies always point **inwards**:
 The **ports** (traits the use cases depend on) live in `mediasort-application::ports`:
 `FileSystem`, `ReleaseParser`, `MediaInspector`, `EpisodeResolver`. Use cases receive them as
 `Arc<dyn Port>` in their constructor; tests inject in-memory fakes (`application::testing`).
+
+Adapters may have ports of their own: the providers talk HTTP only through
+`providers::http::HttpClient` (real implementation: `UreqHttpClient`, rustls). `TmdbEpisodeResolver`
+implements `EpisodeResolver` on top of `TmdbClient`. The CLI picks it when `tmdb.api_key` is set,
+otherwise the offline `ParsedNameResolver`.
+
+Settings (`infra::settings`, TOML) are read by the composition root only; use cases get plain values.
 
 ## Crates
 
@@ -67,5 +74,6 @@ See `FORMAT-BINDINGS.md` for the coverage tracker.
 ## Testing
 
 TDD: red → green → refactor, one commit per cycle.
-Unit tests live next to the code (`#[cfg(test)] mod tests`); adapters that talk HTTP are tested
-against `wiremock`, never the real internet.
+Unit tests live next to the code (`#[cfg(test)] mod tests`). Adapters that talk HTTP are tested
+with a fake `HttpClient` (canned JSON per request) and the `ureq` adapter against a local
+`TcpListener`, never the real internet.
