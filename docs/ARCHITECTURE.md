@@ -65,7 +65,8 @@ Settings (`infra::settings`, TOML) are read by the composition root only; use ca
 | `mediasort-infra`     | Local file system, system clock, `ffprobe` media inspector, settings (TOML) |
 | `mediasort-bootstrap` | Composition root shared by CLI and web: builds `RenameService` from settings + overrides |
 | `mediasort-web`       | `mediasort serve`: axum JSON API (thin handlers over the use cases) + embedded HTML/JS/CSS front end; watcher on a background thread with an activity log |
-| `mediasort-cli`       | `mediasort rename|watch|serve|preview|check|config` |
+| `mediasort-cli`       | `mediasort rename|watch|serve|preview|check|config|shell` (`shell`: Explorer context menu in `HKCU\Software\Classes`) |
+| `mediasort-desktop`   | `mediasortw.exe` (Windows): tray icon (tray-icon), WebView2 window (tao + wry) with native drag & drop, single instance. Runs the web server in-process; later starts forward `open`/`watch-add` over HTTP (`/api/open`, `/api/watch/folders`). Platform-independent parts (arguments, instance client, icon) are in its library and unit-tested |
 
 ## Format engine
 

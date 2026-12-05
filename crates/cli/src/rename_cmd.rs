@@ -1,13 +1,13 @@
 //! `mediasort rename`: composes the real adapters and runs the rename use case.
 //! The composition (formats, resolvers, inspector) is shared with `mediasort watch`.
 
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use clap::Args;
 use mediasort_application::rename::{ExecResult, PlanItem, PlanOutcome, RenameAction};
-use mediasort_bootstrap::{Overrides, Setup};
+use mediasort_bootstrap::{Kind, Overrides, Setup};
 use mediasort_infra::settings::Settings;
 
 use crate::commands::{FormatSource, describe, read_format};
@@ -59,6 +59,22 @@ pub struct RenameArgs {
     /// test (only show), move, copy or hardlink
     #[arg(long, default_value = "test", value_parser = parse_action)]
     pub action: RenameAction,
+
+    /// Which files: auto (episodes and movies), series (only episodes) or movie (only movies)
+    #[arg(long = "as", value_name = "KIND", default_value = "auto", value_parser = parse_kind)]
+    pub kind: Kind,
+
+    /// Show the plan first and ask before applying the action
+    #[arg(long)]
+    pub confirm: bool,
+
+    /// Wait for Enter at the end (for windows opened from the Explorer context menu)
+    #[arg(long)]
+    pub pause: bool,
+}
+
+fn parse_kind(value: &str) -> Result<Kind, String> {
+    value.parse()
 }
 
 pub(crate) fn parse_action(value: &str) -> Result<RenameAction, String> {
@@ -75,7 +91,7 @@ fn label(action: RenameAction) -> &'static str {
 }
 
 /// Composition root: command line options over settings.
-pub(crate) fn compose(args: &ProcessArgs, settings: &Settings) -> Result<Setup> {
+pub(crate) fn compose(args: &ProcessArgs, kind: Kind, settings: &Settings) -> Result<Setup> {
     let overrides = Overrides {
         series_format: read_format(
             args.source.format.as_ref(),
@@ -86,16 +102,44 @@ pub(crate) fn compose(args: &ProcessArgs, settings: &Settings) -> Result<Setup> 
         offline: args.offline,
         no_media_info: args.no_media_info,
         separator: args.separator,
+        kind,
     };
     mediasort_bootstrap::compose(settings, &overrides)
         .map_err(|e| anyhow!("{} format: {}", e.kind, describe(&e.format, &e.error)))
 }
 
-pub fn run(args: &RenameArgs, settings: &Settings, out: &mut dyn Write) -> Result<()> {
-    let setup = compose(&args.process, settings)?;
-    let plan = setup
-        .service
-        .plan(&args.inputs, &setup.formats, &setup.options);
+pub fn run(
+    args: &RenameArgs,
+    settings: &Settings,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let result = run_inner(args, settings, input, out);
+    if args.pause {
+        if let Err(e) = &result {
+            writeln!(out, "error: {e:#}")?;
+        }
+        write!(
+            out,
+            "
+Press Enter to close."
+        )?;
+        out.flush()?;
+        let mut line = String::new();
+        input.read_line(&mut line)?;
+    }
+    result
+}
+
+fn run_inner(
+    args: &RenameArgs,
+    settings: &Settings,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let setup = compose(&args.process, args.kind, settings)?;
+    let inputs: Vec<PathBuf> = args.inputs.iter().map(|p| repair_quoted(p)).collect();
+    let plan = setup.service.plan(&inputs, &setup.formats, &setup.options);
     if plan.is_empty() {
         writeln!(out, "No media files found.")?;
         return Ok(());
@@ -103,7 +147,13 @@ pub fn run(args: &RenameArgs, settings: &Settings, out: &mut dyn Write) -> Resul
     if let Some(note) = setup.note {
         writeln!(out, "{note}")?;
     }
-    let results = setup.service.execute(&plan, args.action);
+    let confirm = args.confirm && args.action != RenameAction::Test;
+    let first = if confirm {
+        RenameAction::Test
+    } else {
+        args.action
+    };
+    let results = setup.service.execute(&plan, first);
     let mut counts = Counts::default();
     for (item, result) in plan.iter().zip(&results) {
         write_item(
@@ -111,17 +161,77 @@ pub fn run(args: &RenameArgs, settings: &Settings, out: &mut dyn Write) -> Resul
             "",
             item,
             result,
-            args.action,
+            first,
             args.process.explain,
             &mut counts,
         )?;
+    }
+    writeln!(out)?;
+    if confirm {
+        writeln!(
+            out,
+            "{} to rename, {} skipped",
+            counts.renamed, counts.skipped
+        )?;
+        if counts.renamed == 0 {
+            return Ok(());
+        }
+        write!(
+            out,
+            "{} {} file(s)? [y/N] ",
+            verb(args.action),
+            counts.renamed
+        )?;
+        out.flush()?;
+        let mut answer = String::new();
+        input.read_line(&mut answer)?;
+        if !matches!(
+            answer.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes" | "j" | "ja"
+        ) {
+            writeln!(out, "Cancelled, nothing was changed.")?;
+            return Ok(());
+        }
+        let results = setup.service.execute(&plan, args.action);
+        let mut done = Counts::default();
+        for (item, result) in plan.iter().zip(&results) {
+            match result {
+                ExecResult::Done { .. } => done.renamed += 1,
+                ExecResult::Planned { .. } | ExecResult::Skipped { .. } => {
+                    if let (PlanOutcome::Rename { .. }, ExecResult::Skipped { source, reason }) =
+                        (&item.outcome, result)
+                    {
+                        done.skipped += 1;
+                        writeln!(out, "[SKIP] {}: {reason}", source.display())?;
+                    }
+                }
+                ExecResult::Failed {
+                    source,
+                    target,
+                    error,
+                } => {
+                    done.failed += 1;
+                    writeln!(
+                        out,
+                        "[FAIL] {} -> {}: {error}",
+                        source.display(),
+                        target.display()
+                    )?;
+                }
+            }
+        }
+        writeln!(
+            out,
+            "{} renamed, {} skipped, {} failed",
+            done.renamed, done.skipped, done.failed
+        )?;
+        return Ok(());
     }
     let verb = if args.action == RenameAction::Test {
         "to rename"
     } else {
         "renamed"
     };
-    writeln!(out)?;
     writeln!(
         out,
         "{} {verb}, {} skipped, {} failed",
@@ -134,6 +244,15 @@ pub fn run(args: &RenameArgs, settings: &Settings, out: &mut dyn Write) -> Resul
         )?;
     }
     Ok(())
+}
+
+fn verb(action: RenameAction) -> &'static str {
+    match action {
+        RenameAction::Move => "Move",
+        RenameAction::Copy => "Copy",
+        RenameAction::HardLink => "Hard-link",
+        RenameAction::Test => "Test",
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +307,16 @@ pub(crate) fn write_item(
         }
     }
     Ok(())
+}
+
+/// Explorer passes a drive root as `"D:\"`; the backslash escapes the closing quote and the
+/// program receives `D:"`. Turns that back into `D:\`.
+pub fn repair_quoted(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_suffix('"') {
+        Some(rest) => PathBuf::from(format!("{rest}\\")),
+        None => path.to_path_buf(),
+    }
 }
 
 #[cfg(test)]
@@ -476,5 +605,114 @@ api_key = 'some-key'
         );
         let err = run_args(&["rename", s(&input), "-m", "{n"]).unwrap_err();
         assert!(err.to_string().contains("unclosed"), "{err}");
+    }
+
+    fn run_input(input: &str, args: &[&str]) -> anyhow::Result<String> {
+        let none = std::env::temp_dir()
+            .join("mediasort-no-such-dir-7f3a")
+            .join("config.toml");
+        let cli = Cli::try_parse_from(
+            ["mediasort", "--config", none.to_str().unwrap()]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
+        let mut out = Vec::new();
+        let result = crate::commands::run_io(
+            cli,
+            &mut std::io::Cursor::new(input.as_bytes().to_vec()),
+            &mut out,
+        );
+        let text = String::from_utf8(out)?;
+        result.map(|()| text)
+    }
+
+    #[test]
+    fn confirm_asks_before_moving() {
+        let dir = library();
+        let input = dir.path().join("in").join("Dark.S01E02.mkv");
+        let lib = dir.path().join("lib");
+        let format = format!("{}/{{n}} {{s00e00}}", s(&lib).replace('\\', "/"));
+        let args = [
+            "rename",
+            s(&input),
+            "--no-media-info",
+            "--offline",
+            "--action",
+            "move",
+            "--confirm",
+            "-f",
+            &format,
+        ];
+        let out = run_input("n\n", &args).unwrap();
+        assert!(
+            out.contains("[TEST] ") && out.contains("Move 1 file(s)? [y/N]"),
+            "{out}"
+        );
+        assert!(out.contains("Cancelled"), "{out}");
+        assert!(input.exists());
+
+        let out = run_input("j\n", &args).unwrap();
+        assert!(out.contains("1 renamed, 0 skipped, 0 failed"), "{out}");
+        assert!(lib.join("Dark S01E02.mkv").exists());
+    }
+
+    #[test]
+    fn repairs_drive_root_from_explorer() {
+        assert_eq!(
+            super::repair_quoted(Path::new(r#"D:""#)),
+            std::path::PathBuf::from(r"D:\")
+        );
+        assert_eq!(
+            super::repair_quoted(Path::new("D:/a")),
+            std::path::PathBuf::from("D:/a")
+        );
+    }
+
+    #[test]
+    fn kind_filters_files() {
+        let dir = library();
+        let input = dir.path().join("in");
+        fs::write(input.join("Inception.2010.1080p.mkv"), b"x").unwrap();
+        let out = run_args(&[
+            "rename",
+            s(&input),
+            "--no-media-info",
+            "--as",
+            "movie",
+            "-m",
+            "{ny}",
+        ])
+        .unwrap();
+        assert!(out.contains("Inception (2010).mkv"), "{out}");
+        assert_eq!(out.matches("-> ").count(), 1, "{out}");
+        assert!(out.contains("1 to rename, 3 skipped"), "{out}");
+        let out = run_args(&[
+            "rename",
+            s(&input),
+            "--no-media-info",
+            "--as",
+            "series",
+            "-f",
+            "{n} {s00e00}",
+        ])
+        .unwrap();
+        assert!(out.contains("2 to rename, 2 skipped"), "{out}");
+        assert!(run_args(&["rename", s(&input), "--as", "music"]).is_err());
+    }
+
+    #[test]
+    fn pause_waits_and_shows_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_input("\n", &["rename", s(dir.path()), "--pause", "-f", "{n}"]).unwrap();
+        assert!(
+            out.contains("No media files found.") && out.contains("Press Enter to close."),
+            "{out}"
+        );
+        let dir2 = library();
+        let err = run_input(
+            "\n",
+            &["rename", s(&dir2.path().join("in")), "--pause", "-f", "{n"],
+        );
+        assert!(err.is_err());
     }
 }

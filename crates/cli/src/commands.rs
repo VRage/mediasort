@@ -54,6 +54,9 @@ pub enum Command {
     /// Show or edit the settings (API keys, languages, default format, ffprobe path)
     #[command(subcommand)]
     Config(crate::config_cmd::ConfigCommand),
+    /// Add or remove the "mediasort" entry in the Explorer context menu (Windows)
+    #[command(subcommand)]
+    Shell(crate::shell_cmd::ShellCommand),
 }
 
 #[derive(Args, Debug)]
@@ -275,12 +278,24 @@ pub(crate) fn describe(format: &str, error: &ParseError) -> String {
 }
 
 pub fn run(cli: Cli, out: &mut dyn Write) -> Result<()> {
+    run_io(cli, &mut std::io::stdin().lock(), out)
+}
+
+/// Like [`run`] with an explicit input (answers to questions, Enter for `--pause`).
+pub fn run_io(cli: Cli, input: &mut dyn std::io::BufRead, out: &mut dyn Write) -> Result<()> {
     let config_path = cli.config_path();
+    let explicit_config = cli
+        .config
+        .as_ref()
+        .map(|c| std::path::absolute(c).unwrap_or(c.clone()));
     match cli.command {
+        Command::Shell(command) => {
+            crate::shell_cmd::run(&command, explicit_config.as_deref(), out)?
+        }
         Command::Config(command) => crate::config_cmd::run(&command, &config_path, out)?,
         Command::Rename(args) => {
             let settings = mediasort_infra::settings::load(&config_path)?;
-            crate::rename_cmd::run(&args, &settings, out)?
+            crate::rename_cmd::run(&args, &settings, input, out)?
         }
         Command::Serve(args) => crate::serve_cmd::run(&args, config_path, out)?,
         Command::Watch(args) => {

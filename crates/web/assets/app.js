@@ -168,14 +168,26 @@ const Browser = {
 const Rename = {
   planId: null,
 
+  paths() {
+    return $("#rename-input").value.split(/\r?\n/).map(p => p.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
+  },
+
+  /** Adds paths (dropped, picked or sent by Explorer); `replace` clears the list first. */
+  add(paths, replace = false) {
+    const current = replace ? [] : this.paths();
+    for (const p of paths) if (p && !current.includes(p)) current.push(p);
+    $("#rename-input").value = current.join("\n");
+    $("#rename-input").rows = Math.min(Math.max(current.length, 2), 8);
+  },
+
   async preview() {
-    const input = $("#rename-input").value.trim();
-    if (!input) { notify("Enter a folder or file first."); return; }
-    localStorage.setItem("mediasort.lastInput", input);
+    const inputs = this.paths();
+    if (!inputs.length) { notify("Add a folder or file first."); return; }
+    localStorage.setItem("mediasort.lastInput", inputs.join("\n"));
     const btn = $("#rename-preview");
     btn.disabled = true; btn.textContent = "Looking up…";
     try {
-      const plan = await api("POST", "/api/plan", { inputs: [input], offline: $("#rename-offline").checked });
+      const plan = await api("POST", "/api/plan", { inputs, kind: $("#rename-kind").value, offline: $("#rename-offline").checked });
       this.planId = plan.id;
       this.render(plan);
     } catch (e) { notify(e.message); }
@@ -231,13 +243,47 @@ const Rename = {
   },
 };
 $("#rename-preview").addEventListener("click", () => Rename.preview());
-$("#rename-input").addEventListener("keydown", e => { if (e.key === "Enter") Rename.preview(); });
+$("#rename-input").addEventListener("keydown", e => { if (e.key === "Enter" && e.ctrlKey) Rename.preview(); });
+$("#rename-clear").addEventListener("click", () => { Rename.add([], true); $("#rename-result").classList.add("hidden"); });
 $("#rename-apply").addEventListener("click", () => Rename.apply());
 $("#rename-browse").addEventListener("click", async () => {
-  const picked = await Browser.open($("#rename-input").value.trim());
-  if (picked) $("#rename-input").value = picked;
+  const last = Rename.paths().slice(-1)[0] || "";
+  const picked = await Browser.open(last);
+  if (picked) Rename.add([picked]);
 });
-$("#rename-input").value = localStorage.getItem("mediasort.lastInput") || "";
+Rename.add((localStorage.getItem("mediasort.lastInput") || "").split("\n"), true);
+
+// Drag & drop. Browsers never reveal where a dropped file lives; the mediasort window
+// (mediasortw.exe) catches the drop itself and calls mediasortAddPaths with real paths.
+{
+  const zone = $("#rename-drop");
+  let depth = 0;
+  const dragging = on => zone.classList.toggle("dragging", on);
+  zone.addEventListener("dragenter", e => { e.preventDefault(); depth++; dragging(true); });
+  zone.addEventListener("dragover", e => e.preventDefault());
+  zone.addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; dragging(false); } });
+  zone.addEventListener("drop", e => {
+    e.preventDefault(); depth = 0; dragging(false);
+    const text = e.dataTransfer.getData("text/plain").trim();
+    const fromText = text.split(/\r?\n/).map(t => t.trim()).filter(t => /^([a-zA-Z]:[\\/]|\\\\|\/)/.test(t));
+    if (fromText.length) { Rename.add(fromText); return; }
+    if (e.dataTransfer.files.length) {
+      notify("The browser does not tell where dropped files are. Drag & drop works in the mediasort window (mediasortw.exe); here, use “Add folder…” or paste the path.");
+    }
+  });
+}
+
+/** Called by the desktop window: shows the Rename tab with these paths and previews them. */
+window.mediasortAddPaths = (paths, replace = true) => {
+  showTab("rename");
+  Rename.add(paths, replace);
+  if (Rename.paths().length) Rename.preview();
+};
+/** Called by the desktop window while files are dragged over it. */
+window.mediasortDragging = on => {
+  if (on) showTab("rename");
+  $("#rename-drop").classList.toggle("dragging", on);
+};
 
 // ---------- formats ----------
 const BINDINGS = [
@@ -367,6 +413,7 @@ const Settings = {
       f["watch.action"].value = s.watch_action;
       f["watch.interval"].value = s.watch_interval;
       f["watch.settle"].value = s.watch_settle;
+      f["web.listen"].value = s.listen;
       f["web.password"].value = "";
       f["web.password"].placeholder = s.has_password ? "set – leave empty to keep" : "none";
       $("#settings-path").textContent = `${s.config_path}${s.exists ? "" : " (will be created)"}`;
@@ -386,6 +433,7 @@ const Settings = {
       "watch.action": [f["watch.action"].value, s.watch_action],
       "watch.interval": [f["watch.interval"].value, String(s.watch_interval)],
       "watch.settle": [f["watch.settle"].value, String(s.watch_settle)],
+      "web.listen": [f["web.listen"].value.trim(), s.listen],
     };
     const changes = {};
     for (const [key, [value, old]] of Object.entries(wanted)) if (value !== old) changes[key] = value;
@@ -406,9 +454,15 @@ $("#settings-form").addEventListener("submit", e => Settings.save(e));
 
 // ---------- start ----------
 const TABS = ["watch", "rename", "formats", "settings"];
-const tabFromHash = () => (TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "watch");
-window.addEventListener("hashchange", () => showTab(tabFromHash()));
-showTab(tabFromHash());
+/** `#rename?path=D:%5CDownloads&path=…` opens the Rename tab with these paths and previews them. */
+function openFromHash() {
+  const [name, query] = location.hash.slice(1).split("?");
+  const paths = new URLSearchParams(query || "").getAll("path").filter(Boolean);
+  if (paths.length) window.mediasortAddPaths(paths);
+  else showTab(TABS.includes(name) ? name : "watch");
+}
+window.addEventListener("hashchange", openFromHash);
+openFromHash();
 Watch.refresh();
 Watch.pollLog();
 setInterval(() => Watch.refresh(), 3000);

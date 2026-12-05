@@ -189,3 +189,13 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
   .log li { grid-template-columns: 1fr; gap: 2px; }
   .status-card { flex-direction: column; align-items: flex-start; }
 }
+
+/* Rename: drop zone */
+.dropzone { position: relative; }
+#rename-input { width: 100%; resize: vertical; min-height: 2.6em; margin-bottom: 10px; font-family: ui-monospace, Consolas, monospace; }
+.drop-overlay {
+  display: none; position: absolute; inset: 0; border: 2px dashed var(--accent); border-radius: var(--radius);
+  background: color-mix(in srgb, var(--surface) 85%, var(--accent)); color: var(--accent);
+  align-items: center; justify-content: center; font-weight: 600; font-size: 1.1em; pointer-events: none;
+}
+.dropzone.dragging .drop-overlay { display: flex; }

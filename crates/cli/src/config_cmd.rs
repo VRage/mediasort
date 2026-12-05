@@ -21,11 +21,14 @@ pub enum ConfigCommand {
     Show,
     /// Change one setting, e.g. `config set tmdb.api_key <KEY>`
     Set {
-        /// general.language, general.localize, formats.series, formats.movie, tmdb.api_key or ffprobe.path
+        /// general.language, general.localize, formats.series, formats.movie, tmdb.api_key,
+        /// ffprobe.path, watch.folders, watch.action, watch.interval, watch.settle, web.listen or web.password
         key: String,
         /// New value (general.localize: comma-separated, e.g. "de,fr")
         value: String,
     },
+    /// Add a folder to watch.folders (a running watcher picks it up at its next check)
+    AddFolder { folder: std::path::PathBuf },
 }
 
 pub fn run(command: &ConfigCommand, path: &Path, out: &mut dyn Write) -> Result<()> {
@@ -48,6 +51,15 @@ pub fn run(command: &ConfigCommand, path: &Path, out: &mut dyn Write) -> Result<
             settings::set(path, key, value)?;
             // Never echo secrets.
             writeln!(out, "Set {key} in {}", path.display())?;
+        }
+        ConfigCommand::AddFolder { folder } => {
+            let folder = std::path::absolute(folder)?;
+            let shown = folder.display().to_string();
+            if settings::add_watch_folder(path, &shown)? {
+                writeln!(out, "Watching {shown}")?;
+            } else {
+                writeln!(out, "{shown} is already watched")?;
+            }
         }
     }
     Ok(())
@@ -113,6 +125,23 @@ mod tests {
                 .to_string()
                 .contains("unknown key")
         );
+    }
+
+    #[test]
+    fn add_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("c.toml");
+        let folder = dir.path().join("in");
+        let f = folder.to_str().unwrap();
+        let out = run_with(&config, &["config", "add-folder", f]).unwrap();
+        assert!(out.starts_with("Watching "), "{out}");
+        let out = run_with(&config, &["config", "add-folder", f]).unwrap();
+        assert!(out.contains("already watched"), "{out}");
+        let folders = mediasort_infra::settings::load(&config)
+            .unwrap()
+            .watch
+            .folders;
+        assert_eq!(folders, vec![f.to_string()]);
     }
 
     #[test]

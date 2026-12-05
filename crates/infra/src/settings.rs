@@ -48,12 +48,25 @@ pub struct Tmdb {
     pub api_key: String,
 }
 
-/// `mediasort serve` (web UI).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// `mediasort serve` (web UI) and the desktop app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Web {
+    /// Address the web UI listens on.
+    pub listen: String,
     /// When set, the web UI asks for this password (HTTP Basic, any user name).
     pub password: String,
+}
+
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
+
+impl Default for Web {
+    fn default() -> Self {
+        Self {
+            listen: DEFAULT_LISTEN.into(),
+            password: String::new(),
+        }
+    }
 }
 
 /// `mediasort watch` without arguments.
@@ -197,6 +210,8 @@ interval = 30
 settle = 60
 
 [web]
+# Address of the web UI; "0.0.0.0:8080" makes it reachable from the network (set a password then)
+listen = "127.0.0.1:8080"
 # Password for the web UI (`mediasort serve`); empty = no password (only safe on localhost)
 password = ""
 "#;
@@ -268,6 +283,7 @@ pub const KEYS: &[&str] = &[
     "watch.action",
     "watch.interval",
     "watch.settle",
+    "web.listen",
     "web.password",
 ];
 
@@ -341,6 +357,17 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
                 })?;
             value(seconds)
         }
+        "web.listen" => {
+            new_value
+                .trim()
+                .parse::<std::net::SocketAddr>()
+                .map_err(|_| {
+                    SettingsError(format!(
+                        "web.listen must be an address like 127.0.0.1:8080, got '{new_value}'"
+                    ))
+                })?;
+            value(new_value.trim())
+        }
         _ => value(new_value.trim()),
     };
     if doc.get(table).is_none() {
@@ -348,6 +375,38 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
     }
     doc[table][field] = item;
     write(path, &doc.to_string())
+}
+
+/// Whether two folder paths name the same folder (ignores trailing separators,
+/// `/` vs `\` and, on Windows, case).
+pub fn same_folder(a: &str, b: &str) -> bool {
+    let norm = |p: &str| {
+        let p = p.trim().replace('\\', "/");
+        let p = p.trim_end_matches('/').to_string();
+        if cfg!(windows) { p.to_lowercase() } else { p }
+    };
+    norm(a) == norm(b)
+}
+
+/// Adds a folder to `watch.folders` unless it is already there.
+/// Returns `false` when it was already watched.
+pub fn add_watch_folder(path: &Path, folder: &str) -> Result<bool, SettingsError> {
+    let folder = folder.trim();
+    if folder.is_empty() {
+        return Err(SettingsError("empty folder".into()));
+    }
+    let mut folders = load(path)?.watch.folders;
+    if folders.iter().any(|f| same_folder(f, folder)) {
+        return Ok(false);
+    }
+    if folder.contains(',') {
+        return Err(SettingsError(format!(
+            "folder names with a comma are not supported: {folder}"
+        )));
+    }
+    folders.push(folder.to_string());
+    set(path, "watch.folders", &folders.join(","))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -543,6 +602,43 @@ mod tests {
                 .contains("number of seconds")
         );
         assert!(set(&path, "watch.settle", "soon").is_err());
+    }
+
+    #[test]
+    fn web_listen() {
+        assert_eq!(Settings::default().web.listen, DEFAULT_LISTEN);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        set(&path, "web.listen", "0.0.0.0:9000").unwrap();
+        assert_eq!(load(&path).unwrap().web.listen, "0.0.0.0:9000");
+        assert!(
+            set(&path, "web.listen", "localhost")
+                .unwrap_err()
+                .0
+                .contains("web.listen")
+        );
+    }
+
+    #[test]
+    fn add_watch_folder_skips_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        init(&path, false).unwrap();
+        assert!(add_watch_folder(&path, "D:/Downloads").unwrap());
+        assert!(add_watch_folder(&path, r"\\NAS\in").unwrap());
+        assert!(!add_watch_folder(&path, "D:/Downloads/").unwrap());
+        assert!(!add_watch_folder(&path, r"D:\Downloads").unwrap());
+        assert_eq!(
+            load(&path).unwrap().watch.folders,
+            vec!["D:/Downloads", r"\\NAS\in"]
+        );
+        assert!(add_watch_folder(&path, " ").is_err());
+        assert!(add_watch_folder(&path, "a,b").is_err());
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("# Folders checked")
+        );
     }
 
     #[test]

@@ -17,6 +17,33 @@ use mediasort_providers::tmdb_movie::TmdbMovieResolver;
 
 pub const OFFLINE_NOTE: &str = "Offline: no TMDb API key set, titles and translations stay empty (mediasort config set tmdb.api_key <KEY>).";
 
+/// Which kinds of media to rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    /// Episodes with the series format, movies with the movie format.
+    #[default]
+    Auto,
+    /// Only episodes (everything else is skipped).
+    Series,
+    /// Only movies (files with episode markers are skipped).
+    Movie,
+}
+
+impl std::str::FromStr for Kind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Kind::Auto),
+            "series" | "tv" | "episode" => Ok(Kind::Series),
+            "movie" | "movies" | "film" => Ok(Kind::Movie),
+            other => Err(format!(
+                "unknown kind '{other}' (expected auto, series or movie)"
+            )),
+        }
+    }
+}
+
 /// Values that replace the settings for one run (command line options, unsaved UI input).
 #[derive(Debug, Clone, Default)]
 pub struct Overrides {
@@ -27,6 +54,7 @@ pub struct Overrides {
     pub offline: bool,
     pub no_media_info: bool,
     pub separator: Option<char>,
+    pub kind: Kind,
 }
 
 /// A format that does not parse; `kind` is "series" or "movie".
@@ -76,7 +104,12 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         .movie_format
         .clone()
         .unwrap_or_else(|| settings.formats.movie.clone());
-    let formats = Formats::new(Some(parse("series", series)?), Some(parse("movie", movie)?));
+    let (series, movie) = (parse("series", series)?, parse("movie", movie)?);
+    let formats = match overrides.kind {
+        Kind::Auto => Formats::new(Some(series), Some(movie)),
+        Kind::Series => Formats::new(Some(series), None),
+        Kind::Movie => Formats::new(None, Some(movie)),
+    };
 
     let (episodes, movies, note): (Arc<dyn EpisodeResolver>, Arc<dyn MovieResolver>, _) =
         if online(settings, overrides) {
@@ -169,6 +202,33 @@ mod tests {
             compose(&settings, &Overrides::default()).unwrap().note,
             None
         );
+    }
+
+    #[test]
+    fn kind_restricts_formats() {
+        assert_eq!("TV".parse::<Kind>(), Ok(Kind::Series));
+        assert_eq!("film".parse::<Kind>(), Ok(Kind::Movie));
+        assert_eq!("auto".parse::<Kind>(), Ok(Kind::Auto));
+        assert!("music".parse::<Kind>().is_err());
+        let settings = Settings::default();
+        let series = compose(
+            &settings,
+            &Overrides {
+                kind: Kind::Series,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(series.formats.series.is_some() && series.formats.movie.is_none());
+        let movie = compose(
+            &settings,
+            &Overrides {
+                kind: Kind::Movie,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(movie.formats.series.is_none() && movie.formats.movie.is_some());
     }
 
     #[test]

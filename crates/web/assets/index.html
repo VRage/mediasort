@@ -53,15 +53,28 @@
 
     <!-- Rename -->
     <section id="tab-rename" class="tab">
-      <div class="card">
-        <h3>Folder or file</h3>
-        <div class="row">
-          <input id="rename-input" type="text" placeholder="D:\Downloads" spellcheck="false">
-          <button id="rename-browse">Browse…</button>
+      <div id="rename-drop" class="card dropzone">
+        <div class="card-head">
+          <h3>Folders or files</h3>
+          <span class="muted small">one per line</span>
+        </div>
+        <textarea id="rename-input" rows="2" spellcheck="false" placeholder="D:\Downloads&#10;Drop folders or files here"></textarea>
+        <div class="row wrap">
+          <button id="rename-browse">Add folder…</button>
+          <button id="rename-clear">Clear</button>
+          <label class="inline">Treat as
+            <select id="rename-kind">
+              <option value="auto">Automatic</option>
+              <option value="series">Series</option>
+              <option value="movie">Movie</option>
+            </select>
+          </label>
+          <label class="inline"><input type="checkbox" id="rename-offline"> Offline (no TMDb lookup)</label>
+          <span class="grow"></span>
           <button id="rename-preview" class="primary">Preview</button>
         </div>
-        <label class="inline"><input type="checkbox" id="rename-offline"> Offline (no TMDb lookup)</label>
-        <p class="muted small">Uses the formats from the Formats tab (saved). Nothing is changed until you click Apply.</p>
+        <p class="muted small">Uses the formats from the Formats tab (saved). Nothing is changed until you click Apply. Ctrl+Enter starts the preview.</p>
+        <div class="drop-overlay">Drop to add</div>
       </div>
       <div id="rename-result" class="card hidden">
         <div class="card-head">
@@ -156,6 +169,10 @@
         </div>
 
         <h3>Web UI</h3>
+        <label>Address
+          <input name="web.listen" type="text" class="narrow" placeholder="127.0.0.1:8080">
+          <span class="hint">0.0.0.0:8080 makes the UI reachable from other devices. Takes effect after a restart.</span>
+        </label>
         <label>Password
           <input name="web.password" type="password" placeholder="none">
           <span class="hint">Set one before opening the UI to other devices (NAS, Docker). Leave empty to keep.</span>

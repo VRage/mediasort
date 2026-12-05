@@ -23,12 +23,65 @@ use mediasort_application::rename::PlanItem;
 
 pub use watcher::{LogEntry, Watcher, WatcherStatus};
 
+/// What another process asks the desktop window to show (`POST /api/open`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpenRequest {
+    /// Files or folders for the Rename tab.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Tab to show when there are no paths (watch, rename, formats, settings).
+    #[serde(default)]
+    pub tab: Option<String>,
+}
+
+impl OpenRequest {
+    /// URL fragment the front end understands, e.g. `rename?path=D%3A%5Cin` or `watch`.
+    pub fn hash(&self) -> String {
+        if self.paths.is_empty() {
+            return self.tab.clone().unwrap_or_else(|| "watch".into());
+        }
+        let query: Vec<String> = self
+            .paths
+            .iter()
+            .map(|p| format!("path={}", encode_component(p)))
+            .collect();
+        format!("rename?{}", query.join("&"))
+    }
+}
+
+/// Percent-encodes like JavaScript's `encodeURIComponent`.
+pub fn encode_component(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Called with what another process asked to open (the desktop window shows it).
+pub type Opener = Arc<dyn Fn(OpenRequest) + Send + Sync>;
+
 /// Shared state of all requests.
 pub struct AppState {
     pub config_path: PathBuf,
     pub watcher: Watcher,
     plans: Mutex<HashMap<u64, Vec<PlanItem>>>,
     next_plan: AtomicU64,
+    opener: Mutex<Option<Opener>>,
 }
 
 impl AppState {
@@ -38,7 +91,17 @@ impl AppState {
             watcher: Watcher::default(),
             plans: Mutex::new(HashMap::new()),
             next_plan: AtomicU64::new(0),
+            opener: Mutex::new(None),
         })
+    }
+
+    /// Lets `POST /api/open` hand paths to a window (set by the desktop app).
+    pub fn set_opener(&self, opener: Opener) {
+        *self.opener.lock().expect("opener lock") = Some(opener);
+    }
+
+    fn opener(&self) -> Option<Opener> {
+        self.opener.lock().expect("opener lock").clone()
     }
 }
 
@@ -84,6 +147,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/watch/start", post(api::watch_start))
         .route("/api/watch/stop", post(api::watch_stop))
         .route("/api/watch/log", get(api::watch_log))
+        .route("/api/watch/folders", post(api::watch_add_folder))
+        .route("/api/open", post(api::open))
         .route("/api/browse", get(api::browse))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -133,20 +198,35 @@ pub async fn serve(
     config_path: PathBuf,
     start_watcher: bool,
 ) -> std::io::Result<()> {
-    let state = AppState::new(config_path);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve_on(
+        listener,
+        AppState::new(config_path),
+        start_watcher,
+        shutdown_signal(),
+    )
+    .await
+}
+
+/// Runs the server on a bound listener until `shutdown` completes, then stops the watcher.
+pub async fn serve_on(
+    listener: tokio::net::TcpListener,
+    state: Arc<AppState>,
+    start_watcher: bool,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     if start_watcher {
         let settings = api::load_settings(&state)
             .map_err(|_| std::io::Error::other("cannot read the settings"))?;
-        if let Err(e) = state.watcher.start(&settings) {
+        if let Err(e) = state.watcher.start(&settings, Some(&state.config_path)) {
             state
                 .watcher
                 .log
                 .push("fail", None, None, format!("watcher not started: {e}"));
         }
     }
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router(state.clone()))
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown)
         .await?;
     let s = state.clone();
     let _ = tokio::task::spawn_blocking(move || s.watcher.stop()).await;
@@ -358,8 +438,16 @@ mod tests {
                 .ends_with("Dark S01E02.mkv")
         );
         assert_eq!(items[1]["status"], "skip");
-
         let id = plan["id"].as_u64().unwrap();
+
+        let movies_only =
+            json!({ "inputs": [input.display().to_string()], "offline": true, "kind": "movie" });
+        let (_, other) = call(&f.app, Method::POST, "/api/plan", Some(movies_only)).await;
+        assert_eq!(other["items"][0]["status"], "skip", "{other}");
+        let music = json!({ "inputs": [input.display().to_string()], "kind": "music" });
+        let (code, _) = call(&f.app, Method::POST, "/api/plan", Some(music)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
         let (code, results) = call(
             &f.app,
             Method::POST,
@@ -464,6 +552,92 @@ mod tests {
             "{messages:?}"
         );
         assert_eq!(messages.last(), Some(&"Watcher stopped"));
+    }
+
+    #[tokio::test]
+    async fn add_watch_folder_and_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().join("config.toml"));
+        let app = router(state.clone());
+        let (code, body) = call(
+            &app,
+            Method::POST,
+            "/api/watch/folders",
+            Some(json!({ "path": "D:/in" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({ "added": true, "folders": ["D:/in"] }));
+        let (_, body) = call(
+            &app,
+            Method::POST,
+            "/api/watch/folders",
+            Some(json!({ "path": "D:/in/" })),
+        )
+        .await;
+        assert_eq!(body["added"], false);
+        let (code, _) = call(
+            &app,
+            Method::POST,
+            "/api/watch/folders",
+            Some(json!({ "path": " " })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        let paths = json!({ "paths": ["D:/a", "D:/b"] });
+        let (_, body) = call(&app, Method::POST, "/api/open", Some(paths.clone())).await;
+        assert_eq!(body["opened"], false, "no window without an opener");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        state.set_opener(Arc::new(move |r: OpenRequest| sink.lock().unwrap().push(r)));
+        let (_, body) = call(&app, Method::POST, "/api/open", Some(paths)).await;
+        assert_eq!(body["opened"], true);
+        call(
+            &app,
+            Method::POST,
+            "/api/open",
+            Some(json!({ "tab": "watch" })),
+        )
+        .await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].paths, vec!["D:/a", "D:/b"]);
+        assert_eq!(seen[1].tab.as_deref(), Some("watch"));
+    }
+
+    #[test]
+    fn open_request_hash() {
+        assert_eq!(OpenRequest::default().hash(), "watch");
+        let tab = OpenRequest {
+            paths: vec![],
+            tab: Some("settings".into()),
+        };
+        assert_eq!(tab.hash(), "settings");
+        let paths = OpenRequest {
+            paths: vec![r"D:\Down loads".into(), "C:/Temp;/ä&b".into()],
+            tab: None,
+        };
+        assert_eq!(
+            paths.hash(),
+            "rename?path=D%3A%5CDown%20loads&path=C%3A%2FTemp%3B%2F%C3%A4%26b"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_on_stops_on_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_on(
+            listener,
+            AppState::new(dir.path().join("c.toml")),
+            false,
+            async {
+                let _ = rx.await;
+            },
+        ));
+        tx.send(()).unwrap();
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]

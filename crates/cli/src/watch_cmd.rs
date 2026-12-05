@@ -134,7 +134,7 @@ pub(crate) fn run_loop(
     wait: &mut dyn FnMut(Duration) -> bool,
 ) -> Result<()> {
     let config = config(args, settings)?;
-    let setup = compose(&args.process, settings)?;
+    let setup = compose(&args.process, mediasort_bootstrap::Kind::Auto, settings)?;
     let fs = Arc::new(LocalFileSystem);
     let mut watch = WatchService::new(setup.service, fs, Arc::new(SystemClock), config.settle);
 

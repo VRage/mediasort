@@ -45,6 +45,8 @@ impl FromStr for RenameAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
     NotRecognized,
+    /// An episode while only movies are sorted (or the other way round).
+    OtherKind(&'static str),
     NoMatch,
     LookupFailed(String),
     EmptyName,
@@ -56,6 +58,10 @@ impl fmt::Display for SkipReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SkipReason::NotRecognized => f.write_str("not recognized as an episode or movie"),
+            SkipReason::OtherKind("episode") => {
+                f.write_str("an episode, but only movies are sorted")
+            }
+            SkipReason::OtherKind(_) => f.write_str("a movie, but only series are sorted"),
             SkipReason::NoMatch => f.write_str("no match found in the database"),
             SkipReason::LookupFailed(e) => write!(f, "lookup failed: {e}"),
             SkipReason::EmptyName => f.write_str("format produced an empty name"),
@@ -271,7 +277,10 @@ impl RenameService {
     ) -> Result<(Identified, &'f Format), SkipReason> {
         let lookup = |e: crate::ports::PortError| SkipReason::LookupFailed(e.to_string());
         if release.is_episode() {
-            let format = formats.series.as_ref().ok_or(SkipReason::NotRecognized)?;
+            let format = formats
+                .series
+                .as_ref()
+                .ok_or(SkipReason::OtherKind("episode"))?;
             let episode = self
                 .resolver
                 .resolve(release)
@@ -287,6 +296,7 @@ impl RenameService {
                     .ok_or(SkipReason::NoMatch)?;
                 Ok((Identified::Movie(movie), format))
             }
+            (Some(_), None) if release.is_movie() => Err(SkipReason::OtherKind("movie")),
             _ => Err(SkipReason::NotRecognized),
         }
     }
@@ -439,13 +449,17 @@ mod tests {
         let series_only = s.plan(&[PathBuf::from("/in")], &format("/tv/{n}"), &SLASH);
         assert_eq!(
             series_only[1].outcome,
-            PlanOutcome::Skip(SkipReason::NotRecognized)
+            PlanOutcome::Skip(SkipReason::OtherKind("movie"))
         );
         let movies_only = Formats::new(None, Some(Format::parse("/m/{n}").unwrap()));
         let plan = s.plan(&[PathBuf::from("/in")], &movies_only, &SLASH);
         assert_eq!(
             plan[0].outcome,
-            PlanOutcome::Skip(SkipReason::NotRecognized)
+            PlanOutcome::Skip(SkipReason::OtherKind("episode"))
+        );
+        assert_eq!(
+            SkipReason::OtherKind("episode").to_string(),
+            "an episode, but only movies are sorted"
         );
         assert!(matches!(plan[1].outcome, PlanOutcome::Rename { .. }));
 

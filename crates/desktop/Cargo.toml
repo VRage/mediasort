@@ -1,0 +1,29 @@
+[package]
+name = "mediasort-desktop"
+description = "Windows desktop app: tray icon, app window with drag & drop, single instance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mediasortw"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+mediasort-infra.workspace = true
+mediasort-web.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+ureq = { workspace = true, features = ["json"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target."cfg(windows)".dependencies]
+tao = "0.37.3"
+tray-icon = "0.24.2"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_UI_Shell"] }
+wry = "0.57.4"

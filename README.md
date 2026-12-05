@@ -23,13 +23,14 @@ The binary is `target/release/mediasort` (`mediasort.exe` on Windows).
 ## Web UI
 
 ```powershell
-.	argetelease\mediasort.exe serve
+.\target\release\mediasort.exe serve
 ```
 
 Then open <http://127.0.0.1:8080>. Tabs:
 
 - **Watcher**: start/stop the folder watcher, live activity log
-- **Rename**: pick a folder (or browse), preview the new names, then move/copy/hard-link
+- **Rename**: one or more folders/files (type, browse or drop them), choose automatic / series /
+  movie, preview the new names, then move/copy/hard-link
 - **Formats**: edit the series and movie format with syntax check and live preview on sample
   files (German/English audio, part, subtitle), click bindings to insert them
 - **Settings**: language, translations, TMDb key, ffprobe, watcher folders/timing, UI password
@@ -37,6 +38,42 @@ Then open <http://127.0.0.1:8080>. Tabs:
 `serve --watch` also starts the watcher right away. By default the UI only listens on this
 machine; `--listen 0.0.0.0:8080` opens it to the network – set a password first
 (`config set web.password <PASSWORD>` or in the Settings tab).
+
+`serve` listens on `web.listen` from the settings (default `127.0.0.1:8080`); `--listen` overrides it.
+`#rename?path=D%3A%5CDownloads` in the address opens the Rename tab with that folder and previews it.
+
+## Windows desktop app (tray icon, drag & drop, Explorer menu)
+
+`mediasortw.exe` (built next to `mediasort.exe`) runs the web UI and the watcher in the background
+with an icon in the notification area: blue while the watcher runs, grey when it is off. Tray menu:
+*Open mediasort*, *Start/Stop watcher*, *Quit*; a click on the icon opens the window. Closing the
+window keeps mediasort running in the tray. The watcher starts by itself when `watch.folders` is set.
+
+- **Autostart:** put a shortcut to `mediasortw.exe` into `shell:startup` (instead of `mediasort serve`).
+- **Drag & drop:** drop folders or video files onto the window; they are added to the Rename tab.
+  (In a normal browser this cannot work: browsers do not tell a page where a dropped file lives.)
+- **Single instance:** starting it again, or `mediasortw open <PATH>`, brings the running window to the
+  front. With only `mediasort serve` running, the request opens in the browser instead.
+- **Explorer context menu** (current user only, no admin rights):
+
+  ```powershell
+  .\target\release\mediasort.exe shell install
+  ```
+
+  Right-click a folder, the background of a folder or a video file → *mediasort* (on Windows 11 under
+  *Show more options*):
+
+  | Entry | What it does |
+  |---|---|
+  | Sort as series / movie / automatically | Console window: shows the plan, asks `Move N file(s)? [y/N]`, moves on `y` (`rename --as … --action move --confirm --pause`) |
+  | Open in mediasort | Window with the folder on the Rename tab and the preview loaded |
+  | Add to watcher | Adds the folder to `watch.folders` and starts the watcher; a running watcher picks up new folders at its next check |
+
+  `mediasort shell install --dry-run` prints the registry entries, `mediasort shell uninstall` removes
+  them. Run `shell install` again after moving the exe files. A custom `--config FILE` is passed on to
+  the menu entries.
+
+Music has no menu entry yet (music support comes later).
 
 ## Try a format
 
@@ -67,12 +104,9 @@ Settings live in a TOML file: `%APPDATA%\mediasort\config.toml` on Windows,
 `~/.config/mediasort/config.toml` on Linux/QNAP/Docker, or wherever `MEDIASORT_CONFIG` / `--config FILE` points.
 
 ```powershell
-.	arget
-elease\mediasort.exe config init          # create a commented file with the defaults
-.	arget
-elease\mediasort.exe config path          # where is it?
-.	arget
-elease\mediasort.exe config show          # effective settings, API key masked
+.\target\release\mediasort.exe config init          # create a commented file with the defaults
+.\target\release\mediasort.exe config path          # where is it?
+.\target\release\mediasort.exe config show          # effective settings, API key masked
 ```
 
 | Key | Default | Meaning |
@@ -111,6 +145,8 @@ Names without either (`holiday.mp4`) are skipped. Without `-f`/`-F` resp. `-m`/`
 settings are used. Movie bindings: `n y ny id tmdbid imdbid collection localize.<lang>.n` plus all
 media and file bindings (`vf hdr ac audioLanguages pi lang` …).
 Options: `--explain` (list empty blocks), `--no-media-info`, `--ffprobe PATH`, `--offline` (no TMDb).
+`--as series|movie` only sorts that kind (default `auto`). `--confirm` shows the plan and asks before
+moving; `--pause` waits for Enter at the end (used by the Explorer menu).
 Existing target files are never overwritten.
 
 ## Watch folders
@@ -118,8 +154,7 @@ Existing target files are never overwritten.
 `watch` runs until stopped (Ctrl+C) and renames new files in the background:
 
 ```powershell
-.	arget
-elease\mediasort.exe watch D:\Downloads --action move
+.\target\release\mediasort.exe watch D:\Downloads --action move
 ```
 
 Every `interval` seconds the folders are checked. A file is renamed once its size and modification
@@ -132,9 +167,11 @@ Without folder arguments `watch.folders` from the settings is used, so a service
 `mediasort watch`. Set it up with:
 
 ```powershell
-.	arget
-elease\mediasort.exe config set watch.folders "D:\Downloads,E:\Torrents"
+.\target\release\mediasort.exe config set watch.folders "D:\Downloads,E:\Torrents"
 ```
+
+`config add-folder D:\Incoming` adds one folder (duplicates are ignored). The watcher of `serve` and
+`mediasortw` re-reads `watch.folders` before each check, so added folders are watched without a restart.
 
 Options: the same as `rename` (`-f/-F`, `-m/-M`, `--offline`, `--no-media-info`, `--explain`) plus
 `--action`, `--interval SECONDS`, `--settle SECONDS` and `--once` (check once and exit, no settle wait –

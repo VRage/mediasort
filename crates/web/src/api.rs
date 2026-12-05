@@ -13,7 +13,7 @@ use mediasort_application::media_files::media_kind;
 use mediasort_application::preview::{check_format, preview_episode, preview_movie};
 use mediasort_application::rename::{ExecResult, PlanOutcome, RenameAction};
 use mediasort_application::samples::{SampleOptions, sample_episode, sample_movie};
-use mediasort_bootstrap::{Overrides, compose, online};
+use mediasort_bootstrap::{Kind, Overrides, compose, online};
 use mediasort_domain::Language;
 use mediasort_format::{ParseError, RenderOptions, Rendered};
 use mediasort_infra::settings::{self, Settings};
@@ -96,6 +96,7 @@ pub struct SettingsView {
     watch_action: String,
     watch_interval: u64,
     watch_settle: u64,
+    listen: String,
     has_password: bool,
 }
 
@@ -114,6 +115,7 @@ fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
         watch_action: s.watch.action.clone(),
         watch_interval: s.watch.interval,
         watch_settle: s.watch.settle,
+        listen: s.web.listen.clone(),
         has_password: !s.web.password.is_empty(),
     }
 }
@@ -271,6 +273,9 @@ pub struct PlanRequest {
     movie_format: Option<String>,
     #[serde(default)]
     offline: bool,
+    /// auto (default), series or movie
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -311,11 +316,16 @@ pub async fn plan(
             missing.display()
         )));
     }
+    let kind: Kind = match req.kind.as_deref().map(str::trim) {
+        None | Some("") => Kind::Auto,
+        Some(k) => k.parse().map_err(ApiError::bad_request)?,
+    };
     let settings = load_settings(&state)?;
     let overrides = Overrides {
         series_format: req.series_format.filter(|f| !f.trim().is_empty()),
         movie_format: req.movie_format.filter(|f| !f.trim().is_empty()),
         offline: req.offline,
+        kind,
         ..Default::default()
     };
     let setup = compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -443,7 +453,7 @@ pub async fn watch_start(State(state): State<Arc<AppState>>) -> ApiResult<Watche
     let settings = load_settings(&state)?;
     state
         .watcher
-        .start(&settings)
+        .start(&settings, Some(&state.config_path))
         .map(Json)
         .map_err(ApiError::bad_request)
 }
@@ -451,6 +461,38 @@ pub async fn watch_start(State(state): State<Arc<AppState>>) -> ApiResult<Watche
 pub async fn watch_stop(State(state): State<Arc<AppState>>) -> ApiResult<WatcherStatus> {
     let s = state.clone();
     Ok(Json(blocking(move || s.watcher.stop()).await?))
+}
+
+#[derive(Deserialize)]
+pub struct FolderRequest {
+    path: String,
+}
+
+/// Adds a folder to `watch.folders`; a running watcher picks it up at its next check.
+pub async fn watch_add_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<FolderRequest>,
+) -> ApiResult<serde_json::Value> {
+    let added = settings::add_watch_folder(&state.config_path, &req.path)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let folders = load_settings(&state)?.watch.folders;
+    Ok(Json(json!({ "added": added, "folders": folders })))
+}
+
+/// Shows paths in the desktop window (Explorer "Open in mediasort").
+/// `opened: false` when no window is attached (plain `mediasort serve`).
+pub async fn open(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::OpenRequest>,
+) -> Json<serde_json::Value> {
+    let opened = match state.opener() {
+        Some(opener) => {
+            opener(req);
+            true
+        }
+        None => false,
+    };
+    Json(json!({ "opened": opened }))
 }
 
 #[derive(Deserialize)]
