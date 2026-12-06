@@ -3,7 +3,7 @@ use mediasort_format::{Bindings, Object, Record, Value};
 
 use super::text_value;
 
-/// Episode and series metadata: `n y s s00 e sxe s00e00 t ny absolute special regular anime type
+/// Episode and series metadata: `n y s s00 e sxe s00e00 t ny absolute airdate d special regular anime type
 /// id tmdbid tvdbid imdbid primaryTitle localize`.
 #[derive(Debug, Clone)]
 pub struct EpisodeSource {
@@ -31,6 +31,7 @@ impl Bindings for EpisodeSource {
             "s00e00" => e.s00e00().map(Value::from),
             "t" => e.title.as_deref().map(text_value),
             "absolute" => e.absolute.map(Value::from),
+            "airdate" | "d" => e.airdate.clone().map(Value::from),
             "special" => e.episode.filter(|_| e.is_special()).map(Value::from),
             "regular" => Some(Value::Bool(!e.is_special())),
             "anime" => Some(Value::Bool(series.anime)),
@@ -98,7 +99,8 @@ mod tests {
             Episode::new(series, season, 4)
                 .with_title("Pilot")
                 .with_localized_title(de(), "Anfang")
-                .with_absolute(10),
+                .with_absolute(10)
+                .with_airdate("2001-09-12"),
         )
     }
 
@@ -119,6 +121,8 @@ mod tests {
         assert_eq!(get("s00e00").unwrap(), Value::from("S01E04"));
         assert_eq!(get("t").unwrap(), Value::from("Pilot"));
         assert_eq!(get("absolute").unwrap(), Value::Int(10));
+        assert_eq!(get("airdate").unwrap(), Value::from("2001-09-12"));
+        assert_eq!(get("d").unwrap(), Value::from("2001-09-12"));
     }
 
     #[test]

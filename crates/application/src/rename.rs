@@ -261,6 +261,8 @@ pub struct PlanItem {
     pub category: Option<Category>,
     /// The series or movie it was matched with.
     pub matched: Option<Match>,
+    /// Air date of the episode or release date of the movie (`YYYY-MM-DD`), when known.
+    pub released: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -457,11 +459,12 @@ impl RenameService {
         let mut warnings = Vec::new();
         let mut category = None;
         let mut matched = None;
+        let mut released = None;
         let outcome = self.plan_outcome(
             path,
             (formats, options, music),
             &mut warnings,
-            (&mut category, &mut matched),
+            (&mut category, &mut matched, &mut released),
         );
         let outcome = self.check_existing(path, outcome, true);
         PlanItem {
@@ -471,6 +474,7 @@ impl RenameService {
             extra: false,
             category,
             matched,
+            released,
         }
     }
 
@@ -596,6 +600,7 @@ impl RenameService {
                     extra: true,
                     category: None,
                     matched: None,
+                    released: None,
                 }
             })
             .collect()
@@ -606,7 +611,11 @@ impl RenameService {
         path: &Path,
         (formats, options, music): (&Formats, &RenderOptions, &MusicTags),
         warnings: &mut Vec<String>,
-        (category, matched): (&mut Option<Category>, &mut Option<Match>),
+        (category, matched, released): (
+            &mut Option<Category>,
+            &mut Option<Match>,
+            &mut Option<String>,
+        ),
     ) -> PlanOutcome {
         let name = path
             .file_name()
@@ -661,6 +670,11 @@ impl RenameService {
                 e.series.ids.tmdb,
             )),
             Identified::Movie(m) => Some(found(Category::Movie, &m.name, m.year, m.ids.tmdb)),
+            Identified::Track(_) => None,
+        };
+        *released = match &identified {
+            Identified::Episode(e) => e.airdate.clone(),
+            Identified::Movie(m) => m.released.clone(),
             Identified::Track(_) => None,
         };
         let media_path = match kind {

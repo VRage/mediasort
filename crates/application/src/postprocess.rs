@@ -584,6 +584,7 @@ mod tests {
                 extra: category.is_none(),
                 category,
                 matched: None,
+                released: None,
             },
             ExecResult::Done {
                 source: source.into(),
@@ -913,6 +914,7 @@ mod tests {
                     extra: false,
                     category: None,
                     matched: None,
+                    released: None,
                 },
                 ExecResult::Skipped {
                     source: "/in/c.mp3".into(),

@@ -331,6 +331,7 @@ mod tests {
             extra: false,
             category: None,
             matched: None,
+            released: None,
         }
     }
 

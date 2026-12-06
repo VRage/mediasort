@@ -158,6 +158,11 @@ impl TmdbMovieResolver {
         let mut movie = Movie::new(name);
         movie.year = year_of(details.release_date.as_deref())
             .or(hint.and_then(|h| year_of(h.release_date.as_deref())));
+        movie.released = details
+            .release_date
+            .clone()
+            .or(hint.and_then(|h| h.release_date.clone()))
+            .filter(|d| !d.trim().is_empty());
         movie.ids = ExternalIds {
             tmdb: Some(details.id),
             imdb: details.imdb_id.filter(|i| !i.is_empty()),
@@ -292,6 +297,7 @@ mod tests {
             .unwrap();
         assert_eq!(m.name_year(), "The Matrix (1999)");
         assert_eq!(m.collection.as_deref(), Some("The Matrix Collection"));
+        assert_eq!(m.released.as_deref(), Some("1999-03-30"));
         assert!(!http.requests().iter().any(|q| q.starts_with("/search")));
 
         let found = r.movie_candidates("The Matrix", Some(1999)).unwrap();

@@ -86,6 +86,8 @@ pub struct TvDetails {
 pub struct TvEpisode {
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub air_date: Option<String>,
     pub season_number: u32,
     pub episode_number: u32,
 }
@@ -508,11 +510,14 @@ impl TmdbEpisodeResolver {
         if episode.absolute.is_none() {
             episode.absolute = series.to_absolute(season, number);
         }
-        episode.title =
-            real_title(
-                self.client
-                    .episode(series.tmdb_id, season, number, self.language)?,
-            );
+        let main = self
+            .client
+            .episode(series.tmdb_id, season, number, self.language)?;
+        episode.airdate = main
+            .as_ref()
+            .and_then(|e| e.air_date.clone())
+            .filter(|d| !d.trim().is_empty());
+        episode.title = real_title(main);
         for &language in &self.localize {
             if let Some(title) =
                 real_title(
@@ -558,7 +563,7 @@ mod tests {
             )
             .with(
                 "/tv/70523/season/1/episode/2?language=en-US",
-                r#"{"name":"Lies","season_number":1,"episode_number":2}"#,
+                r#"{"name":"Lies","air_date":"2017-12-01","season_number":1,"episode_number":2}"#,
             )
             .with(
                 "/tv/70523/season/1/episode/2?language=de-DE",
@@ -661,6 +666,7 @@ mod tests {
         assert!(!e.series.anime);
         assert_eq!(e.s00e00().unwrap(), "S01E02");
         assert_eq!(e.title.as_deref(), Some("Lies"));
+        assert_eq!(e.airdate.as_deref(), Some("2017-12-01"));
         assert_eq!(e.localized_title(lang("de")), Some("Lügen"));
         assert_eq!(e.absolute, Some(2));
         assert!(

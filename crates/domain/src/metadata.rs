@@ -65,6 +65,8 @@ pub struct Episode {
     pub episode: Option<u32>,
     pub title: Option<String>,
     pub absolute: Option<u32>,
+    /// First air date, `YYYY-MM-DD`.
+    pub airdate: Option<String>,
     localized_titles: BTreeMap<Language, String>,
 }
 
@@ -80,6 +82,11 @@ impl Episode {
 
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = Some(title.into());
+        self
+    }
+
+    pub fn with_airdate(mut self, airdate: impl Into<String>) -> Self {
+        self.airdate = Some(airdate.into());
         self
     }
 
@@ -125,6 +132,8 @@ pub struct Movie {
     pub ids: ExternalIds,
     /// Collection / franchise (`The Matrix Collection`).
     pub collection: Option<String>,
+    /// Release date, `YYYY-MM-DD`.
+    pub released: Option<String>,
     localized_names: BTreeMap<Language, String>,
 }
 

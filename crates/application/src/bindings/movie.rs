@@ -31,6 +31,7 @@ impl Bindings for MovieSource {
             "tmdbid" => m.ids.tmdb.map(Value::from),
             "imdbid" => m.ids.imdb.clone().map(Value::from),
             "collection" => m.collection.as_deref().map(text_value),
+            "d" | "released" => m.released.clone().map(Value::from),
             "localize" => Some(Value::object(Localize { movie: m.clone() })),
             _ => None,
         }
@@ -77,6 +78,7 @@ mod tests {
             ..Default::default()
         };
         m.collection = Some("The Matrix Collection".into());
+        m.released = Some("1999-03-30".into());
         m
     }
 
@@ -95,6 +97,8 @@ mod tests {
             s.get("collection").unwrap(),
             Value::from("The Matrix Collection")
         );
+        assert_eq!(s.get("d").unwrap(), Value::from("1999-03-30"));
+        assert_eq!(s.get("released").unwrap(), Value::from("1999-03-30"));
         assert_eq!(s.get("s00e00"), None);
         assert_eq!(s.get("t"), None);
     }

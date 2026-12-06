@@ -616,7 +616,7 @@ window.mediasortDragging = on => {
 // ---------- formats ----------
 const BINDINGS = [
   ["n", "name"], ["y", "year"], ["ny", "name (year)"], ["t", "episode title"], ["s00e00", "S01E02"],
-  ["sxe", "1x02"], ["s", "season"], ["s00", "season 01"], ["e", "episode"], ["absolute", "absolute no."],
+  ["sxe", "1x02"], ["s", "season"], ["s00", "season 01"], ["e", "episode"], ["absolute", "absolute no."], ["airdate", "air date 2017-12-01"],
   ["localize.de.n", "German name"], ["localize.de.t", "German title"], ["collection", "movie collection"],
   ["vf", "1080p"], ["hdr", "HDR10 / Dolby Vision"], ["ac", "audio codec"], ["vc", "video codec"],
   ["channels", "5.1"], ["audioLanguages.ISO3", "[deu, eng]"], ["pi", "part (CD1)"], ["lang", "subtitle language"],
