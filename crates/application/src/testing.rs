@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use mediasort_domain::{MediaInfo, ReleaseInfo, Track};
 
@@ -22,6 +23,10 @@ pub struct InMemoryFileSystem {
     pub contents: Mutex<HashMap<PathBuf, Vec<u8>>>,
     /// Files whose time stamp was updated.
     pub touched: Mutex<Vec<PathBuf>>,
+    /// Modification times set with `set_modified`.
+    pub modified: Mutex<HashMap<PathBuf, SystemTime>>,
+    /// Permission bits set with `set_mode`.
+    pub modes: Mutex<HashMap<PathBuf, u32>>,
     /// Paths whose move/copy/link fails.
     pub failing: Mutex<BTreeSet<PathBuf>>,
 }
@@ -106,7 +111,7 @@ impl FileSystem for InMemoryFileSystem {
         let size = self.sizes.lock().unwrap().get(path).copied().unwrap_or(0);
         Ok(FileStat {
             size,
-            modified: None,
+            modified: self.modified.lock().unwrap().get(path).copied(),
         })
     }
 
@@ -203,6 +208,45 @@ impl FileSystem for InMemoryFileSystem {
         self.stat(path)?;
         self.touched.lock().unwrap().push(path.to_path_buf());
         Ok(())
+    }
+
+    fn set_modified(&self, path: &Path, time: SystemTime) -> io::Result<()> {
+        self.check(path)?;
+        self.stat(path)?;
+        self.modified
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), time);
+        Ok(())
+    }
+
+    fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+        self.check(path)?;
+        self.stat(path)?;
+        self.modes.lock().unwrap().insert(path.to_path_buf(), mode);
+        Ok(())
+    }
+}
+
+/// A media server that records its refreshes; `fail` makes them fail.
+#[derive(Debug, Default)]
+pub struct RecordingServer {
+    pub fail: bool,
+    pub refreshed: Mutex<Vec<crate::rename::Category>>,
+}
+
+impl crate::ports::MediaServer for RecordingServer {
+    fn name(&self) -> String {
+        "Test server".into()
+    }
+
+    fn refresh(&self, category: crate::rename::Category) -> Result<(), PortError> {
+        self.refreshed.lock().unwrap().push(category);
+        if self.fail {
+            Err(PortError("HTTP 401: unauthorized".into()))
+        } else {
+            Ok(())
+        }
     }
 }
 

@@ -103,6 +103,7 @@ label.inline input[type="checkbox"] { margin: 0; }
 label.inline input.narrow, label.inline select { width: auto; margin: 0; }
 .hint { display: block; font-size: 12px; margin-top: 3px; }
 .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
 
 button {
   border: 1px solid var(--border); background: var(--surface); padding: 7px 14px; border-radius: 8px; cursor: pointer;
@@ -291,7 +292,7 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
   .topbar { flex-wrap: wrap; height: auto; padding: 8px 12px; gap: 8px; }
   .badges { margin-left: 0; }
   main { padding: 12px; }
-  .grid3 { grid-template-columns: 1fr; }
+  .grid3, .grid2 { grid-template-columns: 1fr; }
   .log li { grid-template-columns: 1fr; gap: 2px; }
   .status-card { flex-direction: column; align-items: flex-start; }
 }

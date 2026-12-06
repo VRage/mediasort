@@ -194,6 +194,25 @@
             <code>.mediasort-replaced</code> folder next to them; Undo puts them back.</span>
         </label>
 
+        <h3>Post-processing</h3>
+        <p class="hint">Used by the steps <em>Refresh media server</em> and <em>Set permissions</em>; pick the steps
+          per kind in the Formats tab. An empty URL means the server is not used.</p>
+        <div class="grid2">
+          <label>Jellyfin / Emby URL <input name="refresh.jellyfin_url" type="text" placeholder="http://localhost:8096"></label>
+          <label>API key <input name="refresh.jellyfin_key" type="password" autocomplete="off"></label>
+          <label>Plex URL <input name="refresh.plex_url" type="text" placeholder="http://localhost:32400"></label>
+          <label>Plex token <input name="refresh.plex_token" type="password" autocomplete="off"></label>
+        </div>
+        <div class="grid3">
+          <label>Kodi URL <input name="refresh.kodi_url" type="text" placeholder="http://localhost:8080"></label>
+          <label>Kodi user <input name="refresh.kodi_user" type="text" autocomplete="off"></label>
+          <label>Kodi password <input name="refresh.kodi_password" type="password" autocomplete="off"></label>
+        </div>
+        <label>Permissions of new files (Linux, NAS, Docker)
+          <input name="chmod.mode" type="text" class="narrow" placeholder="664">
+          <span class="hint">Octal, e.g. 664 (owner and group may write) or 644. No effect on Windows.</span>
+        </label>
+
         <h3>Watcher</h3>
         <label>Folders (one per line)
           <textarea name="watch.folders" rows="3" spellcheck="false" placeholder="D:\Downloads"></textarea>

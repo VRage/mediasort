@@ -1,12 +1,14 @@
-//! Use case: steps that run after files were renamed – built-in ones (playlists, time stamps)
-//! and user scripts. Each category (series, movie, music) has its own list of steps.
+//! Use case: steps that run after files were renamed – built-in ones (playlists, time stamps,
+//! artwork, clean-up, media server refresh …) and user scripts. Each category (series, movie,
+//! music) has its own list of steps.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::media_files::{MediaKind, media_kind};
-use crate::ports::{FileSystem, MediaDetails, MetadataProvider, ScriptRunner};
+use crate::media_files::{MediaKind, extension, media_kind};
+use crate::ports::{FileSystem, MediaDetails, MediaServer, MetadataProvider, ScriptRunner};
 use crate::rename::{Category, ExecResult, Match, PlanItem, RenameAction};
 
 /// A step that comes with mediasort.
@@ -43,7 +45,48 @@ pub const BUILTINS: &[Builtin] = &[
                       a movie – title, plot, genres and ids for Kodi, Jellyfin, Emby and Plex \
                       add-ons. Existing NFO files are kept.",
     },
+    Builtin {
+        id: "url",
+        label: "Create web link",
+        description: "Series and movies: <folder>.url in the movie or series folder, a shortcut \
+                      to the TMDb page. Existing links are kept.",
+    },
+    Builtin {
+        id: "date",
+        label: "Set air / release date",
+        description: "Sets the modification time of episodes to their air date and of movies to \
+                      their release date (when TMDb knows it).",
+    },
+    Builtin {
+        id: "chmod",
+        label: "Set permissions",
+        description: "Linux, NAS, Docker: sets the permissions of the new files (Settings → \
+                      Post-processing, default 664). No effect on Windows.",
+    },
+    Builtin {
+        id: "clean",
+        label: "Clean up source folders",
+        description: "After moving: deletes what is left in the old folder of a release – NFO, \
+                      text, pictures, links, checksums, samples – and removes the empty folder. \
+                      Folders that still hold other files, input and watch folders are kept. \
+                      Deleted files cannot be restored by undo.",
+    },
+    Builtin {
+        id: "prune",
+        label: "Remove empty folders",
+        description: "After moving: removes the old folders that became empty. Input and watch \
+                      folders themselves are kept.",
+    },
+    Builtin {
+        id: "refresh",
+        label: "Refresh media server",
+        description: "Asks Jellyfin / Emby, Plex and Kodi (Settings → Post-processing) to scan \
+                      their libraries for the new files.",
+    },
 ];
+
+/// Permissions the `chmod` step sets when nothing else is configured.
+pub const DEFAULT_FILE_MODE: u32 = 0o664;
 
 /// A script written by the user; it runs on the system shell (PowerShell on Windows, sh elsewhere).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -137,7 +180,24 @@ pub struct PostProcessor {
     fs: Arc<dyn FileSystem>,
     runner: Option<Arc<dyn ScriptRunner>>,
     metadata: Option<Arc<dyn MetadataProvider>>,
+    servers: Vec<Arc<dyn MediaServer>>,
+    file_mode: u32,
     config: PostConfig,
+}
+
+/// The folders the user gave a run (input or watch folders): `prune` and `clean` never remove
+/// them or anything above, only folders below. A file stands for its folder.
+pub fn kept_folders(fs: &dyn FileSystem, inputs: &[PathBuf]) -> Vec<PathBuf> {
+    inputs
+        .iter()
+        .filter_map(|p| {
+            if fs.is_dir(p) {
+                Some(p.clone())
+            } else {
+                p.parent().map(Path::to_path_buf)
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -155,8 +215,22 @@ impl PostProcessor {
             fs,
             runner: None,
             metadata: None,
+            servers: Vec::new(),
+            file_mode: DEFAULT_FILE_MODE,
             config,
         }
+    }
+
+    /// Media servers for the `refresh` step.
+    pub fn with_servers(mut self, servers: Vec<Arc<dyn MediaServer>>) -> Self {
+        self.servers = servers;
+        self
+    }
+
+    /// Permissions for the `chmod` step.
+    pub fn with_file_mode(mut self, mode: u32) -> Self {
+        self.file_mode = mode;
+        self
     }
 
     /// Enables artwork and NFO files (TMDb).
@@ -176,35 +250,66 @@ impl PostProcessor {
     }
 
     /// Runs the steps of every category that has renamed files. Nothing runs in test mode.
+    /// `kept`: input and watch folders (see [`kept_folders`]), which `prune` and `clean` keep.
     pub fn run<'a>(
         &self,
         executed: impl IntoIterator<Item = (&'a PlanItem, &'a ExecResult)>,
         action: RenameAction,
+        kept: &[PathBuf],
     ) -> Vec<PostReport> {
         if action == RenameAction::Test {
             return Vec::new();
         }
         let mut done: BTreeMap<Category, Vec<PathBuf>> = BTreeMap::new();
         let mut matched: BTreeMap<Category, Vec<(PathBuf, &Match)>> = BTreeMap::new();
+        let mut dated: BTreeMap<Category, Vec<(PathBuf, Option<&str>)>> = BTreeMap::new();
+        let mut sources: BTreeMap<Category, Vec<PathBuf>> = BTreeMap::new();
+        let mut targets = Vec::new();
         for (item, result) in executed {
-            if let (Some(category), ExecResult::Done { target, .. }) = (item.category, result) {
-                done.entry(category).or_default().push(target.clone());
-                if let Some(m) = &item.matched {
-                    matched
-                        .entry(category)
-                        .or_default()
-                        .push((target.clone(), m));
-                }
+            let ExecResult::Done { source, target, .. } = result else {
+                continue;
+            };
+            targets.push(target.clone());
+            let Some(category) = item.category else {
+                continue;
+            };
+            done.entry(category).or_default().push(target.clone());
+            sources.entry(category).or_default().push(source.clone());
+            dated
+                .entry(category)
+                .or_default()
+                .push((target.clone(), item.released.as_deref()));
+            if let Some(m) = &item.matched {
+                matched
+                    .entry(category)
+                    .or_default()
+                    .push((target.clone(), m));
             }
         }
+        let folders = Folders {
+            kept,
+            targets: &targets,
+        };
         let mut details = HashMap::new();
+        let mut refreshed = HashSet::new();
+        let mut all_created: Vec<PathBuf> = Vec::new();
         let mut reports = Vec::new();
         for (category, files) in done {
+            let sources = sources.get(&category).map(Vec::as_slice).unwrap_or(&[]);
             for step in self.config.steps(category) {
                 let mut created = Vec::new();
                 let outcome = match step.as_str() {
                     "playlist" => self.playlists(category, &files, &mut created),
                     "touch" => self.touch(&files),
+                    "date" => self.dates(dated.get(&category).map(Vec::as_slice).unwrap_or(&[])),
+                    "url" => {
+                        let entries = matched.get(&category).map(Vec::as_slice).unwrap_or(&[]);
+                        self.urls(category, entries, &mut created)
+                    }
+                    "chmod" => self.chmod(files.iter().chain(&all_created)),
+                    "prune" => self.prune(action, sources, &folders),
+                    "clean" => self.clean(action, sources, &folders),
+                    "refresh" => self.refresh(category, &mut refreshed),
                     "artwork" | "nfo" => {
                         let step = if step == "nfo" {
                             MediaStep::Nfo
@@ -220,6 +325,7 @@ impl PostProcessor {
                     Ok(message) => (true, message),
                     Err(message) => (false, message),
                 };
+                all_created.extend(created.iter().cloned());
                 reports.push(PostReport {
                     category,
                     step: step.clone(),
@@ -412,6 +518,225 @@ impl PostProcessor {
         Ok(parts.join("; "))
     }
 
+    /// Modification time = air date (episodes) or release date (movies).
+    fn dates(&self, files: &[(PathBuf, Option<&str>)]) -> Result<String, String> {
+        let mut set = 0;
+        let mut unknown = 0;
+        let mut errors = Vec::new();
+        for (file, date) in files {
+            let Some(time) = date.and_then(parse_date) else {
+                unknown += 1;
+                continue;
+            };
+            match self.fs.set_modified(file, time) {
+                Ok(()) => set += 1,
+                Err(e) => errors.push(format!("{}: {e}", file.display())),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        let mut message = format!("{set} file(s) dated");
+        if unknown > 0 {
+            message.push_str(&format!(", {unknown} without a known date"));
+        }
+        Ok(message)
+    }
+
+    /// `<folder>.url` with the TMDb page in every movie / series folder.
+    fn urls(
+        &self,
+        category: Category,
+        entries: &[(PathBuf, &Match)],
+        created: &mut Vec<PathBuf>,
+    ) -> Result<String, String> {
+        let kind = match category {
+            Category::Series => "tv",
+            Category::Movie => "movie",
+            Category::Music => return Ok("only for series and movies".into()),
+        };
+        let mut links: BTreeMap<PathBuf, u64> = BTreeMap::new();
+        let mut unmatched = 0;
+        for (target, m) in entries {
+            let (Some(id), Some(dir)) = (m.id, target.parent()) else {
+                unmatched += 1;
+                continue;
+            };
+            let folder = if category == Category::Series {
+                series_folder(dir)
+            } else {
+                dir.to_path_buf()
+            };
+            links.entry(folder).or_insert(id);
+        }
+        let mut written = Vec::new();
+        let mut kept = 0;
+        let mut errors = Vec::new();
+        for (folder, id) in links {
+            let Some(name) = folder.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let path = folder.join(format!("{name}.url"));
+            if self.fs.exists(&path) {
+                kept += 1;
+                continue;
+            }
+            let text =
+                format!("[InternetShortcut]\r\nURL=https://www.themoviedb.org/{kind}/{id}\r\n");
+            match self.fs.write_file(&path, text.as_bytes()) {
+                Ok(()) => {
+                    written.push(path.display().to_string());
+                    created.push(path);
+                }
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        let mut parts = written;
+        if kept > 0 {
+            parts.push(format!("{kept} existing link(s) kept"));
+        }
+        if unmatched > 0 {
+            parts.push(format!("{unmatched} file(s) without a TMDb match"));
+        }
+        if parts.is_empty() {
+            parts.push("nothing to do".into());
+        }
+        Ok(parts.join("; "))
+    }
+
+    fn chmod<'f>(&self, files: impl Iterator<Item = &'f PathBuf>) -> Result<String, String> {
+        let mut count = 0;
+        let mut errors = Vec::new();
+        for file in files {
+            match self.fs.set_mode(file, self.file_mode) {
+                Ok(()) => count += 1,
+                Err(e) => errors.push(format!("{}: {e}", file.display())),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        let note = if cfg!(windows) {
+            " (no effect on Windows)"
+        } else {
+            ""
+        };
+        Ok(format!("{count} file(s) set to {:o}{note}", self.file_mode))
+    }
+
+    /// Removes the old folders of moved files that are empty now, and their empty parents.
+    fn prune(
+        &self,
+        action: RenameAction,
+        sources: &[PathBuf],
+        folders: &Folders<'_>,
+    ) -> Result<String, String> {
+        if action != RenameAction::Move {
+            return Ok("only after moving".into());
+        }
+        let mut removed = Vec::new();
+        for dir in self::folders(sources) {
+            self.remove_empty(&dir, folders, &mut removed);
+        }
+        Ok(removed_message(0, &removed))
+    }
+
+    /// Deletes the clutter left in the old folders of moved files, then removes them when empty.
+    fn clean(
+        &self,
+        action: RenameAction,
+        sources: &[PathBuf],
+        folders: &Folders<'_>,
+    ) -> Result<String, String> {
+        if action != RenameAction::Move {
+            return Ok("only after moving".into());
+        }
+        let mut deleted = 0;
+        let mut removed = Vec::new();
+        let mut errors = Vec::new();
+        for dir in self::folders(sources) {
+            if !folders.removable(&dir) {
+                continue;
+            }
+            let Ok(files) = self.fs.list_files(&dir, true) else {
+                continue;
+            };
+            // Something worth keeping is still there: leave the folder alone.
+            if files.iter().any(|f| !is_clutter(f, &dir)) {
+                continue;
+            }
+            let mut emptied = BTreeSet::new();
+            for file in &files {
+                match self.fs.remove_file(file) {
+                    Ok(()) => {
+                        deleted += 1;
+                        if let Some(parent) = file.parent() {
+                            emptied.insert(parent.to_path_buf());
+                        }
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", file.display())),
+                }
+            }
+            // Deepest folders first, so sub folders (Sample/) go before the release folder.
+            for sub in emptied.iter().rev() {
+                self.remove_empty(sub, folders, &mut removed);
+            }
+            self.remove_empty(&dir, folders, &mut removed);
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        Ok(removed_message(deleted, &removed))
+    }
+
+    /// Removes `dir` and its parents while they are empty and may be removed.
+    fn remove_empty(&self, dir: &Path, folders: &Folders<'_>, removed: &mut Vec<PathBuf>) {
+        let mut current = Some(dir);
+        while let Some(dir) = current {
+            if !folders.removable(dir) {
+                break;
+            }
+            if self.fs.exists(dir) {
+                if self.fs.remove_dir(dir).is_err() {
+                    break;
+                }
+                removed.push(dir.to_path_buf());
+            }
+            current = dir.parent();
+        }
+    }
+
+    /// Tells every media server about the new files, once per run (Kodi: video and music).
+    fn refresh(
+        &self,
+        category: Category,
+        refreshed: &mut HashSet<(usize, bool)>,
+    ) -> Result<String, String> {
+        if self.servers.is_empty() {
+            return Err("no media server set up (Settings → Post-processing)".into());
+        }
+        let mut done = Vec::new();
+        let mut errors = Vec::new();
+        for (index, server) in self.servers.iter().enumerate() {
+            if !refreshed.insert((index, category == Category::Music)) {
+                done.push(format!("{} (already asked)", server.name()));
+                continue;
+            }
+            match server.refresh(category) {
+                Ok(()) => done.push(server.name()),
+                Err(e) => errors.push(format!("{}: {e}", server.name())),
+            }
+        }
+        if errors.is_empty() {
+            Ok(format!("refreshed: {}", done.join(", ")))
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
     fn touch(&self, files: &[PathBuf]) -> Result<String, String> {
         let errors: Vec<String> = files
             .iter()
@@ -467,6 +792,108 @@ impl PostProcessor {
             .map(|out| shorten(out.trim()))
             .map_err(|e| shorten(e.0.trim()))
     }
+}
+
+/// What `prune` and `clean` may remove.
+struct Folders<'a> {
+    /// Input and watch folders: kept, like everything above them.
+    kept: &'a [PathBuf],
+    /// Where files went: their folders stay.
+    targets: &'a [PathBuf],
+}
+
+impl Folders<'_> {
+    /// Only folders below an input or watch folder that hold no renamed file.
+    fn removable(&self, dir: &Path) -> bool {
+        let dir = comparable(dir);
+        let below_kept = self.kept.iter().any(|k| {
+            let k = comparable(k);
+            dir.starts_with(&k) && dir != k
+        });
+        let holds_kept = self.kept.iter().any(|k| comparable(k).starts_with(&dir));
+        let holds_target = self.targets.iter().any(|t| comparable(t).starts_with(&dir));
+        below_kept && !holds_kept && !holds_target
+    }
+}
+
+/// Paths compared the way the system does: case-insensitive with `\` on Windows.
+fn comparable(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(path.to_string_lossy().to_lowercase().replace('/', "\\"))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Files a release leaves behind that nobody needs once the media is gone.
+const CLUTTER_EXTENSIONS: &[&str] = &[
+    "nfo", "txt", "url", "lnk", "jpg", "jpeg", "png", "gif", "bmp", "webp", "htm", "html", "sfv",
+    "md5", "sha1", "srr", "srs", "nzb", "par2", "log", "db", "ini", "exe", "torrent",
+];
+const CLUTTER_NAMES: &[&str] = &["thumbs.db", "desktop.ini", ".ds_store"];
+
+/// Clutter, or a sample video (`sample` in its name or in a folder below the release folder).
+fn is_clutter(file: &Path, release: &Path) -> bool {
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if CLUTTER_NAMES.contains(&name.as_str()) {
+        return true;
+    }
+    if media_kind(file) == Some(MediaKind::Video) {
+        let sample_word = |text: &str| {
+            text.split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == "sample" || w == "samples")
+        };
+        let in_sample_folder = file
+            .strip_prefix(release)
+            .ok()
+            .and_then(Path::parent)
+            .is_some_and(|sub| {
+                sub.iter()
+                    .any(|c| sample_word(&c.to_string_lossy().to_lowercase()))
+            });
+        return sample_word(&name) || in_sample_folder;
+    }
+    extension(file).is_some_and(|e| CLUTTER_EXTENSIONS.contains(&e.as_str()))
+}
+
+fn removed_message(deleted: usize, removed: &[PathBuf]) -> String {
+    let mut parts = Vec::new();
+    if deleted > 0 {
+        parts.push(format!("{deleted} file(s) deleted"));
+    }
+    if !removed.is_empty() {
+        let list: Vec<String> = removed.iter().map(|d| d.display().to_string()).collect();
+        parts.push(format!("removed {}", list.join(", ")));
+    }
+    if parts.is_empty() {
+        "nothing to remove".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// `YYYY-MM-DD` → noon UTC of that day (noon, so the day is right in every time zone).
+fn parse_date(text: &str) -> Option<SystemTime> {
+    let mut parts = text.trim().splitn(3, '-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.get(..2)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let seconds = u64::try_from(days * 86_400 + 12 * 3600).ok()?;
+    Some(UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
 /// The series folder: the folder of an episode, or the one above when that is a season folder
@@ -617,7 +1044,7 @@ mod tests {
     ) -> (Vec<PostReport>, Arc<RecordingRunner>) {
         let runner = Arc::new(RecordingRunner::default());
         let post = PostProcessor::new(fs.clone(), config).with_runner(runner.clone());
-        let reports = post.run(items.iter().map(|(i, r)| (i, r)), action);
+        let reports = post.run(items.iter().map(|(i, r)| (i, r)), action, &[]);
         (reports, runner)
     }
 
@@ -763,7 +1190,7 @@ mod tests {
         let mut config = config(&[], &[], &[]);
         config.series = vec!["artwork".into(), "nfo".into()];
         let post = PostProcessor::new(fs.clone(), config.clone()).with_metadata(Arc::new(FakeTmdb));
-        let reports = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move);
+        let reports = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move, &[]);
         assert!(reports.iter().all(|r| r.ok), "{reports:?}");
         assert_eq!(
             created_files(&reports),
@@ -804,7 +1231,7 @@ mod tests {
         );
         drop(contents);
 
-        let again = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move);
+        let again = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move, &[]);
         assert!(created_files(&again).is_empty());
         assert!(
             again[0].message.contains("1 existing file(s) kept"),
@@ -812,7 +1239,7 @@ mod tests {
         );
 
         let offline = PostProcessor::new(fs.clone(), config);
-        let reports = offline.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move);
+        let reports = offline.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move, &[]);
         assert!(!reports[0].ok && reports[0].message.contains("TMDb API key"));
     }
 
@@ -836,7 +1263,7 @@ mod tests {
         let items = [movie("M (2000) CD1.mkv"), movie("M (2000) CD1.en.srt")];
         let post = PostProcessor::new(fs.clone(), config(&[], &["nfo", "artwork"], &[]))
             .with_metadata(Arc::new(FakeTmdb));
-        let reports = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Copy);
+        let reports = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Copy, &[]);
         assert!(reports[0].ok, "{reports:?}");
         assert_eq!(
             reports[0].created,
@@ -952,7 +1379,7 @@ mod tests {
             fs.clone(),
             config(&["Mine", "Gone"], &[], &[("Mine", "echo")]),
         );
-        let reports = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move);
+        let reports = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move, &[]);
         assert_eq!(reports[0].message, "user scripts are not available here");
         assert_eq!(reports[1].message, "unknown step 'Gone'");
         assert!(reports.iter().all(|r| !r.ok));
@@ -982,5 +1409,329 @@ mod tests {
         let long = "x".repeat(MAX_OUTPUT + 10);
         assert!(shorten(&long).ends_with(" …"));
         assert_eq!(shorten("short"), "short");
+    }
+
+    fn only(category: Category, steps: &[&str]) -> PostConfig {
+        let steps: Vec<String> = steps.iter().map(|s| s.to_string()).collect();
+        let mut config = PostConfig::default();
+        match category {
+            Category::Series => config.series = steps,
+            Category::Movie => config.movie = steps,
+            Category::Music => config.music = steps,
+        }
+        config
+    }
+
+    fn run_kept(
+        post: &PostProcessor,
+        items: &[(PlanItem, ExecResult)],
+        action: RenameAction,
+        kept: &[&str],
+    ) -> Vec<PostReport> {
+        let kept: Vec<PathBuf> = kept.iter().map(PathBuf::from).collect();
+        post.run(items.iter().map(|(i, r)| (i, r)), action, &kept)
+    }
+
+    #[test]
+    fn dates_parse_to_noon_utc() {
+        let secs = |d: &str| parse_date(d).map(|t| t.duration_since(UNIX_EPOCH).unwrap().as_secs());
+        assert_eq!(secs("1970-01-01"), Some(12 * 3600));
+        assert_eq!(secs("2017-12-01"), Some(1_512_129_600));
+        assert_eq!(secs("2000-02-29"), Some(951_825_600));
+        assert_eq!(secs("2017-12-01T10:00:00"), Some(1_512_129_600));
+        assert_eq!(secs("2017-13-01"), None);
+        assert_eq!(secs("1960-01-01"), None);
+        assert_eq!(secs("soon"), None);
+    }
+
+    #[test]
+    fn date_sets_the_air_date_as_modification_time() {
+        let fs = Arc::new(InMemoryFileSystem::with_files(&["/tv/a.mkv", "/tv/b.mkv"]));
+        let mut a = item("/in/a.mkv", "/tv/a.mkv", Some(Category::Series));
+        a.0.released = Some("2017-12-01".into());
+        let b = item("/in/b.mkv", "/tv/b.mkv", Some(Category::Series));
+        let post = PostProcessor::new(fs.clone(), only(Category::Series, &["date"]));
+        let reports = run_kept(&post, &[a, b], RenameAction::Move, &[]);
+        assert!(reports[0].ok);
+        assert_eq!(
+            reports[0].message,
+            "1 file(s) dated, 1 without a known date"
+        );
+        assert_eq!(
+            fs.stat(Path::new("/tv/a.mkv")).unwrap().modified,
+            parse_date("2017-12-01")
+        );
+        assert_eq!(fs.stat(Path::new("/tv/b.mkv")).unwrap().modified, None);
+    }
+
+    #[test]
+    fn url_links_to_tmdb_once_per_folder_and_keeps_existing_links() {
+        let fs = Arc::new(InMemoryFileSystem::with_files(&[
+            "/tv/Dark/Season 01/e1.mkv",
+            "/tv/Dark/Season 02/e2.mkv",
+            "/movies/Old (1990)/Old (1990).url",
+        ]));
+        let items = [
+            matched(
+                item(
+                    "/in/e1.mkv",
+                    "/tv/Dark/Season 01/e1.mkv",
+                    Some(Category::Series),
+                ),
+                Category::Series,
+                Some(70523),
+            ),
+            matched(
+                item(
+                    "/in/e2.mkv",
+                    "/tv/Dark/Season 02/e2.mkv",
+                    Some(Category::Series),
+                ),
+                Category::Series,
+                Some(70523),
+            ),
+            matched(
+                item(
+                    "/in/m.mkv",
+                    "/movies/Matrix (1999)/m.mkv",
+                    Some(Category::Movie),
+                ),
+                Category::Movie,
+                Some(603),
+            ),
+            matched(
+                item(
+                    "/in/o.mkv",
+                    "/movies/Old (1990)/o.mkv",
+                    Some(Category::Movie),
+                ),
+                Category::Movie,
+                Some(1),
+            ),
+            matched(
+                item("/in/x.mkv", "/movies/X/x.mkv", Some(Category::Movie)),
+                Category::Movie,
+                None,
+            ),
+        ];
+        let mut config = only(Category::Series, &["url"]);
+        config.movie = vec!["url".into()];
+        let post = PostProcessor::new(fs.clone(), config);
+        let reports = run_kept(&post, &items, RenameAction::Copy, &[]);
+        let contents = fs.contents.lock().unwrap();
+        assert_eq!(
+            contents[Path::new("/tv/Dark/Dark.url")],
+            b"[InternetShortcut]\r\nURL=https://www.themoviedb.org/tv/70523\r\n"
+        );
+        assert_eq!(
+            contents[Path::new("/movies/Matrix (1999)/Matrix (1999).url")],
+            b"[InternetShortcut]\r\nURL=https://www.themoviedb.org/movie/603\r\n"
+        );
+        assert!(!contents.contains_key(Path::new("/movies/Old (1990)/Old (1990).url")));
+        let movie = reports
+            .iter()
+            .find(|r| r.category == Category::Movie)
+            .unwrap();
+        assert!(
+            movie.message.contains("1 existing link(s) kept"),
+            "{}",
+            movie.message
+        );
+        assert!(movie.message.contains("1 file(s) without a TMDb match"));
+        assert_eq!(
+            created_files(&reports),
+            vec![
+                PathBuf::from("/tv/Dark/Dark.url"),
+                PathBuf::from("/movies/Matrix (1999)/Matrix (1999).url"),
+            ]
+        );
+    }
+
+    #[test]
+    fn chmod_sets_the_mode_of_new_and_created_files() {
+        let fs = Arc::new(InMemoryFileSystem::with_files(&["/music/A/01.mp3"]));
+        let items = [item("/in/01.mp3", "/music/A/01.mp3", Some(Category::Music))];
+        let post = PostProcessor::new(fs.clone(), only(Category::Music, &["playlist", "chmod"]))
+            .with_file_mode(0o660);
+        let reports = run_kept(&post, &items, RenameAction::Move, &[]);
+        assert!(reports[1].ok, "{}", reports[1].message);
+        assert!(reports[1].message.starts_with("2 file(s) set to 660"));
+        let modes = fs.modes.lock().unwrap();
+        assert_eq!(modes[Path::new("/music/A/01.mp3")], 0o660);
+        assert_eq!(modes[Path::new("/music/A/A.m3u")], 0o660);
+    }
+
+    #[test]
+    fn prune_removes_empty_source_folders_below_the_input_folder_only() {
+        let fs = Arc::new(InMemoryFileSystem::with_files(&[
+            "/movies/Matrix (1999)/Matrix.mkv",
+            "/dl/Other.Release/other.mkv",
+        ]));
+        for dir in [
+            "/dl",
+            "/dl/Matrix.1999",
+            "/dl/Matrix.1999/Subs",
+            "/dl/Other.Release",
+        ] {
+            fs.create_dir_all(Path::new(dir)).unwrap();
+        }
+        let items = [
+            item(
+                "/dl/Matrix.1999/Subs/matrix.mkv",
+                "/movies/Matrix (1999)/Matrix.mkv",
+                Some(Category::Movie),
+            ),
+            item(
+                "/dl/Other.Release/x.mkv",
+                "/movies/X/x.mkv",
+                Some(Category::Movie),
+            ),
+        ];
+        let post = PostProcessor::new(fs.clone(), only(Category::Movie, &["prune"]));
+        let copy = run_kept(&post, &items, RenameAction::Copy, &["/dl"]);
+        assert_eq!(copy[0].message, "only after moving");
+        let reports = run_kept(&post, &items, RenameAction::Move, &["/dl"]);
+        assert!(reports[0].ok);
+        assert_eq!(
+            reports[0].message,
+            "removed /dl/Matrix.1999/Subs, /dl/Matrix.1999"
+        );
+        assert!(!fs.is_dir(Path::new("/dl/Matrix.1999")));
+        assert!(fs.is_dir(Path::new("/dl")), "the input folder stays");
+        assert!(fs.is_dir(Path::new("/dl/Other.Release")), "not empty");
+    }
+
+    #[test]
+    fn prune_without_kept_folders_removes_nothing() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        fs.create_dir_all(Path::new("/dl/Release")).unwrap();
+        let items = [item(
+            "/dl/Release/a.mkv",
+            "/movies/a.mkv",
+            Some(Category::Movie),
+        )];
+        let post = PostProcessor::new(fs.clone(), only(Category::Movie, &["prune"]));
+        let reports = run_kept(&post, &items, RenameAction::Move, &[]);
+        assert_eq!(reports[0].message, "nothing to remove");
+        assert!(fs.is_dir(Path::new("/dl/Release")));
+    }
+
+    #[test]
+    fn prune_keeps_folders_that_received_files() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        fs.create_dir_all(Path::new("/media/in/Show")).unwrap();
+        // Renamed in place: the target lies below the source folder.
+        let items = [item(
+            "/media/in/Show/a.mkv",
+            "/media/in/Show/Season 01/a.mkv",
+            Some(Category::Series),
+        )];
+        let post = PostProcessor::new(fs.clone(), only(Category::Series, &["prune"]));
+        let reports = run_kept(&post, &items, RenameAction::Move, &["/media/in"]);
+        assert_eq!(reports[0].message, "nothing to remove");
+    }
+
+    #[test]
+    fn clean_deletes_clutter_and_samples_then_the_folder() {
+        let fs = Arc::new(InMemoryFileSystem::with_files(&[
+            "/dl/Matrix.1999/matrix.nfo",
+            "/dl/Matrix.1999/Thumbs.db",
+            "/dl/Matrix.1999/Sample/matrix-sample.mkv",
+            "/dl/Matrix.1999/Proof/cover.JPG",
+            "/dl/Keep.Me/keep.nfo",
+            "/dl/Keep.Me/notes.pdf",
+            "/dl/Subs.Left/movie.srt",
+            "/dl/loose.nfo",
+        ]));
+        let items = [
+            item(
+                "/dl/Matrix.1999/matrix.mkv",
+                "/movies/M/m.mkv",
+                Some(Category::Movie),
+            ),
+            item(
+                "/dl/Keep.Me/k.mkv",
+                "/movies/K/k.mkv",
+                Some(Category::Movie),
+            ),
+            item(
+                "/dl/Subs.Left/s.mkv",
+                "/movies/S/s.mkv",
+                Some(Category::Movie),
+            ),
+            item("/dl/loose.mkv", "/movies/L/l.mkv", Some(Category::Movie)),
+        ];
+        let post = PostProcessor::new(fs.clone(), only(Category::Movie, &["clean"]));
+        let reports = run_kept(&post, &items, RenameAction::Move, &["/dl"]);
+        assert!(reports[0].ok, "{}", reports[0].message);
+        assert!(
+            reports[0].message.starts_with("4 file(s) deleted"),
+            "{}",
+            reports[0].message
+        );
+        let left = fs.files();
+        assert!(!left.iter().any(|f| f.starts_with("/dl/Matrix.1999")));
+        assert!(!fs.is_dir(Path::new("/dl/Matrix.1999")));
+        // A folder with something else in it, subtitles and files in the input folder stay.
+        assert!(left.contains(&PathBuf::from("/dl/Keep.Me/keep.nfo")));
+        assert!(left.contains(&PathBuf::from("/dl/Subs.Left/movie.srt")));
+        assert!(left.contains(&PathBuf::from("/dl/loose.nfo")));
+    }
+
+    #[test]
+    fn clutter_and_samples() {
+        let release = Path::new("/dl/R");
+        assert!(is_clutter(Path::new("/dl/R/r.sfv"), release));
+        assert!(is_clutter(Path::new("/dl/R/.DS_Store"), release));
+        assert!(is_clutter(Path::new("/dl/R/r-sample.mkv"), release));
+        assert!(is_clutter(Path::new("/dl/R/Samples/r.mkv"), release));
+        assert!(!is_clutter(Path::new("/dl/R/r.mkv"), release));
+        assert!(!is_clutter(Path::new("/dl/R/Sampler.Show.mkv"), release));
+        assert!(!is_clutter(Path::new("/dl/R/r.srt"), release));
+        assert!(!is_clutter(Path::new("/dl/R/r.flac"), release));
+        assert!(!is_clutter(Path::new("/dl/R/r.rar"), release));
+    }
+
+    #[test]
+    fn refresh_asks_every_server_once_per_run() {
+        use crate::testing::RecordingServer;
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let items = [
+            item("/in/a.mkv", "/tv/a.mkv", Some(Category::Series)),
+            item("/in/b.mkv", "/movies/b.mkv", Some(Category::Movie)),
+            item("/in/c.mp3", "/music/c.mp3", Some(Category::Music)),
+        ];
+        let config = PostConfig {
+            series: vec!["refresh".into()],
+            movie: vec!["refresh".into()],
+            music: vec!["refresh".into()],
+            scripts: vec![],
+        };
+        let none = PostProcessor::new(fs.clone(), config.clone());
+        let reports = run_kept(&none, &items[..1], RenameAction::Move, &[]);
+        assert!(!reports[0].ok);
+        assert!(reports[0].message.contains("no media server"));
+
+        let server = Arc::new(RecordingServer::default());
+        let failing = Arc::new(RecordingServer {
+            fail: true,
+            ..Default::default()
+        });
+        let post =
+            PostProcessor::new(fs, config).with_servers(vec![server.clone(), failing.clone()]);
+        let reports = run_kept(&post, &items, RenameAction::Move, &[]);
+        // Video once, music once.
+        assert_eq!(
+            *server.refreshed.lock().unwrap(),
+            vec![Category::Series, Category::Music]
+        );
+        assert!(!reports[0].ok);
+        assert_eq!(reports[0].message, "Test server: HTTP 401: unauthorized");
+        assert!(
+            reports[1].message.contains("already asked"),
+            "{}",
+            reports[1].message
+        );
+        assert_eq!(reports.len(), 3);
     }
 }

@@ -949,6 +949,16 @@ const Settings = {
       f["web.listen"].value = s.listen;
       f["web.password"].value = "";
       f["web.password"].placeholder = s.has_password ? "set – leave empty to keep" : "none";
+      f["refresh.jellyfin_url"].value = s.jellyfin_url;
+      f["refresh.plex_url"].value = s.plex_url;
+      f["refresh.kodi_url"].value = s.kodi_url;
+      f["refresh.kodi_user"].value = s.kodi_user;
+      f["chmod.mode"].value = s.chmod;
+      for (const [name, set] of [["refresh.jellyfin_key", s.has_jellyfin_key], ["refresh.plex_token", s.has_plex_token],
+        ["refresh.kodi_password", s.has_kodi_password]]) {
+        f[name].value = "";
+        f[name].placeholder = set ? "set – leave empty to keep" : "not set";
+      }
       $("#settings-path").textContent = `${s.config_path}${s.exists ? "" : " (will be created)"}`;
     } catch (e) { notify(e.message); }
   },
@@ -971,11 +981,19 @@ const Settings = {
       "watch.interval": [f["watch.interval"].value, String(s.watch_interval)],
       "watch.settle": [f["watch.settle"].value, String(s.watch_settle)],
       "web.listen": [f["web.listen"].value.trim(), s.listen],
+      "refresh.jellyfin_url": [f["refresh.jellyfin_url"].value.trim(), s.jellyfin_url],
+      "refresh.plex_url": [f["refresh.plex_url"].value.trim(), s.plex_url],
+      "refresh.kodi_url": [f["refresh.kodi_url"].value.trim(), s.kodi_url],
+      "refresh.kodi_user": [f["refresh.kodi_user"].value.trim(), s.kodi_user],
+      "chmod.mode": [f["chmod.mode"].value.trim(), s.chmod],
     };
     const changes = {};
     for (const [key, [value, old]] of Object.entries(wanted)) if (value !== old) changes[key] = value;
     if (f["tmdb.api_key"].value.trim()) changes["tmdb.api_key"] = f["tmdb.api_key"].value.trim();
     if (f["web.password"].value) changes["web.password"] = f["web.password"].value;
+    for (const name of ["refresh.jellyfin_key", "refresh.plex_token", "refresh.kodi_password"]) {
+      if (f[name].value) changes[name] = f[name].value;
+    }
     if (!Object.keys(changes).length) { notify("Nothing changed.", "ok"); return; }
     try {
       await api("PUT", "/api/settings", changes);

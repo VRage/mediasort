@@ -42,6 +42,11 @@ pub trait FileSystem: Send + Sync {
     fn write_file(&self, path: &Path, contents: &[u8]) -> io::Result<()>;
     /// Sets the modification time of a file to now.
     fn touch(&self, path: &Path) -> io::Result<()>;
+    /// Sets the modification time of a file.
+    fn set_modified(&self, path: &Path, time: SystemTime) -> io::Result<()>;
+    /// Sets the Unix permission bits of a file (`0o664`); does nothing where there are none
+    /// (Windows).
+    fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     /// Removes a folder only when it is empty.
     fn remove_dir(&self, path: &Path) -> io::Result<()>;
@@ -68,6 +73,14 @@ pub trait FileSystem: Send + Sync {
         let _ = progress;
         self.copy_file(from, to)
     }
+}
+
+/// A media server whose library can be told to look for new files (Jellyfin, Emby, Plex, Kodi).
+pub trait MediaServer: Send + Sync {
+    /// Shown in reports ("Jellyfin", "Plex" …).
+    fn name(&self) -> String;
+    /// Asks the server to scan its library for new files of `category`.
+    fn refresh(&self, category: crate::rename::Category) -> Result<(), PortError>;
 }
 
 /// Runs a user script on the system shell (PowerShell on Windows, `sh` elsewhere).

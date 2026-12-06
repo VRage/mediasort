@@ -209,23 +209,49 @@ the renamed files – series, movie and music each have their own list (Formats 
   TMDb/IMDb/TVDB ids in the Kodi format, also read by Jellyfin and Emby. Episodes get no NFO (media
   servers look them up by the show). Existing pictures and NFO files are never replaced; undo
   removes the ones mediasort wrote
+- **Create web link** (`url`, series and movies): `<folder>.url` in the movie or series folder, a
+  shortcut to the TMDb page
+- **Set air / release date** (`date`): the modification time of an episode becomes its air date, of
+  a movie its release date (from TMDb; files without a known date are left alone)
+- **Set permissions** (`chmod`, Linux, NAS, Docker): sets the permissions of the new files and of
+  the files the steps before created to `[chmod] mode` (default `664`); no effect on Windows
+- **Clean up source folders** (`clean`, after moving): deletes what a release leaves in its old
+  folder – NFO, text, pictures, links, checksums (`.sfv`, `.md5`, `.srr`, `.par2` …), `Thumbs.db`,
+  sample videos – and removes the folder. A folder that still holds anything else (another video,
+  subtitles, archives, documents) stays untouched. Deleted files cannot be restored by undo
+- **Remove empty folders** (`prune`, after moving): removes the old folders that became empty
+- **Refresh media server** (`refresh`): asks Jellyfin / Emby (`POST /Library/Refresh`), Plex (all
+  sections) and Kodi (`VideoLibrary.Scan`, `AudioLibrary.Scan` for music) to scan their libraries –
+  once per apply, whichever kinds were renamed. Set them up in Settings → Post-processing or:
+
+```toml
+[refresh]
+jellyfin_url = "http://localhost:8096"   # Jellyfin or Emby
+jellyfin_key = "…"                       # Dashboard → API Keys
+plex_url = "http://localhost:32400"
+plex_token = "…"                         # X-Plex-Token
+kodi_url = "http://localhost:8080"       # Kodi: Settings → Services → Control
+kodi_user = "kodi"
+kodi_password = "…"
+```
+
+`clean` and `prune` only work below the folders a run started from – the folders or files given to
+Rename / `rename` and the watch folders. Those folders themselves (and everything above them) are
+never removed, nor any folder files were renamed into.
+
 - **Own scripts**: run on PowerShell (Windows) or `sh` (Linux, Docker) once per apply. They get
   `MEDIASORT_FILES` and `MEDIASORT_FOLDERS` (one path per line), `MEDIASORT_KIND`
   (`series`/`movie`/`music`) and `MEDIASORT_ACTION`. A script that fails (error, exit code) is
   reported; the renamed files stay. Scripts are shared by all kinds, tick them where they should run.
 
-```powershell
-# Example: refresh the Jellyfin library
-Invoke-RestMethod -Method Post "http://localhost:8096/Library/Refresh?api_key=KEY"
-```
-
 ```toml
 [postprocess]
-music = ["playlist", "Refresh Jellyfin"]
+series = ["nfo", "artwork", "date", "clean", "refresh"]
+music = ["playlist", "Notify me"]
 
 [[postprocess.scripts]]
-name = "Refresh Jellyfin"
-command = 'Invoke-RestMethod -Method Post "http://localhost:8096/Library/Refresh?api_key=KEY"'
+name = "Notify me"
+command = 'Write-Output "renamed: $env:MEDIASORT_FILES"'
 ```
 
 Whoever can open the web UI can edit and run these scripts – keep the UI on localhost or set a password.

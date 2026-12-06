@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use clap::Args;
 use mediasort_application::history::HistoryService;
-use mediasort_application::postprocess::PostReport;
+use mediasort_application::postprocess::{PostReport, kept_folders};
 use mediasort_application::rename::{ExecResult, PlanItem, PlanOutcome, RenameAction};
 use mediasort_bootstrap::{Kind, Overrides, Setup};
+use mediasort_infra::LocalFileSystem;
 use mediasort_infra::settings::Settings;
 
 use crate::commands::{FormatSource, describe, read_format};
@@ -162,6 +163,7 @@ fn run_inner(
     let setup = compose(&args.process, args.kind, settings)?;
     let inputs: Vec<PathBuf> = args.inputs.iter().map(|p| repair_quoted(p)).collect();
     let plan = setup.service.plan(&inputs, &setup.formats, &setup.options);
+    let kept = kept_folders(&LocalFileSystem, &inputs);
     if plan.is_empty() {
         writeln!(out, "No media files found.")?;
         return Ok(());
@@ -194,7 +196,7 @@ fn run_inner(
             &mut counts,
         )?;
     }
-    let reports = setup.post.run(plan.iter().zip(&results), first);
+    let reports = setup.post.run(plan.iter().zip(&results), first, &kept);
     remember_generated(history, recorded, &reports);
     write_post(out, "", &reports)?;
     writeln!(out)?;
@@ -252,7 +254,9 @@ fn run_inner(
                 }
             }
         }
-        let reports = setup.post.run(plan.iter().zip(&results), args.action);
+        let reports = setup
+            .post
+            .run(plan.iter().zip(&results), args.action, &kept);
         remember_generated(history, recorded, &reports);
         write_post(out, "", &reports)?;
         writeln!(

@@ -145,7 +145,7 @@ impl WatchService {
                 .flatten()
         });
         if let Some(post) = &self.post {
-            let reports = post.run(plan.iter().zip(&results), action);
+            let reports = post.run(plan.iter().zip(&results), action, folders);
             if let (Some(history), Some(id)) = (&self.history, recorded) {
                 let _ = history.add_generated(id, created_files(&reports));
             }

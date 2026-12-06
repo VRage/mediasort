@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mediasort_application::history::{HistoryService, UndoStatus};
 use mediasort_application::media_files::media_kind;
-use mediasort_application::postprocess::{BUILTINS, PostReport, created_files};
+use mediasort_application::postprocess::{BUILTINS, PostReport, created_files, kept_folders};
 use mediasort_application::preview::{check_format, preview_episode, preview_movie, preview_track};
 use mediasort_application::rename::{
     Category, ExecProgress, ExecResult, Match, PlanItem, PlanOutcome, PlanProgress, RenameAction,
@@ -108,6 +108,14 @@ pub struct SettingsView {
     watch_settle: u64,
     listen: String,
     has_password: bool,
+    jellyfin_url: String,
+    has_jellyfin_key: bool,
+    plex_url: String,
+    has_plex_token: bool,
+    kodi_url: String,
+    kodi_user: String,
+    has_kodi_password: bool,
+    chmod: String,
 }
 
 fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
@@ -132,6 +140,14 @@ fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
         watch_settle: s.watch.settle,
         listen: s.web.listen.clone(),
         has_password: !s.web.password.is_empty(),
+        jellyfin_url: s.refresh.jellyfin_url.clone(),
+        has_jellyfin_key: !s.refresh.jellyfin_key.trim().is_empty(),
+        plex_url: s.refresh.plex_url.clone(),
+        has_plex_token: !s.refresh.plex_token.trim().is_empty(),
+        kodi_url: s.refresh.kodi_url.clone(),
+        kodi_user: s.refresh.kodi_user.clone(),
+        has_kodi_password: !s.refresh.kodi_password.is_empty(),
+        chmod: s.chmod.mode.clone(),
     }
 }
 
@@ -466,10 +482,20 @@ fn item_view(item: &PlanItem) -> ItemView {
 }
 
 /// Keeps the plan for applying it and answers with its view.
-fn store_plan(state: &AppState, items: Vec<PlanItem>, note: Option<&'static str>) -> PlanView {
+fn store_plan(
+    state: &AppState,
+    items: Vec<PlanItem>,
+    inputs: &[PathBuf],
+    note: Option<&'static str>,
+) -> PlanView {
     let views = items.iter().map(item_view).collect();
     let id = state.next_plan.fetch_add(1, Ordering::SeqCst) + 1;
-    state.plans.lock().expect("plans lock").insert(id, items);
+    let kept = kept_folders(&mediasort_infra::LocalFileSystem, inputs);
+    state
+        .plans
+        .lock()
+        .expect("plans lock")
+        .insert(id, (items, kept));
     PlanView {
         id,
         note,
@@ -483,8 +509,9 @@ pub async fn plan(
 ) -> ApiResult<PlanView> {
     let (inputs, setup) = prepare_plan(&state, req)?;
     let note = setup.note;
-    let items = blocking(move || make_plan(&inputs, &setup, &|_| {})).await?;
-    Ok(Json(store_plan(&state, items, note)))
+    let planned = inputs.clone();
+    let items = blocking(move || make_plan(&planned, &setup, &|_| {})).await?;
+    Ok(Json(store_plan(&state, items, &inputs, note)))
 }
 
 /// A preview being made: the items arrive one by one, the whole plan at the end.
@@ -549,7 +576,7 @@ pub async fn plan_start(
         }));
         match made {
             Ok(items) => {
-                let view = store_plan(&shared, items, setup.note);
+                let view = store_plan(&shared, items, &inputs, setup.note);
                 lock().plan = Some(view);
             }
             Err(_) => lock().error = Some("the preview failed unexpectedly".into()),
@@ -721,9 +748,17 @@ impl ApplyView {
 fn prepare_apply(
     state: &AppState,
     req: ApplyRequest,
-) -> Result<(Vec<PlanItem>, RenameAction, mediasort_bootstrap::Setup), ApiError> {
+) -> Result<
+    (
+        Vec<PlanItem>,
+        Vec<PathBuf>,
+        RenameAction,
+        mediasort_bootstrap::Setup,
+    ),
+    ApiError,
+> {
     let action: RenameAction = req.action.parse().map_err(ApiError::bad_request)?;
-    let items = state
+    let (items, kept) = state
         .plans
         .lock()
         .expect("plans lock")
@@ -747,7 +782,7 @@ fn prepare_apply(
         ..Default::default()
     };
     let setup = compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    Ok((items, action, setup))
+    Ok((items, kept, action, setup))
 }
 
 fn waiting(item: &PlanItem) -> ResultView {
@@ -782,7 +817,7 @@ fn finish(view: &mut ResultView, result: &ExecResult) {
 
 /// Executes the files one by one, then the post-processing; `job` always shows the current state.
 fn run_apply(
-    items: Vec<PlanItem>,
+    (items, kept): (Vec<PlanItem>, Vec<PathBuf>),
     action: RenameAction,
     setup: mediasort_bootstrap::Setup,
     history: &HistoryService,
@@ -808,7 +843,7 @@ fn run_apply(
             }
         });
     let recorded = history.record(action, "rename", &results, created);
-    let post = setup.post.run(items.iter().zip(&results), action);
+    let post = setup.post.run(items.iter().zip(&results), action, &kept);
     if let Ok(Some(id)) = recorded {
         let _ = history.add_generated(id, created_files(&post));
     }
@@ -833,11 +868,11 @@ pub async fn apply(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ApplyRequest>,
 ) -> ApiResult<ApplyView> {
-    let (items, action, setup) = prepare_apply(&state, req)?;
+    let (items, kept, action, setup) = prepare_apply(&state, req)?;
     let job = Arc::new(Mutex::new(ApplyView::default()));
     let shared = job.clone();
     let history = state.history.clone();
-    blocking(move || run_apply(items, action, setup, &history, &shared)).await?;
+    blocking(move || run_apply((items, kept), action, setup, &history, &shared)).await?;
     let view = job.lock().expect("job lock").clone();
     Ok(Json(view))
 }
@@ -852,11 +887,11 @@ pub async fn apply_start(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ApplyRequest>,
 ) -> ApiResult<JobView> {
-    let (items, action, setup) = prepare_apply(&state, req)?;
+    let (items, kept, action, setup) = prepare_apply(&state, req)?;
     let (id, job) = state.new_job();
     job.lock().expect("job lock").results = items.iter().map(waiting).collect();
     let history = state.history.clone();
-    std::thread::spawn(move || run_apply(items, action, setup, &history, &job));
+    std::thread::spawn(move || run_apply((items, kept), action, setup, &history, &job));
     Ok(Json(JobView { job: id }))
 }
 

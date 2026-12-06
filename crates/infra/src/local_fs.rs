@@ -96,10 +96,25 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn touch(&self, path: &Path) -> io::Result<()> {
+        self.set_modified(path, std::time::SystemTime::now())
+    }
+
+    fn set_modified(&self, path: &Path, time: std::time::SystemTime) -> io::Result<()> {
         fs::File::options()
             .write(true)
             .open(path)?
-            .set_modified(std::time::SystemTime::now())
+            .set_modified(time)
+    }
+
+    #[cfg(unix)]
+    fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+
+    #[cfg(not(unix))]
+    fn set_mode(&self, _path: &Path, _mode: u32) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -396,5 +411,21 @@ mod tests {
         let result =
             LocalFileSystem.move_file(&dir.path().join("missing.mkv"), &dir.path().join("x.mkv"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn modification_time_and_mode() {
+        let dir = setup();
+        let file = dir.path().join("a.mkv");
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_512_129_600);
+        LocalFileSystem.set_modified(&file, time).unwrap();
+        assert_eq!(LocalFileSystem.stat(&file).unwrap().modified, Some(time));
+        LocalFileSystem.set_mode(&file, 0o640).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o640);
+        }
     }
 }

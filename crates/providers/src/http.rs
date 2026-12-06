@@ -29,6 +29,18 @@ pub trait HttpClient: Send + Sync {
 
     /// POST a JSON body (GraphQL); returns the body of the answer.
     fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError>;
+
+    /// Any request (media servers): `method`, headers and an optional body (sent as JSON).
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<String, HttpError> {
+        let _ = (method, url, headers, body);
+        Err(HttpError::Transport("not supported by this client".into()))
+    }
 }
 
 /// Downloads larger than this are refused (artwork is a few MB at most).
@@ -92,6 +104,35 @@ impl HttpClient for UreqHttpClient {
             .set("Content-Type", "application/json")
             .set("Accept", "application/json");
         match request.send_string(body) {
+            Ok(response) => response
+                .into_string()
+                .map_err(|e| HttpError::Transport(e.to_string())),
+            Err(ureq::Error::Status(code, response)) => Err(HttpError::Status(
+                code,
+                response.into_string().unwrap_or_default(),
+            )),
+            Err(ureq::Error::Transport(t)) => Err(HttpError::Transport(t.to_string())),
+        }
+    }
+
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<String, HttpError> {
+        let mut request = self.agent.request(method, url);
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        let answer = match body {
+            Some(body) => request
+                .set("Content-Type", "application/json")
+                .send_string(body),
+            None => request.call(),
+        };
+        match answer {
             Ok(response) => response
                 .into_string()
                 .map_err(|e| HttpError::Transport(e.to_string())),
@@ -210,6 +251,32 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("content-type: application/json")
         );
+    }
+
+    #[test]
+    fn send_uses_method_headers_and_body() {
+        let (base, server) =
+            serve_once("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let body = UreqHttpClient::new()
+            .send(
+                "POST",
+                &format!("{base}/Library/Refresh"),
+                &[("X-Emby-Token", "k")],
+                None,
+            )
+            .unwrap();
+        assert_eq!(body, "");
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /Library/Refresh "), "{request}");
+        assert!(request.to_ascii_lowercase().contains("x-emby-token: k"));
+
+        let (base, server) =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        UreqHttpClient::new()
+            .send("POST", &base, &[], Some(r#"{"id":1}"#))
+            .unwrap();
+        let request = server.join().unwrap();
+        assert!(request.ends_with(r#"{"id":1}"#), "{request}");
     }
 
     #[test]

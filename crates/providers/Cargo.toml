@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64.workspace = true
 mediasort-application.workspace = true
 mediasort-domain.workspace = true
 serde.workspace = true

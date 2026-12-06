@@ -4,6 +4,7 @@
 pub mod anilist;
 pub mod cache;
 pub mod http;
+pub mod media_server;
 pub mod musicbrainz;
 pub mod tmdb;
 pub mod tmdb_meta;

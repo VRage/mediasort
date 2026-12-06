@@ -6,20 +6,21 @@ use std::path::{MAIN_SEPARATOR, PathBuf};
 use std::sync::Arc;
 
 use mediasort_application::history::HistoryService;
-use mediasort_application::ports::{EpisodeResolver, MetadataProvider, MovieResolver};
+use mediasort_application::ports::{EpisodeResolver, MediaServer, MetadataProvider, MovieResolver};
 use mediasort_application::postprocess::PostProcessor;
 use mediasort_application::rename::{Formats, RenameService};
 use mediasort_application::resolver::AnimeFirst;
 use mediasort_application::resolver::ParsedNameResolver;
 use mediasort_format::{Format, ParseError, RenderOptions};
-use mediasort_infra::settings::Settings;
+use mediasort_infra::settings::{Refresh, Settings};
 use mediasort_infra::{
     FfprobeInspector, JsonlHistoryStore, LocalFileSystem, LoftyTagReader, ReleaseNameParser,
     ShellScriptRunner, SystemClock,
 };
 use mediasort_providers::anilist::{AniListResolver, TitleLanguage};
 use mediasort_providers::cache::FileResponseCache;
-use mediasort_providers::http::UreqHttpClient;
+use mediasort_providers::http::{HttpClient, UreqHttpClient};
+use mediasort_providers::media_server::{Jellyfin, Kodi, Plex};
 use mediasort_providers::musicbrainz::MusicBrainzResolver;
 use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
 use mediasort_providers::tmdb_meta::TmdbMetadata;
@@ -242,7 +243,14 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         separator: overrides.separator.unwrap_or(MAIN_SEPARATOR),
     };
     let mut post = PostProcessor::new(Arc::new(LocalFileSystem), settings.postprocess.to_config())
-        .with_runner(Arc::new(ShellScriptRunner));
+        .with_runner(Arc::new(ShellScriptRunner))
+        .with_servers(media_servers(&settings.refresh))
+        .with_file_mode(
+            settings
+                .chmod
+                .bits()
+                .unwrap_or(mediasort_application::postprocess::DEFAULT_FILE_MODE),
+        );
     if let Some(metadata) = metadata {
         post = post.with_metadata(metadata);
     }
@@ -257,8 +265,50 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
     })
 }
 
+/// The media servers that have a URL in the settings.
+pub fn media_servers(refresh: &Refresh) -> Vec<Arc<dyn MediaServer>> {
+    let http: Arc<dyn HttpClient> = Arc::new(UreqHttpClient::new());
+    let mut servers: Vec<Arc<dyn MediaServer>> = Vec::new();
+    if !refresh.jellyfin_url.trim().is_empty() {
+        servers.push(Arc::new(Jellyfin::new(
+            http.clone(),
+            &refresh.jellyfin_url,
+            &refresh.jellyfin_key,
+        )));
+    }
+    if !refresh.plex_url.trim().is_empty() {
+        servers.push(Arc::new(Plex::new(
+            http.clone(),
+            &refresh.plex_url,
+            &refresh.plex_token,
+        )));
+    }
+    if !refresh.kodi_url.trim().is_empty() {
+        servers.push(Arc::new(Kodi::new(
+            http,
+            &refresh.kodi_url,
+            &refresh.kodi_user,
+            &refresh.kodi_password,
+        )));
+    }
+    servers
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn media_servers_come_from_the_urls() {
+        let mut refresh = super::Refresh::default();
+        assert!(super::media_servers(&refresh).is_empty());
+        refresh.plex_url = "http://plex:32400".into();
+        refresh.kodi_url = "kodi:8080".into();
+        let names: Vec<String> = super::media_servers(&refresh)
+            .iter()
+            .map(|s| s.name())
+            .collect();
+        assert_eq!(names, vec!["Plex", "Kodi"]);
+    }
+
     use super::*;
     use std::fs;
 

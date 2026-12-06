@@ -29,10 +29,57 @@ pub struct Settings {
     pub watch: Watch,
     pub web: Web,
     pub postprocess: PostProcess,
+    pub refresh: Refresh,
+    pub chmod: Chmod,
 }
 
-/// Steps after renaming, per kind: a built-in id ("playlist", "touch", "artwork", "nfo") or a
-/// script name.
+/// Media servers the `refresh` step asks to scan their libraries; empty URL = not used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Refresh {
+    /// Jellyfin or Emby, e.g. `http://localhost:8096`.
+    pub jellyfin_url: String,
+    pub jellyfin_key: String,
+    /// Plex, e.g. `http://localhost:32400`.
+    pub plex_url: String,
+    pub plex_token: String,
+    /// Kodi web server, e.g. `http://localhost:8080`.
+    pub kodi_url: String,
+    pub kodi_user: String,
+    pub kodi_password: String,
+}
+
+/// Permissions the `chmod` step sets (Linux, NAS, Docker).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Chmod {
+    /// Octal, e.g. `"664"`.
+    pub mode: String,
+}
+
+impl Default for Chmod {
+    fn default() -> Self {
+        Self { mode: "664".into() }
+    }
+}
+
+impl Chmod {
+    /// The mode as a number; `None` when it is not a valid octal mode.
+    pub fn bits(&self) -> Option<u32> {
+        parse_mode(&self.mode)
+    }
+}
+
+/// `"664"`, `"0775"` → permission bits.
+pub fn parse_mode(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if !(3..=4).contains(&text.len()) {
+        return None;
+    }
+    u32::from_str_radix(text, 8).ok().filter(|m| *m <= 0o7777)
+}
+
+/// Steps after renaming, per kind: a built-in id (see `postprocess::BUILTINS`) or a script name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PostProcess {
@@ -268,6 +315,9 @@ impl Settings {
         let mut copy = self.clone();
         copy.tmdb.api_key = mask(&copy.tmdb.api_key);
         copy.web.password = mask(&copy.web.password);
+        copy.refresh.jellyfin_key = mask(&copy.refresh.jellyfin_key);
+        copy.refresh.plex_token = mask(&copy.refresh.plex_token);
+        copy.refresh.kodi_password = mask(&copy.refresh.kodi_password);
         copy
     }
 
@@ -354,8 +404,10 @@ password = ""
 
 [postprocess]
 # Steps after renaming, per kind: "playlist" (an .m3u per target folder), "touch" (update the
-# time stamp), "artwork" (poster.jpg/fanart.jpg from TMDb), "nfo" (tvshow.nfo / <movie>.nfo) or
-# the name of a script below. They run after move/copy/hardlink, not in test mode.
+# time stamp), "artwork" (poster.jpg/fanart.jpg from TMDb), "nfo" (tvshow.nfo / <movie>.nfo),
+# "url" (link to the TMDb page), "date" (air / release date as time stamp), "chmod" (see [chmod]),
+# "clean" (delete clutter left in the old folders), "prune" (remove empty old folders), "refresh"
+# (see [refresh]) or the name of a script below. They run after move/copy/hardlink, not in test mode.
 series = []
 movie = []
 music = []
@@ -363,8 +415,25 @@ music = []
 # User scripts run on PowerShell (Windows) or sh (Linux, Docker). They get MEDIASORT_FILES and
 # MEDIASORT_FOLDERS (one path per line), MEDIASORT_KIND and MEDIASORT_ACTION.
 # [[postprocess.scripts]]
-# name = "Refresh Jellyfin"
-# command = 'Invoke-RestMethod -Method Post "http://localhost:8096/Library/Refresh?api_key=KEY"'
+# name = "Notify me"
+# command = 'Write-Output "renamed: $env:MEDIASORT_FILES"'
+
+[refresh]
+# Media servers the "refresh" step asks to scan their libraries (empty URL = not used).
+# Jellyfin or Emby: URL and an API key (Dashboard → API Keys)
+jellyfin_url = ""
+jellyfin_key = ""
+# Plex: URL and an X-Plex-Token
+plex_url = ""
+plex_token = ""
+# Kodi: URL of its web server (Settings → Services → Control) and its login
+kodi_url = ""
+kodi_user = ""
+kodi_password = ""
+
+[chmod]
+# Permissions the "chmod" step sets on new files (Linux, NAS, Docker; octal)
+mode = "664"
 "#;
 
 /// Resolves the config file location from environment variables.
@@ -441,6 +510,14 @@ pub const KEYS: &[&str] = &[
     "watch.settle",
     "web.listen",
     "web.password",
+    "refresh.jellyfin_url",
+    "refresh.jellyfin_key",
+    "refresh.plex_url",
+    "refresh.plex_token",
+    "refresh.kodi_url",
+    "refresh.kodi_user",
+    "refresh.kodi_password",
+    "chmod.mode",
 ];
 
 /// Changes one setting, keeping comments and formatting of the file.
@@ -550,6 +627,15 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
                 })?;
             value(new_value.trim())
         }
+        "chmod.mode" => {
+            parse_mode(new_value).ok_or_else(|| {
+                SettingsError(format!(
+                    "chmod.mode must be an octal mode like 664, got '{new_value}'"
+                ))
+            })?;
+            value(new_value.trim())
+        }
+        "refresh.kodi_password" => value(new_value),
         _ => value(new_value.trim()),
     };
     if doc.get(table).is_none() {
@@ -786,6 +872,19 @@ mod tests {
         assert!(anime.uses_anilist());
         assert_eq!(anime.title, "english");
         assert!(set(&path, "anime.title", "native").is_err());
+        assert_eq!(s.chmod.bits(), Some(0o664), "664 by default");
+        set(&path, "chmod.mode", "0775").unwrap();
+        assert_eq!(load(&path).unwrap().chmod.bits(), Some(0o775));
+        assert!(set(&path, "chmod.mode", "rwx").is_err());
+        assert!(set(&path, "chmod.mode", "99").is_err());
+        set(&path, "refresh.jellyfin_url", " http://nas:8096 ").unwrap();
+        set(&path, "refresh.kodi_password", " p w ").unwrap();
+        let refresh = load(&path).unwrap().refresh;
+        assert_eq!(refresh.jellyfin_url, "http://nas:8096");
+        assert_eq!(
+            refresh.kodi_password, " p w ",
+            "passwords are kept as typed"
+        );
 
         assert!(
             set(&path, "tmdb.secret", "x")

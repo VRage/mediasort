@@ -77,11 +77,15 @@ pub fn encode_component(text: &str) -> String {
 pub type Opener = Arc<dyn Fn(OpenRequest) + Send + Sync>;
 
 /// Shared state of all requests.
+/// A preview kept for applying: its rows and the folders `prune` / `clean` keep.
+pub(crate) type StoredPlan = (Vec<PlanItem>, Vec<PathBuf>);
+
 pub struct AppState {
     pub config_path: PathBuf,
     pub watcher: Watcher,
     pub history: Arc<HistoryService>,
-    plans: Mutex<HashMap<u64, Vec<PlanItem>>>,
+    /// Stored previews: their rows and the folders `prune` / `clean` keep.
+    plans: Mutex<HashMap<u64, StoredPlan>>,
     next_plan: AtomicU64,
     /// Running and recently finished apply runs (see `api::apply_start`).
     jobs: Mutex<HashMap<u64, Arc<Mutex<api::ApplyView>>>>,
@@ -700,12 +704,12 @@ mod tests {
 
         let good = json!({
             "series": ["playlist", "touch"],
-            "scripts": [{ "name": " Refresh ", "command": "echo hi\necho there" }]
+            "scripts": [{ "name": " Notify ", "command": "echo hi\necho there" }]
         });
         let (code, post) = call(&f.app, Method::PUT, "/api/postprocess", Some(good)).await;
         assert_eq!(code, StatusCode::OK, "{post}");
         assert_eq!(post["series"], json!(["playlist", "touch"]));
-        assert_eq!(post["scripts"][0]["name"], "Refresh");
+        assert_eq!(post["scripts"][0]["name"], "Notify");
         assert_eq!(post["scripts"][0]["command"], "echo hi\necho there");
         let text = fs::read_to_string(f.dir.path().join("config.toml")).unwrap();
         assert!(text.contains("[[postprocess.scripts]]"), "{text}");
