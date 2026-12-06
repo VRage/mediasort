@@ -66,6 +66,7 @@ impl MetadataProvider for TmdbMetadata {
             },
             poster: image(tv.poster_path),
             fanart: image(tv.backdrop_path),
+            ..Default::default()
         }))
     }
 
@@ -94,6 +95,7 @@ impl MetadataProvider for TmdbMetadata {
             },
             poster: image(movie.poster_path),
             fanart: image(movie.backdrop_path),
+            ..Default::default()
         }))
     }
 

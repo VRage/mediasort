@@ -142,6 +142,21 @@ your shell history). Without a key `rename` works offline: episode titles and tr
 Change other values with `config set`, e.g. `config set general.localize de,fr`.
 For long formats edit the file directly (use single-quoted TOML strings `'...'` so backslashes stay as they are).
 
+## More sources: TVDB and OMDb
+
+- **TVDB** (`[tvdb] api_key`, `pin`): asked when TMDb does not know a series or has no episode under
+  the numbers in the file name – specials (`S00E03`), anime numbered differently, absolute numbers.
+  Episode titles come in the main language and every `localize` language, with air dates and
+  TVDB/TMDb/IMDb ids. TMDb stays the first source; picking another match still uses TMDb ids.
+  Without a TMDb key, TVDB alone names the series. TheTVDB gives project keys
+  ([thetvdb.com/api-information](https://thetvdb.com/api-information)); user-supported keys also
+  need your subscriber PIN ([thetvdb.com/subscribe](https://thetvdb.com/subscribe), about $12 a year).
+- **OMDb** (`[omdb] api_key`, free at [omdbapi.com](https://www.omdbapi.com/apikey.aspx), 1000
+  requests a day): the `nfo` step writes the IMDb rating and votes as Kodi `<ratings>` (IMDb as the
+  default, TMDb second). A wrong key is reported; a used-up daily limit only leaves the rating out.
+
+Both keys are optional and can be set in Settings.
+
 ## Music
 
 Audio files (`mp3 flac m4a aac ogg oga opus wav aif aiff ape mpc wv`) are named from their own tags.

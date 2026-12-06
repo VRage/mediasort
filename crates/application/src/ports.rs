@@ -134,6 +134,9 @@ pub struct MediaDetails {
     pub genres: Vec<String>,
     /// Average user rating, 0–10.
     pub rating: Option<f32>,
+    /// IMDb rating (0–10) and number of votes, from OMDb.
+    pub imdb_rating: Option<f32>,
+    pub imdb_votes: Option<u64>,
     pub ids: ExternalIds,
     /// Picture URLs.
     pub poster: Option<String>,

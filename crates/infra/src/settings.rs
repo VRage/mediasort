@@ -25,6 +25,8 @@ pub struct Settings {
     pub tmdb: Tmdb,
     pub musicbrainz: MusicBrainz,
     pub acoustid: AcoustId,
+    pub tvdb: Tvdb,
+    pub omdb: Omdb,
     pub anime: Anime,
     pub ffprobe: Ffprobe,
     pub watch: Watch,
@@ -204,6 +206,22 @@ impl Anime {
     }
 }
 
+/// TheTVDB, asked when TMDb does not know a series or episode; empty key = off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Tvdb {
+    pub api_key: String,
+    /// Subscriber PIN for user-supported keys.
+    pub pin: String,
+}
+
+/// OMDb: IMDb ratings for NFO files; empty key = off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Omdb {
+    pub api_key: String,
+}
+
 /// Recognizes music without tags by its sound.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -325,6 +343,9 @@ impl Settings {
         copy.tmdb.api_key = mask(&copy.tmdb.api_key);
         copy.web.password = mask(&copy.web.password);
         copy.acoustid.api_key = mask(&copy.acoustid.api_key);
+        copy.tvdb.api_key = mask(&copy.tvdb.api_key);
+        copy.tvdb.pin = mask(&copy.tvdb.pin);
+        copy.omdb.api_key = mask(&copy.omdb.api_key);
         copy.refresh.jellyfin_key = mask(&copy.refresh.jellyfin_key);
         copy.refresh.plex_token = mask(&copy.refresh.plex_token);
         copy.refresh.kodi_password = mask(&copy.refresh.kodi_password);
@@ -377,6 +398,18 @@ conflict = "skip"
 
 [tmdb]
 # Free API key from https://www.themoviedb.org/settings/api (v3 key or v4 read access token)
+api_key = ""
+
+[tvdb]
+# TheTVDB, asked when TMDb does not know a series or has no episode under the numbers of the file
+# (specials, anime). Project API key from https://thetvdb.com/api-information and, for
+# user-supported keys, your subscriber PIN (https://thetvdb.com/subscribe). Empty = off.
+api_key = ""
+pin = ""
+
+[omdb]
+# OMDb: IMDb ratings in the NFO files of the "nfo" step. Free key from
+# https://www.omdbapi.com/apikey.aspx (1000 requests a day). Empty = off.
 api_key = ""
 
 [musicbrainz]
@@ -517,6 +550,9 @@ pub const KEYS: &[&str] = &[
     "rename.conflict",
     "musicbrainz.enabled",
     "acoustid.api_key",
+    "tvdb.api_key",
+    "tvdb.pin",
+    "omdb.api_key",
     "anime.source",
     "anime.title",
     "ffprobe.path",

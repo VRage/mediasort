@@ -83,6 +83,65 @@ impl EpisodeResolver for AnimeFirst {
     }
 }
 
+/// Asks a second database (TVDB) when the first one (TMDb) does not know the series or has no
+/// episode under these numbers – common for specials and anime numbered differently.
+pub struct Fallback {
+    first: Arc<dyn EpisodeResolver>,
+    second: Arc<dyn EpisodeResolver>,
+}
+
+impl Fallback {
+    pub fn new(first: Arc<dyn EpisodeResolver>, second: Arc<dyn EpisodeResolver>) -> Self {
+        Self { first, second }
+    }
+}
+
+impl EpisodeResolver for Fallback {
+    fn resolve(&self, release: &ReleaseInfo) -> Result<Option<Episode>, PortError> {
+        let first = self.first.resolve(release);
+        if let Ok(Some(episode)) = &first
+            && episode.title.is_some()
+        {
+            return first;
+        }
+        match self.second.resolve(release) {
+            Ok(Some(mut found)) if found.title.is_some() => {
+                // Ids the first database knew stay (picking a match uses its ids).
+                if let Ok(Some(known)) = &first {
+                    let ids = &mut found.series.ids;
+                    ids.tmdb = ids.tmdb.or(known.series.ids.tmdb);
+                    ids.imdb = ids.imdb.clone().or(known.series.ids.imdb.clone());
+                }
+                Ok(Some(found))
+            }
+            // Neither has the episode: the first answer (series without title) is still better.
+            Ok(other) => match first {
+                Ok(Some(episode)) => Ok(Some(episode)),
+                Ok(None) => Ok(other),
+                Err(e) => Err(e),
+            },
+            Err(e) => match first {
+                Ok(Some(episode)) => Ok(Some(episode)),
+                Ok(None) => Err(e),
+                Err(first) => Err(first),
+            },
+        }
+    }
+
+    /// Picked matches are ids of the first database.
+    fn resolve_series(&self, id: u64, release: &ReleaseInfo) -> Result<Option<Episode>, PortError> {
+        self.first.resolve_series(id, release)
+    }
+
+    fn series_candidates(
+        &self,
+        query: &str,
+        year: Option<i32>,
+    ) -> Result<Vec<Candidate>, PortError> {
+        self.first.series_candidates(query, year)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +268,86 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ParsedNameResolver.resolve(&untitled).unwrap(), None);
+    }
+
+    /// Answers from a table: title → (episode title, tmdb id); "down" fails.
+    struct Db(&'static [(&'static str, Option<&'static str>, Option<u64>)]);
+
+    impl EpisodeResolver for Db {
+        fn resolve(&self, release: &ReleaseInfo) -> Result<Option<Episode>, PortError> {
+            if release.title == "down" || self.0.iter().any(|(t, ..)| *t == "*down*") {
+                return Err(PortError("timeout".into()));
+            }
+            let Some((_, title, tmdb)) = self.0.iter().find(|(t, ..)| *t == release.title) else {
+                return Ok(None);
+            };
+            let mut episode = ParsedNameResolver.resolve(release)?.unwrap();
+            episode.title = title.map(String::from);
+            episode.series.ids.tmdb = *tmdb;
+            Ok(Some(episode))
+        }
+    }
+
+    /// Episode title and TMDb id.
+    type Answer = (Option<String>, Option<u64>);
+
+    fn ask(first: Db, second: Db, title: &str) -> Result<Option<Answer>, PortError> {
+        let release = ReleaseInfo {
+            title: title.into(),
+            season: Some(0),
+            episodes: vec![3],
+            ..Default::default()
+        };
+        Fallback::new(Arc::new(first), Arc::new(second))
+            .resolve(&release)
+            .map(|e| e.map(|e| (e.title, e.series.ids.tmdb)))
+    }
+
+    #[test]
+    fn the_second_database_fills_in_missing_series_and_episodes() {
+        let tmdb = || Db(&[("Dark", Some("Lies"), Some(1)), ("Special", None, Some(2))]);
+        let tvdb = || {
+            Db(&[
+                ("Special", Some("Making of"), None),
+                ("Only Tvdb", Some("Pilot"), None),
+            ])
+        };
+        // Known to the first: the second is not asked for a different answer.
+        assert_eq!(
+            ask(tmdb(), tvdb(), "Dark").unwrap(),
+            Some((Some("Lies".into()), Some(1)))
+        );
+        // Episode missing in the first: title from the second, TMDb id kept.
+        assert_eq!(
+            ask(tmdb(), tvdb(), "Special").unwrap(),
+            Some((Some("Making of".into()), Some(2)))
+        );
+        assert_eq!(
+            ask(tmdb(), tvdb(), "Only Tvdb").unwrap(),
+            Some((Some("Pilot".into()), None))
+        );
+        assert_eq!(ask(tmdb(), tvdb(), "Nobody").unwrap(), None);
+    }
+
+    #[test]
+    fn failures_fall_back_to_what_is_known() {
+        let tmdb = || Db(&[("Special", None, Some(2))]);
+        // The second fails: the series without episode title from the first.
+        assert_eq!(
+            ask(tmdb(), Db(&[("*down*", None, None)]), "Special").unwrap(),
+            Some((None, Some(2)))
+        );
+        // The first fails, the second knows it.
+        assert_eq!(
+            ask(
+                Db(&[("*down*", None, None)]),
+                Db(&[("Special", Some("X"), None)]),
+                "Special"
+            )
+            .unwrap(),
+            Some((Some("X".into()), None))
+        );
+        // Both fail: the first error.
+        assert!(ask(Db(&[]), Db(&[]), "down").is_err());
     }
 }

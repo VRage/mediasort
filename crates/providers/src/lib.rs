@@ -7,9 +7,11 @@ pub mod cache;
 pub mod http;
 pub mod media_server;
 pub mod musicbrainz;
+pub mod omdb;
 pub mod tmdb;
 pub mod tmdb_meta;
 pub mod tmdb_movie;
+pub mod tvdb;
 
 #[cfg(test)]
 mod testing;

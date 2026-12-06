@@ -9,8 +9,8 @@ use mediasort_application::history::HistoryService;
 use mediasort_application::ports::{EpisodeResolver, MediaServer, MetadataProvider, MovieResolver};
 use mediasort_application::postprocess::PostProcessor;
 use mediasort_application::rename::{Formats, RenameService};
-use mediasort_application::resolver::AnimeFirst;
 use mediasort_application::resolver::ParsedNameResolver;
+use mediasort_application::resolver::{AnimeFirst, Fallback};
 use mediasort_format::{Format, ParseError, RenderOptions};
 use mediasort_infra::settings::{Refresh, Settings};
 use mediasort_infra::{
@@ -23,9 +23,11 @@ use mediasort_providers::cache::FileResponseCache;
 use mediasort_providers::http::{HttpClient, UreqHttpClient};
 use mediasort_providers::media_server::{Jellyfin, Kodi, Plex};
 use mediasort_providers::musicbrainz::MusicBrainzResolver;
+use mediasort_providers::omdb::OmdbRatings;
 use mediasort_providers::tmdb::{TmdbClient, TmdbEpisodeResolver};
 use mediasort_providers::tmdb_meta::TmdbMetadata;
 use mediasort_providers::tmdb_movie::TmdbMovieResolver;
+use mediasort_providers::tvdb::{TvdbClient, TvdbEpisodeResolver};
 
 pub const OFFLINE_NOTE: &str = "Offline: no TMDb API key set, titles and translations stay empty (mediasort config set tmdb.api_key <KEY>).";
 
@@ -172,10 +174,18 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
                 Arc::new(UreqHttpClient::new()),
                 settings.tmdb.api_key.clone(),
             );
-            metadata = Some(Arc::new(TmdbMetadata::new(
-                client.clone(),
-                settings.language(),
-            )));
+            let tmdb: Arc<dyn MetadataProvider> =
+                Arc::new(TmdbMetadata::new(client.clone(), settings.language()));
+            let omdb_key = settings.omdb.api_key.trim();
+            metadata = Some(if omdb_key.is_empty() {
+                tmdb
+            } else {
+                Arc::new(OmdbRatings::new(
+                    tmdb,
+                    Arc::new(UreqHttpClient::new()),
+                    omdb_key,
+                ))
+            });
             (
                 Arc::new(TmdbEpisodeResolver::new(
                     client.clone(),
@@ -196,6 +206,25 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
                 (!overrides.offline).then_some(OFFLINE_NOTE),
             )
         };
+    let tvdb_key = settings.tvdb.api_key.trim();
+    let episodes: Arc<dyn EpisodeResolver> = if tvdb_key.is_empty() || overrides.offline {
+        episodes
+    } else {
+        let tvdb: Arc<dyn EpisodeResolver> = Arc::new(TvdbEpisodeResolver::new(
+            TvdbClient::new(
+                Arc::new(UreqHttpClient::new()),
+                tvdb_key,
+                &settings.tvdb.pin,
+            ),
+            settings.language(),
+            settings.localize(),
+        ));
+        if online(settings, overrides) {
+            Arc::new(Fallback::new(episodes, tvdb))
+        } else {
+            tvdb
+        }
+    };
     let episodes: Arc<dyn EpisodeResolver> = if settings.anime.uses_anilist() && !overrides.offline
     {
         let title = if settings.anime.title.eq_ignore_ascii_case("english") {

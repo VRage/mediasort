@@ -953,6 +953,27 @@ fn nfo(category: Category, info: &MediaDetails) -> String {
     for genre in &info.genres {
         tag("genre", genre);
     }
+    // Kodi's ratings: IMDb first (the default) when known, then TMDb.
+    let ratings: Vec<(&str, f32, Option<u64>)> = [
+        info.imdb_rating.map(|r| ("imdb", r, info.imdb_votes)),
+        info.rating.map(|r| ("themoviedb", r, None)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !ratings.is_empty() {
+        out.push_str("  <ratings>\n");
+        for (i, (name, value, votes)) in ratings.iter().enumerate() {
+            let default = if i == 0 { " default=\"true\"" } else { "" };
+            let votes = votes
+                .map(|v| format!("<votes>{v}</votes>"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "    <rating name=\"{name}\" max=\"10\"{default}><value>{value:.1}</value>{votes}</rating>\n"
+            ));
+        }
+        out.push_str("  </ratings>\n");
+    }
     let ids = [
         ("tmdb", info.ids.tmdb.map(|i| i.to_string())),
         ("imdb", info.ids.imdb.clone()),
@@ -1125,6 +1146,9 @@ mod tests {
                 },
                 poster: Some("https://img/poster".into()),
                 fanart: None,
+                rating: Some(8.4),
+                imdb_rating: Some(8.7),
+                imdb_votes: Some(512_345),
                 ..Default::default()
             }))
         }
@@ -1221,6 +1245,12 @@ mod tests {
             "{nfo}"
         );
         assert!(nfo.contains("<genre>Mystery</genre>"), "{nfo}");
+        assert!(
+            nfo.contains(
+                "  <ratings>\n    <rating name=\"imdb\" max=\"10\" default=\"true\"><value>8.7</value><votes>512345</votes></rating>\n    <rating name=\"themoviedb\" max=\"10\"><value>8.4</value></rating>\n  </ratings>\n"
+            ),
+            "{nfo}"
+        );
         assert!(
             nfo.contains("<uniqueid type=\"tmdb\" default=\"true\">70523</uniqueid>"),
             "{nfo}"

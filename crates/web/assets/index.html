@@ -171,6 +171,18 @@
           <input name="tmdb.api_key" type="password" placeholder="not set">
           <span class="hint">Free key from themoviedb.org → Settings → API. Leave empty to keep the current key.</span>
         </label>
+        <div class="grid2">
+          <label>TVDB API key <input name="tvdb.api_key" type="password" autocomplete="off"></label>
+          <label>TVDB subscriber PIN <input name="tvdb.pin" type="password" autocomplete="off"></label>
+        </div>
+        <span class="hint">Optional second source for series TMDb does not know or numbers differently (specials,
+          anime). Key from <a href="https://thetvdb.com/api-information" target="_blank" rel="noopener">thetvdb.com</a>;
+          user-supported keys need a subscription PIN.</span>
+        <label>OMDb API key
+          <input name="omdb.api_key" type="password" autocomplete="off">
+          <span class="hint">Optional: IMDb ratings in NFO files. Free key from
+            <a href="https://www.omdbapi.com/apikey.aspx" target="_blank" rel="noopener">omdbapi.com</a> (1000 requests a day).</span>
+        </label>
         <label class="inline"><input name="musicbrainz.enabled" type="checkbox"> Complete music tags from MusicBrainz
           <span class="hint">Missing album, year or track number; files without tags by their "Artist - Title" name.</span></label>
         <label>AcoustID key
