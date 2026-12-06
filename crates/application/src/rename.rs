@@ -13,8 +13,8 @@ use mediasort_domain::{Episode, Movie, Quality, ReleaseInfo, Track};
 use crate::bindings::{FileContext, episode_bindings, movie_bindings, music_bindings};
 use crate::media_files::{MediaKind, companion_video, extension, media_kind, subtitle_language};
 use crate::ports::{
-    EpisodeResolver, FileSystem, MediaInspector, MovieResolver, ReleaseParser, TagReader,
-    TrackResolver,
+    AudioIdentifier, EpisodeResolver, FileSystem, MediaInspector, MovieResolver, ReleaseParser,
+    TagReader, TrackResolver,
 };
 
 /// What to do with a planned rename.
@@ -309,6 +309,7 @@ pub struct RenameService {
     inspector: Option<Arc<dyn MediaInspector>>,
     tag_reader: Option<Arc<dyn TagReader>>,
     track_resolver: Option<Arc<dyn TrackResolver>>,
+    audio_identifier: Option<Arc<dyn AudioIdentifier>>,
     /// Matches picked by the user: (category, title key) → database id.
     matches: HashMap<(Category, String), u64>,
     conflict: Conflict,
@@ -328,6 +329,7 @@ impl RenameService {
             inspector: None,
             tag_reader: None,
             track_resolver: None,
+            audio_identifier: None,
             matches: HashMap::new(),
             conflict: Conflict::Skip,
         }
@@ -355,6 +357,13 @@ impl RenameService {
     /// are looked up by the `Artist - Title` in their name.
     pub fn with_track_resolver(mut self, resolver: Arc<dyn TrackResolver>) -> Self {
         self.track_resolver = Some(resolver);
+        self
+    }
+
+    /// Recognizes audio files without usable tags by their sound (AcoustID), before the file
+    /// name is tried.
+    pub fn with_audio_identifier(mut self, identifier: Arc<dyn AudioIdentifier>) -> Self {
+        self.audio_identifier = Some(identifier);
         self
     }
 
@@ -801,6 +810,14 @@ impl RenameService {
         let mut track = tags
             .map_err(SkipReason::TagsUnreadable)?
             .unwrap_or_default();
+        if let (Some(identifier), false) = (&self.audio_identifier, track.is_identified()) {
+            match identifier.identify(path) {
+                // Whatever the tags have (track number …) stays.
+                Ok(Some(found)) => track = fill_track(track, found),
+                Ok(None) => {}
+                Err(e) => warnings.push(format!("AcoustID lookup failed: {e}")),
+            }
+        }
         // Several tracks of the album share a number and none has a disc number.
         let discless = track.disc.is_none()
             && album_key(&track).is_some_and(|key| music.discless.contains(&key));
@@ -1420,6 +1437,80 @@ mod tests {
             "{plan:?}"
         );
         assert_eq!(plan[0].warnings, vec!["MusicBrainz lookup failed: timeout"]);
+    }
+
+    /// Knows the sound of one file.
+    struct Ears;
+
+    impl AudioIdentifier for Ears {
+        fn identify(&self, path: &Path) -> Result<Option<Track>, PortError> {
+            match path.file_name().and_then(|n| n.to_str()) {
+                Some("untagged.mp3") => Ok(Some(Track {
+                    artist: Some("Queen".into()),
+                    title: Some("Bohemian Rhapsody".into()),
+                    ..Default::default()
+                })),
+                Some("broken.mp3") => Err(PortError("invalid API key".into())),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    #[test]
+    fn files_without_tags_are_recognized_by_their_sound_first() {
+        let files = [
+            "/in/untagged.mp3",
+            "/in/Wrong Artist - Wrong Title.mp3",
+            "/in/broken.mp3",
+            "/in/tagged.mp3",
+        ];
+        let reader = StubTagReader::default()
+            .with(
+                "/in/untagged.mp3",
+                Track {
+                    track: Some(7),
+                    ..Default::default()
+                },
+            )
+            .with(
+                "/in/tagged.mp3",
+                Track {
+                    artist: Some("Queen".into()),
+                    title: Some("Bohemian Rhapsody".into()),
+                    ..Default::default()
+                },
+            );
+        let songs = Arc::new(OneSong::default());
+        let s = service(fs(&files))
+            .with_tag_reader(Arc::new(reader))
+            .with_audio_identifier(Arc::new(Ears))
+            .with_track_resolver(songs.clone());
+        let plan = s.plan(&[PathBuf::from("/in")], &music_format(), &SLASH);
+        let by_name = |name: &str| {
+            plan.iter()
+                .find(|i| i.source.ends_with(name))
+                .unwrap_or_else(|| panic!("{name} in {plan:?}"))
+        };
+        // Recognized by sound, completed by MusicBrainz; the track number of the tags stays.
+        assert!(
+            matches!(&by_name("untagged.mp3").outcome, PlanOutcome::Rename { target, .. }
+                if target == Path::new("/music/Queen/A Night at the Opera (1975)/07 - Bohemian Rhapsody.mp3")),
+            "{:?}",
+            by_name("untagged.mp3")
+        );
+        // Unknown sound: the file name is used as before.
+        assert!(
+            songs
+                .asked
+                .lock()
+                .unwrap()
+                .contains(&"Wrong Artist|Wrong Title".to_string())
+        );
+        assert_eq!(
+            by_name("broken.mp3").warnings,
+            vec!["AcoustID lookup failed: invalid API key"]
+        );
+        assert!(by_name("tagged.mp3").warnings.is_empty());
     }
 
     #[test]

@@ -14,9 +14,10 @@ use mediasort_application::resolver::ParsedNameResolver;
 use mediasort_format::{Format, ParseError, RenderOptions};
 use mediasort_infra::settings::{Refresh, Settings};
 use mediasort_infra::{
-    FfprobeInspector, JsonlHistoryStore, LocalFileSystem, LoftyTagReader, ReleaseNameParser,
-    ShellScriptRunner, SystemClock,
+    ChromaprintFingerprinter, FfprobeInspector, JsonlHistoryStore, LocalFileSystem, LoftyTagReader,
+    ReleaseNameParser, ShellScriptRunner, SystemClock,
 };
+use mediasort_providers::acoustid::AcoustIdIdentifier;
 use mediasort_providers::anilist::{AniListResolver, TitleLanguage};
 use mediasort_providers::cache::FileResponseCache;
 use mediasort_providers::http::{HttpClient, UreqHttpClient};
@@ -231,6 +232,14 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
             )));
         }
         service = service.with_track_resolver(Arc::new(musicbrainz));
+    }
+    let acoustid_key = settings.acoustid.api_key.trim();
+    if !acoustid_key.is_empty() && !overrides.offline {
+        service = service.with_audio_identifier(Arc::new(AcoustIdIdentifier::new(
+            Arc::new(UreqHttpClient::new()),
+            Arc::new(ChromaprintFingerprinter),
+            acoustid_key,
+        )));
     }
     if !overrides.no_media_info {
         let ffprobe = overrides

@@ -153,6 +153,14 @@ skipped. Tags always win over MusicBrainz; the files themselves are not changed.
 one request per second, so the first preview of a large untagged folder takes a while. Turn it off
 in Settings (`musicbrainz.enabled = false`); `--offline` skips it too.
 
+**Recognize by sound (AcoustID):** with an AcoustID key (free:
+[acoustid.org/new-application](https://acoustid.org/new-application), Settings → AcoustID key or
+`[acoustid] api_key`), files whose tags name no artist and title are recognized by an audio
+fingerprint first – also `track01.mp3` or files with wrong names – and then completed from
+MusicBrainz. The fingerprint (Chromaprint, the same as `fpcalc`) is computed by mediasort itself
+from the first two minutes; no extra program is needed. Unknown sounds fall back to the file name.
+Supported: MP3, FLAC, AAC/M4A, ALAC, Ogg Vorbis, WAV (not Opus, WMA, APE).
+
 Albums with several discs: `{medium}` is the disc number, `{mediumCount}` the number of discs.
 When several tracks of an album share a number but the tags have no disc numbers (common for
 downloads), mediasort takes the discs from the album's track list on MusicBrainz – matched by track

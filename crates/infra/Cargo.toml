@@ -6,12 +6,15 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64.workspace = true
 lofty = "0.24.0"
 mediasort-application.workspace = true
 mediasort-domain.workspace = true
 mediasort-parser.workspace = true
+rusty-chromaprint = "0.3"
 serde.workspace = true
 serde_json.workspace = true
+symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4", "alac"] }
 thiserror.workspace = true
 toml.workspace = true
 toml_edit.workspace = true

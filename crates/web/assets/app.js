@@ -939,6 +939,8 @@ const Settings = {
       f["tmdb.api_key"].placeholder = s.has_tmdb_key ? `set (${s.tmdb_key}) – leave empty to keep` : "not set";
       f["ffprobe.path"].value = s.ffprobe;
       f["musicbrainz.enabled"].checked = s.musicbrainz;
+      f["acoustid.api_key"].value = "";
+      f["acoustid.api_key"].placeholder = s.has_acoustid_key ? "set – leave empty to keep" : "not set";
       f["rename.conflict"].value = s.conflict;
       f["anime.source"].value = s.anime_source;
       f["anime.title"].value = s.anime_title;
@@ -991,7 +993,7 @@ const Settings = {
     for (const [key, [value, old]] of Object.entries(wanted)) if (value !== old) changes[key] = value;
     if (f["tmdb.api_key"].value.trim()) changes["tmdb.api_key"] = f["tmdb.api_key"].value.trim();
     if (f["web.password"].value) changes["web.password"] = f["web.password"].value;
-    for (const name of ["refresh.jellyfin_key", "refresh.plex_token", "refresh.kodi_password"]) {
+    for (const name of ["acoustid.api_key", "refresh.jellyfin_key", "refresh.plex_token", "refresh.kodi_password"]) {
       if (f[name].value) changes[name] = f[name].value;
     }
     if (!Object.keys(changes).length) { notify("Nothing changed.", "ok"); return; }

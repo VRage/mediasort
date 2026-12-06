@@ -59,7 +59,8 @@ impl HttpClient for FakeHttp {
         let path = url
             .strip_prefix(API_URL)
             .or(url.strip_prefix(crate::musicbrainz::API_URL))
-            .expect("TMDb or MusicBrainz base url");
+            .or(url.strip_prefix(crate::acoustid::API_URL))
+            .expect("TMDb, MusicBrainz or AcoustID base url");
         let params: Vec<String> = query
             .iter()
             .filter(|(k, _)| *k != "api_key")

@@ -24,6 +24,7 @@ pub struct Settings {
     pub rename: Rename,
     pub tmdb: Tmdb,
     pub musicbrainz: MusicBrainz,
+    pub acoustid: AcoustId,
     pub anime: Anime,
     pub ffprobe: Ffprobe,
     pub watch: Watch,
@@ -203,6 +204,14 @@ impl Anime {
     }
 }
 
+/// Recognizes music without tags by its sound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AcoustId {
+    /// Free application key from https://acoustid.org/new-application; empty = off.
+    pub api_key: String,
+}
+
 impl Default for MusicBrainz {
     fn default() -> Self {
         Self { enabled: true }
@@ -315,6 +324,7 @@ impl Settings {
         let mut copy = self.clone();
         copy.tmdb.api_key = mask(&copy.tmdb.api_key);
         copy.web.password = mask(&copy.web.password);
+        copy.acoustid.api_key = mask(&copy.acoustid.api_key);
         copy.refresh.jellyfin_key = mask(&copy.refresh.jellyfin_key);
         copy.refresh.plex_token = mask(&copy.refresh.plex_token);
         copy.refresh.kodi_password = mask(&copy.refresh.kodi_password);
@@ -373,6 +383,11 @@ api_key = ""
 # Complete music files with missing album, year or track number (and files without tags, from an
 # "Artist - Title" file name) from MusicBrainz. Free, no key; one request per second.
 enabled = true
+
+[acoustid]
+# Recognize music files without tags by their sound (audio fingerprint), then complete them from
+# MusicBrainz. Free application key from https://acoustid.org/new-application; empty = off.
+api_key = ""
 
 [anime]
 # Where anime-style names ("[Group] Show - 12": absolute number, no season) are looked up:
@@ -501,6 +516,7 @@ pub const KEYS: &[&str] = &[
     "tmdb.api_key",
     "rename.conflict",
     "musicbrainz.enabled",
+    "acoustid.api_key",
     "anime.source",
     "anime.title",
     "ffprobe.path",

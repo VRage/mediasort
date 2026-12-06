@@ -173,6 +173,11 @@
         </label>
         <label class="inline"><input name="musicbrainz.enabled" type="checkbox"> Complete music tags from MusicBrainz
           <span class="hint">Missing album, year or track number; files without tags by their "Artist - Title" name.</span></label>
+        <label>AcoustID key
+          <input name="acoustid.api_key" type="password" autocomplete="off">
+          <span class="hint">Recognizes music files without tags by their sound. Free application key from
+            <a href="https://acoustid.org/new-application" target="_blank" rel="noopener">acoustid.org/new-application</a>.</span>
+        </label>
         <div class="grid3">
           <label>Anime names (<code>[Group] Show - 12</code>)
             <select name="anime.source"><option value="tmdb">TMDb (episode titles)</option><option value="anilist">AniList, then TMDb</option></select>

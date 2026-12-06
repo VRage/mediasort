@@ -163,6 +163,25 @@ pub trait TagReader: Send + Sync {
     fn read_tags(&self, path: &Path) -> Result<Option<Track>, PortError>;
 }
 
+/// Chromaprint fingerprint of an audio file, as AcoustID wants it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fingerprint {
+    /// Length of the whole file in seconds.
+    pub duration: u32,
+    /// Compressed fingerprint, URL-safe Base64 (like `fpcalc` prints it).
+    pub value: String,
+}
+
+/// Computes audio fingerprints (Chromaprint).
+pub trait Fingerprinter: Send + Sync {
+    fn fingerprint(&self, path: &Path) -> Result<Fingerprint, PortError>;
+}
+
+/// Recognizes a recording by its sound (AcoustID): artist and title, `None` when unknown.
+pub trait AudioIdentifier: Send + Sync {
+    fn identify(&self, path: &Path) -> Result<Option<Track>, PortError>;
+}
+
 /// Completes music tags from an online database (MusicBrainz).
 pub trait TrackResolver: Send + Sync {
     /// The best match for the artist and title (and album, if known) of `track`.
