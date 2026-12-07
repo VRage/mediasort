@@ -734,6 +734,11 @@ impl RenameService {
         }
         let mut target = PathBuf::from(format!("{}.{ext}", rendered.path));
         if !target.has_root() {
+            // Already where a relative format puts it (sorted before, e.g. by the watcher):
+            // sorting it again would nest it in itself (`Show/Show/…`).
+            if path.ends_with(&target) {
+                return PlanOutcome::Skip(SkipReason::AlreadyNamed);
+            }
             // Files inside an archive are renamed next to the archive.
             let source = crate::archive::outside(path);
             target = source.parent().map(|p| p.join(&target)).unwrap_or(target);
@@ -1998,6 +2003,26 @@ mod tests {
         let s = service(fs(&["/in/Dark.S01E01.mkv"]));
         let plan = s.plan(&[PathBuf::from("/in")], &format("{n} - {s00e00}"), &SLASH);
         assert_eq!(targets(&plan), vec!["/in/Dark - S01E01.mkv"]);
+    }
+
+    #[test]
+    fn files_already_where_a_relative_format_puts_them_are_not_sorted_again() {
+        let parser = parser().with("Dark S01E01.mkv", episode_release("Dark", 1, 1));
+        let s = RenameService::new(
+            fs(&["/in/Dark/Season 1/Dark S01E01.mkv"]),
+            Arc::new(parser),
+            Arc::new(ParsedNameResolver),
+        );
+        let plan = s.plan(
+            &[PathBuf::from("/in")],
+            &format("{n}/Season {s}/{n} {s00e00}"),
+            &SLASH,
+        );
+        assert_eq!(
+            plan[0].outcome,
+            PlanOutcome::Skip(SkipReason::AlreadyNamed),
+            "not into /in/Dark/Season 1/Dark/Season 1/"
+        );
     }
 
     #[test]

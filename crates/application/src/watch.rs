@@ -223,6 +223,33 @@ mod tests {
         Setup { fs, clock, watch }
     }
 
+    #[test]
+    fn sorted_files_inside_the_watch_folder_are_left_alone() {
+        let mut s = setup(0);
+        let parser = StubParser::default()
+            .with("Dark.S01E01.mkv", episode_release("Dark", 1, 1))
+            .with("Dark S01E01.mkv", episode_release("Dark", 1, 1));
+        s.watch.rename =
+            RenameService::new(s.fs.clone(), Arc::new(parser), Arc::new(ParsedNameResolver));
+        s.fs.set_size("/in/Dark.S01E01.mkv", 10);
+        let relative = Formats::new(Some(Format::parse("{n}/{n} {s00e00}").unwrap()), None);
+        let mut done = Vec::new();
+        for _ in 0..4 {
+            s.clock.advance(1);
+            for event in s.watch.tick(
+                &[PathBuf::from("/in")],
+                &relative,
+                &SLASH,
+                RenameAction::Copy,
+            ) {
+                if let ExecResult::Done { target, .. } = event.result {
+                    done.push(target.display().to_string().replace('\\', "/"));
+                }
+            }
+        }
+        assert_eq!(done, ["/in/Dark/Dark S01E01.mkv"], "sorted once, not again");
+    }
+
     fn formats() -> Formats {
         Formats::new(
             Some(Format::parse("/tv/{n}/{n} {s00e00}{'.'+lang}").unwrap()),
