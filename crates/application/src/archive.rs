@@ -16,7 +16,13 @@ use crate::ports::{
     PortError, ProgressFn, TagReader,
 };
 
-pub const ARCHIVE_EXTENSIONS: &[&str] = &["rar", "zip", "7z"];
+/// File extensions of archives, as Explorer sees them (`x.tar.gz` ends in `.gz`).
+pub const ARCHIVE_EXTENSIONS: &[&str] = &[
+    "rar", "zip", "7z", "tar", "tgz", "tbz2", "txz", "gz", "bz2", "xz", "zst",
+];
+
+/// Compressions that make an archive only after `.tar` (`x.tar.gz`, not a lone `x.gz`).
+const TAR_COMPRESSIONS: &[&str] = &["gz", "bz2", "xz", "zst"];
 
 /// How much of a video is unpacked to read its media info (the container header is at the
 /// start; MP4 files with the index at the end report no media info).
@@ -45,9 +51,12 @@ fn rar_part(name: &str) -> Option<(&str, u32)> {
 /// True for an archive, or the first volume of a split one.
 pub fn is_archive(path: &Path) -> bool {
     let name = lower_name(path);
-    let Some((_, ext)) = name.rsplit_once('.') else {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
         return false;
     };
+    if TAR_COMPRESSIONS.contains(&ext) {
+        return stem.ends_with(".tar");
+    }
     ARCHIVE_EXTENSIONS.contains(&ext) && rar_part(&name).is_none_or(|(_, n)| n <= 1)
 }
 
@@ -534,7 +543,21 @@ mod tests {
 
     #[test]
     fn archive_names_and_volumes() {
-        for first in ["a.rar", "A.ZIP", "a.7z", "a.part1.rar", "a.part01.rar"] {
+        for first in [
+            "a.rar",
+            "A.ZIP",
+            "a.7z",
+            "a.part1.rar",
+            "a.part01.rar",
+            "a.tar",
+            "a.tar.gz",
+            "A.TGZ",
+            "a.tar.bz2",
+            "a.tbz2",
+            "a.tar.xz",
+            "a.txz",
+            "a.tar.zst",
+        ] {
             assert!(is_archive(Path::new(first)), "{first}");
             assert!(!is_extra_volume(Path::new(first)), "{first}");
         }
@@ -549,7 +572,16 @@ mod tests {
             assert!(!is_archive(Path::new(extra)), "{extra}");
             assert!(is_extra_volume(Path::new(extra)), "{extra}");
         }
-        for neither in ["a.mkv", "a.rarx", "a.part.mkv", "rar", "a.mp3"] {
+        for neither in [
+            "a.mkv",
+            "a.rarx",
+            "a.part.mkv",
+            "rar",
+            "a.mp3",
+            "a.gz",
+            "notes.bz2",
+            "a.zst",
+        ] {
             assert!(!is_archive(Path::new(neither)), "{neither}");
             assert!(!is_extra_volume(Path::new(neither)), "{neither}");
         }

@@ -9,7 +9,24 @@ use mediasort_application::ports::{ArchiveEntry, ArchiveReader, PortError, Progr
 
 pub struct LocalArchiveReader;
 
-fn extension(path: &Path) -> String {
+/// Kind of archive by its name: `rar`, `zip`, `7z`, `tar`, `tar.gz`, `tar.bz2`, `tar.xz`,
+/// `tar.zst`; else the extension.
+fn kind(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let short = [("tgz", "tar.gz"), ("tbz2", "tar.bz2"), ("txz", "tar.xz")];
+    for (ext, kind) in short {
+        if name.ends_with(&format!(".{ext}")) {
+            return kind.into();
+        }
+    }
+    for kind in ["tar.gz", "tar.bz2", "tar.xz", "tar.zst"] {
+        if name.ends_with(&format!(".{kind}")) {
+            return kind.into();
+        }
+    }
     path.extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default()
@@ -86,10 +103,11 @@ impl<'a> Sink<'a> {
 
 impl ArchiveReader for LocalArchiveReader {
     fn entries(&self, archive: &Path) -> Result<Vec<ArchiveEntry>, PortError> {
-        let entries = match extension(archive).as_str() {
+        let entries = match kind(archive).as_str() {
             "rar" => rar::entries(archive),
             "zip" => zip_entries(archive),
             "7z" => sevenz_entries(archive),
+            tar if tar.starts_with("tar") => tar_entries(archive),
             other => Err(format!("unsupported archive type .{other}")),
         };
         entries.map_err(|e| error(archive, e))
@@ -103,10 +121,11 @@ impl ArchiveReader for LocalArchiveReader {
         limit: Option<u64>,
         progress: ProgressFn<'_>,
     ) -> Result<(), PortError> {
-        let done = match extension(archive).as_str() {
+        let done = match kind(archive).as_str() {
             "rar" => rar::extract(archive, entry, target, limit, progress),
             "zip" => zip_extract(archive, entry, target, limit, progress),
             "7z" => sevenz_extract(archive, entry, target, limit, progress),
+            tar if tar.starts_with("tar") => tar_extract(archive, entry, target, limit, progress),
             other => Err(format!("unsupported archive type .{other}")),
         };
         done.map_err(|e| error(archive, format!("{entry}: {e}")))
@@ -210,6 +229,67 @@ fn sevenz_extract(
         }
     }
     sink.finish().map_err(|e| e.to_string())
+}
+
+/// The (decompressed) data of a tar archive. A tar has no index: listing reads it through, so
+/// compressed ones are unpacked once in full for the list.
+fn tar_open(archive: &Path) -> Result<tar::Archive<Box<dyn Read>>, String> {
+    let file = BufReader::with_capacity(1 << 20, File::open(archive).map_err(|e| e.to_string())?);
+    let data: Box<dyn Read> = match kind(archive).as_str() {
+        "tar.gz" => Box::new(flate2::read::MultiGzDecoder::new(file)),
+        "tar.bz2" => Box::new(bzip2::read::MultiBzDecoder::new(file)),
+        "tar.xz" => Box::new(lzma_rust2::XzReader::new(file, true)),
+        "tar.zst" => Box::new(zstd::Decoder::with_buffer(file).map_err(|e| e.to_string())?),
+        _ => Box::new(file),
+    };
+    Ok(tar::Archive::new(data))
+}
+
+/// Path of a tar entry with `/`, `None` for anything that is no plain file.
+fn tar_name(entry: &tar::Entry<'_, Box<dyn Read>>) -> Option<String> {
+    let kind = entry.header().entry_type();
+    if !(kind.is_file() || kind.is_contiguous()) {
+        return None;
+    }
+    let path = entry.path().ok()?;
+    let name = path.to_string_lossy().replace('\\', "/");
+    Some(name.trim_start_matches("./").to_string())
+}
+
+fn tar_entries(archive: &Path) -> Result<Vec<ArchiveEntry>, String> {
+    let mut tar = tar_open(archive)?;
+    let mut entries = Vec::new();
+    for entry in tar.entries().map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if let Some(name) = tar_name(&entry) {
+            entries.push(ArchiveEntry {
+                name,
+                size: entry.size(),
+            });
+        }
+    }
+    Ok(entries)
+}
+
+fn tar_extract(
+    archive: &Path,
+    entry: &str,
+    target: &Path,
+    limit: Option<u64>,
+    progress: ProgressFn<'_>,
+) -> Result<(), String> {
+    let mut tar = tar_open(archive)?;
+    for found in tar.entries().map_err(|e| e.to_string())? {
+        let mut found = found.map_err(|e| e.to_string())?;
+        if tar_name(&found).as_deref() != Some(entry) {
+            continue;
+        }
+        let mut sink =
+            Sink::create(target, limit, found.size(), progress).map_err(|e| e.to_string())?;
+        sink.copy(&mut found).map_err(|e| e.to_string())?;
+        return sink.finish().map_err(|e| e.to_string());
+    }
+    Err("not in the archive".into())
 }
 
 /// RAR through the unrar library (C API): listing, and unpacking into our own sink, which lets
@@ -500,10 +580,102 @@ mod tests {
         assert!(err.0.starts_with("out.mkv: unsupported"), "{}", err.0);
     }
 
+    /// A tar with a video, a subtitle in a folder and a link, written with `compress`.
+    fn tar_with(path: &Path, compress: impl FnOnce(File) -> Box<dyn Write>) {
+        let mut tar = tar::Builder::new(compress(File::create(path).unwrap()));
+        let mut add = |name: &str, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, name, data).unwrap();
+        };
+        add("./Movie.2020/Movie.2020.mkv", &vec![5u8; 300_000]);
+        add("Movie.2020/Subs/Movie.2020.de.srt", b"sub");
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_cksum();
+        tar.append_link(&mut link, "Movie.2020/link.mkv", "Movie.2020.mkv")
+            .unwrap();
+        tar.into_inner().unwrap().flush().unwrap();
+    }
+
+    #[test]
+    fn lists_and_unpacks_tar_files_plain_and_compressed() {
+        let dir = tempfile::tempdir().unwrap();
+        type Compress = fn(File) -> Box<dyn Write>;
+        let kinds: [(&str, Compress); 6] = [
+            ("x.tar", |f| Box::new(f)),
+            ("x.tar.gz", |f| {
+                Box::new(flate2::write::GzEncoder::new(
+                    f,
+                    flate2::Compression::fast(),
+                ))
+            }),
+            ("x.tgz", |f| {
+                Box::new(flate2::write::GzEncoder::new(
+                    f,
+                    flate2::Compression::fast(),
+                ))
+            }),
+            ("x.tar.bz2", |f| {
+                Box::new(bzip2::write::BzEncoder::new(f, bzip2::Compression::fast()))
+            }),
+            ("x.tar.xz", |f| {
+                Box::new(lzma_rust2::XzWriter::new(f, lzma_rust2::XzOptions::default()).unwrap())
+            }),
+            ("x.tar.zst", |f| {
+                Box::new(zstd::Encoder::new(f, 1).unwrap().auto_finish())
+            }),
+        ];
+        for (name, compress) in kinds {
+            let archive = dir.path().join(name);
+            tar_with(&archive, compress);
+            let entries = LocalArchiveReader.entries(&archive).unwrap();
+            assert_eq!(
+                entries,
+                vec![
+                    ArchiveEntry {
+                        name: "Movie.2020/Movie.2020.mkv".into(),
+                        size: 300_000
+                    },
+                    ArchiveEntry {
+                        name: "Movie.2020/Subs/Movie.2020.de.srt".into(),
+                        size: 3
+                    }
+                ],
+                "{name}: no link, no ./"
+            );
+            let target = dir.path().join(format!("{name}.srt"));
+            LocalArchiveReader
+                .extract(
+                    &archive,
+                    "Movie.2020/Subs/Movie.2020.de.srt",
+                    &target,
+                    None,
+                    &mut |_, _| {},
+                )
+                .unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"sub", "{name}");
+            let head = dir.path().join(format!("{name}.mkv"));
+            LocalArchiveReader
+                .extract(
+                    &archive,
+                    "Movie.2020/Movie.2020.mkv",
+                    &head,
+                    Some(1000),
+                    &mut |_, _| {},
+                )
+                .unwrap();
+            assert_eq!(std::fs::read(&head).unwrap(), vec![5u8; 1000], "{name}");
+        }
+    }
+
     #[test]
     fn broken_archives_are_errors() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["a.rar", "a.zip", "a.7z"] {
+        for name in ["a.rar", "a.zip", "a.7z", "a.tar.gz", "a.tar.xz"] {
             let path = dir.path().join(name);
             std::fs::write(&path, b"not an archive at all").unwrap();
             assert!(LocalArchiveReader.entries(&path).is_err(), "{name}");

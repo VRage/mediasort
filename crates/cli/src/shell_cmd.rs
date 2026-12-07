@@ -303,10 +303,13 @@ mod tests {
             .find(|(n, _)| *n == "AppliesTo")
             .unwrap()
             .1;
-        assert_eq!(
-            applies,
-            "System.FileExtension:=.rar OR System.FileExtension:=.zip OR System.FileExtension:=.7z"
+        assert!(
+            applies.starts_with(
+                "System.FileExtension:=.rar OR System.FileExtension:=.zip OR System.FileExtension:=.7z OR "
+            ),
+            "{applies}"
         );
+        assert!(applies.ends_with("System.FileExtension:=.zst"), "{applies}");
         assert_eq!(
             command(&keys, r"*\shell\mediasort.archive\shell\4auto\command"),
             r#""C:\Tools\mediasort.exe" rename "%1" --as auto --action move --confirm --pause"#

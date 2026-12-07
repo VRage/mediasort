@@ -319,17 +319,20 @@ the same drive, so it is instant). Undo moves the new file back and puts the old
 again. Empty the `.mediasort-replaced` folders yourself once you are happy. Other files (cover,
 .nfo) are only replaced with `replace`.
 
-## Archives (RAR, ZIP, 7z)
+## Archives (RAR, ZIP, 7z, tar)
 
 Archives in the input or watch folders – or given directly, also by drag & drop or the Explorer
-menu (*Sort automatically* on a `.rar`/`.zip`/`.7z`) – are treated like folders: their media files
+menu (*Sort automatically* on a `.rar`/`.zip`/`.7z`/`.tar.gz` …) – are treated like folders: their media files
 are recognized and planned like any other file, without unpacking the archive first. The preview
 shows them as `Show.S01.rar\Show.S01E01.mkv`; on `move`, `copy` or `hardlink` each file is unpacked
 straight to its new place (under a temporary `.mediasort-part` name until it is complete).
 
 - RAR is read with the built-in unrar library, also split archives (`.part1.rar …`, `.rar` +
-  `.r00 …`); only the first volume is planned, the others are hidden. ZIP and 7z are built in too.
-  Encrypted archives are not supported.
+  `.r00 …`); only the first volume is planned, the others are hidden. ZIP and 7z are built in too,
+  as are tar archives: `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`, `.tar.xz`/`.txz`, `.tar.zst`.
+  A tar has no table of contents, so a compressed one is read through once to list it and again
+  up to each file – fine for a season pack, slow for very large ones. Encrypted archives are not
+  supported.
 - For the media info (`{vf}`, `{hdr}` …) only the first 64 MB of a video are unpacked to a temporary
   folder; music files are unpacked there in full for their tags and AcoustID.
 - A relative format renames next to the archive.
