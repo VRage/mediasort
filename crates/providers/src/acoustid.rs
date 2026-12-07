@@ -44,6 +44,9 @@ struct Result {
 struct Recording {
     #[serde(default)]
     title: Option<String>,
+    /// Length in seconds.
+    #[serde(default)]
+    duration: Option<f64>,
     #[serde(default)]
     artists: Vec<Artist>,
     #[serde(default)]
@@ -161,21 +164,29 @@ impl AudioIdentifier for AcoustIdIdentifier {
                     .unwrap_or_else(|| answer.status.clone()),
             ));
         }
-        let mut results = answer.results;
-        results.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let found = results
+        // One fingerprint often stands for several recordings (album version, radio edit,
+        // extended mix): the one as long as the file wins, then the best score.
+        let length = f64::from(print.duration);
+        let found = answer
+            .results
             .iter()
             .filter(|r| r.score >= MIN_SCORE)
-            .flat_map(|r| &r.recordings)
-            .find_map(|recording| {
+            .flat_map(|r| r.recordings.iter().map(move |rec| (r.score, rec)))
+            .filter_map(|(score, recording)| {
                 let title = recording.title.clone().filter(|t| !t.trim().is_empty())?;
-                Some(Track {
+                let off = recording.duration.map_or(f64::MAX, |d| (d - length).abs());
+                let track = Track {
                     artist: Some(recording.artist()?),
                     title: Some(title),
                     album: recording.album(),
                     ..Default::default()
-                })
-            });
+                };
+                Some((off.round(), score, track))
+            })
+            .min_by(|(off_a, score_a, _), (off_b, score_b, _)| {
+                off_a.total_cmp(off_b).then(score_b.total_cmp(score_a))
+            })
+            .map(|(_, _, track)| track);
         Ok(found)
     }
 }
@@ -233,6 +244,19 @@ mod tests {
         assert_eq!(track.title.as_deref(), Some("Under Pressure"));
         assert_eq!(track.album.as_deref(), Some("Hot Space"));
         assert!(track.is_identified());
+    }
+
+    #[test]
+    fn the_recording_as_long_as_the_file_wins() {
+        let track = identify(
+            r#"{"status":"ok","results":[{"score":0.95,"recordings":[
+                {"title":"Burning in the Skies (radio edit)","duration":241.16,"artists":[{"name":"Linkin Park"}]},
+                {"title":"Burning in the Skies","duration":354.6,"artists":[{"name":"Linkin Park"}]},
+                {"title":"No length","artists":[{"name":"Linkin Park"}]}]}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(track.title.as_deref(), Some("Burning in the Skies"));
     }
 
     #[test]
