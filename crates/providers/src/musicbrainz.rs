@@ -64,6 +64,8 @@ struct Release {
 struct ReleaseGroup {
     #[serde(default)]
     id: String,
+    #[serde(default)]
+    title: String,
     #[serde(default, rename = "primary-type")]
     primary_type: Option<String>,
     #[serde(default, rename = "secondary-types")]
@@ -260,7 +262,7 @@ struct MediumTrack {
 }
 
 /// How well a release fits (lower is better), see [`MusicBrainzResolver::lookup`].
-type Rank = (bool, bool, bool, bool, bool, bool, String);
+type Rank = (bool, bool, bool, bool, bool, bool, bool, bool, String);
 
 /// A release candidate: rank, the track on it, its release group id.
 type Found = (Rank, Track, String);
@@ -590,8 +592,11 @@ impl MusicBrainzResolver {
                 let group = release.group.as_ref();
                 let date = release.date.clone().filter(|d| !d.is_empty());
                 let release_artist = credit(&release.artist_credit);
+                let track = medium.track.first();
+                let number = track.and_then(|t| t.number.trim().parse::<u32>().ok().or(t.position));
                 // Lower is better: the album from the tags, by the artist, official, an album,
-                // no compilation or live, a known date, the earliest.
+                // no compilation or live, a real track number (not the vinyl side "A3"), named
+                // like the album (not "Untitled" or a deluxe title), a known date, the earliest.
                 let rank = (
                     want_album
                         .as_ref()
@@ -601,13 +606,16 @@ impl MusicBrainzResolver {
                     release.status.as_deref() != Some("Official"),
                     group.and_then(|g| g.primary_type.as_deref()) != Some("Album"),
                     group.is_some_and(|g| !g.secondary_types.is_empty()),
+                    number.is_none(),
+                    group.is_some_and(|g| {
+                        !g.title.is_empty() && normalize(&g.title) != normalize(&release.title)
+                    }),
                     date.is_none(),
                     date.clone().unwrap_or_default(),
                 );
                 if best.as_ref().is_some_and(|(r, _, _)| *r <= rank) {
                     continue;
                 }
-                let track = medium.track.first();
                 let found = Track {
                     artist: Some(credited.clone()),
                     album_artist: Some(if release_artist.is_empty() {
@@ -617,7 +625,7 @@ impl MusicBrainzResolver {
                     }),
                     album: Some(release.title.clone()).filter(|t| !t.trim().is_empty()),
                     title: Some(recording.title.clone()),
-                    track: track.and_then(|t| t.number.trim().parse().ok().or(t.position)),
+                    track: number,
                     track_total: medium.track_count,
                     disc: medium.position,
                     disc_total: None,
@@ -707,6 +715,37 @@ mod tests {
             album: album.map(Into::into),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn prefers_real_track_numbers_and_the_album_title_over_vinyl_and_untitled_releases() {
+        let answer = r#"{"recordings":[
+            {"score":100,"title":"Zeig dich","artist-credit":[{"name":"Rammstein","joinphrase":""}],
+             "releases":[
+               {"title":"Untitled","status":"Official","date":"2019-05-17",
+                "release-group":{"id":"g","title":"[Rammstein]","primary-type":"Album"},
+                "media":[{"position":1,"track-count":11,"track":[{"number":"A3"}]}]},
+               {"title":"Rammstein","status":"Official","date":"2019-05-17",
+                "release-group":{"id":"g","title":"[Rammstein]","primary-type":"Album"},
+                "media":[{"position":1,"track-count":11,"track":[{"number":"3","position":3}]}]}
+             ]}]}"#;
+        let http = Arc::new(
+            FakeHttp::default()
+                .with(&query("Zeig dich", "Rammstein", true), answer)
+                .with(
+                    "/release-group/g?fmt=json",
+                    r#"{"first-release-date":"2019-05-17"}"#,
+                ),
+        );
+        let t = resolver(http)
+            .resolve_track(&Track {
+                artist: Some("Rammstein".into()),
+                title: Some("Zeig dich".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!((t.album.as_deref(), t.track), (Some("Rammstein"), Some(3)));
     }
 
     #[test]

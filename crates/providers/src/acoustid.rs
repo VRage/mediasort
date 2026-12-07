@@ -84,15 +84,31 @@ impl Recording {
         (!out.is_empty()).then_some(out)
     }
 
-    /// The album, when exactly one studio album (no compilation, live …) has this recording.
+    /// The album, when exactly one studio album (no compilation, live …) has this recording –
+    /// or, without a studio album, when it is on one album only (a live album).
     fn album(&self) -> Option<String> {
-        let mut albums = self.releasegroups.iter().filter(|g| {
-            g.kind.as_deref() == Some("Album") && g.secondarytypes.is_empty() && !g.title.is_empty()
-        });
-        let first = albums.next()?;
-        albums
-            .all(|g| g.title.eq_ignore_ascii_case(&first.title))
-            .then(|| first.title.clone())
+        let only = |groups: Vec<&ReleaseGroup>| {
+            let first = groups.first()?;
+            groups
+                .iter()
+                .all(|g| g.title.eq_ignore_ascii_case(&first.title))
+                .then(|| first.title.clone())
+        };
+        let albums: Vec<&ReleaseGroup> = self
+            .releasegroups
+            .iter()
+            .filter(|g| g.kind.as_deref() == Some("Album") && !g.title.is_empty())
+            .collect();
+        let studio: Vec<&ReleaseGroup> = albums
+            .iter()
+            .copied()
+            .filter(|g| g.secondarytypes.is_empty())
+            .collect();
+        if studio.is_empty() {
+            only(albums)
+        } else {
+            only(studio)
+        }
     }
 }
 
@@ -269,6 +285,15 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(track.album, None);
+
+        let live = identify(
+            r#"{"status":"ok","results":[{"score":1.0,"recordings":[
+                {"title":"Zeig dich","duration":355,"artists":[{"name":"Rammstein"}],"releasegroups":[
+                  {"title":"Live in Mexico City","type":"Album","secondarytypes":["Live"]}]}]}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(live.album.as_deref(), Some("Live in Mexico City"));
 
         let none = identify(
             r#"{"status":"ok","results":[{"score":0.2,"recordings":[{"title":"S","artists":[{"name":"B"}]}]}]}"#,
