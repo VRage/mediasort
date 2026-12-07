@@ -11,8 +11,8 @@ use clap::Args;
 use mediasort_application::history::HistoryService;
 use mediasort_application::rename::RenameAction;
 use mediasort_application::watch::WatchService;
+use mediasort_infra::SystemClock;
 use mediasort_infra::settings::Settings;
-use mediasort_infra::{LocalFileSystem, SystemClock};
 
 use crate::rename_cmd::{Counts, ProcessArgs, compose, parse_action, write_item};
 
@@ -145,8 +145,12 @@ pub(crate) fn run_loop(
 ) -> Result<()> {
     let config = config(args, settings)?;
     let setup = compose(&args.process, mediasort_bootstrap::Kind::Auto, settings)?;
-    let fs = Arc::new(LocalFileSystem);
-    let mut watch = WatchService::new(setup.service, fs, Arc::new(SystemClock), config.settle);
+    let mut watch = WatchService::new(
+        setup.service,
+        setup.fs,
+        Arc::new(SystemClock),
+        config.settle,
+    );
     if let Some(history) = history {
         watch = watch.with_history(history);
     }

@@ -182,6 +182,7 @@ pub struct PostProcessor {
     metadata: Option<Arc<dyn MetadataProvider>>,
     servers: Vec<Arc<dyn MediaServer>>,
     file_mode: u32,
+    delete_archives: bool,
     config: PostConfig,
 }
 
@@ -217,6 +218,7 @@ impl PostProcessor {
             metadata: None,
             servers: Vec::new(),
             file_mode: DEFAULT_FILE_MODE,
+            delete_archives: false,
             config,
         }
     }
@@ -230,6 +232,13 @@ impl PostProcessor {
     /// Permissions for the `chmod` step.
     pub fn with_file_mode(mut self, mode: u32) -> Self {
         self.file_mode = mode;
+        self
+    }
+
+    /// Deletes an archive (with all its volumes) after moving when every media file in it was
+    /// unpacked.
+    pub fn with_archive_deletion(mut self, delete: bool) -> Self {
+        self.delete_archives = delete;
         self
     }
 
@@ -260,12 +269,17 @@ impl PostProcessor {
         if action == RenameAction::Test {
             return Vec::new();
         }
+        let executed: Vec<(&PlanItem, &ExecResult)> = executed.into_iter().collect();
+        let mut reports = Vec::new();
+        if self.delete_archives && action == RenameAction::Move {
+            reports.extend(self.delete_unpacked(&executed));
+        }
         let mut done: BTreeMap<Category, Vec<PathBuf>> = BTreeMap::new();
         let mut matched: BTreeMap<Category, Vec<(PathBuf, &Match)>> = BTreeMap::new();
         let mut dated: BTreeMap<Category, Vec<(PathBuf, Option<&str>)>> = BTreeMap::new();
         let mut sources: BTreeMap<Category, Vec<PathBuf>> = BTreeMap::new();
         let mut targets = Vec::new();
-        for (item, result) in executed {
+        for &(item, result) in &executed {
             let ExecResult::Done { source, target, .. } = result else {
                 continue;
             };
@@ -274,7 +288,11 @@ impl PostProcessor {
                 continue;
             };
             done.entry(category).or_default().push(target.clone());
-            sources.entry(category).or_default().push(source.clone());
+            // A file from an archive leaves the archive's folder.
+            sources
+                .entry(category)
+                .or_default()
+                .push(crate::archive::outside(source));
             dated
                 .entry(category)
                 .or_default()
@@ -293,7 +311,6 @@ impl PostProcessor {
         let mut details = HashMap::new();
         let mut refreshed = HashSet::new();
         let mut all_created: Vec<PathBuf> = Vec::new();
-        let mut reports = Vec::new();
         for (category, files) in done {
             let sources = sources.get(&category).map(Vec::as_slice).unwrap_or(&[]);
             for step in self.config.steps(category) {
@@ -628,6 +645,60 @@ impl PostProcessor {
     }
 
     /// Removes the old folders of moved files that are empty now, and their empty parents.
+    /// Deletes archives all of whose media files were unpacked by a move.
+    fn delete_unpacked(&self, executed: &[(&PlanItem, &ExecResult)]) -> Vec<PostReport> {
+        // Archive → (category of an unpacked file, all media files unpacked).
+        let mut archives: BTreeMap<PathBuf, (Option<Category>, bool)> = BTreeMap::new();
+        for (item, result) in executed {
+            let Some((archive, _)) = crate::archive::archive_of(&item.source) else {
+                continue;
+            };
+            let entry = archives.entry(archive).or_insert((None, true));
+            match result {
+                ExecResult::Done { .. } => entry.0 = entry.0.or(item.category),
+                _ if item.extra => {}
+                _ => entry.1 = false,
+            }
+        }
+        let mut reports = Vec::new();
+        for (archive, (category, complete)) in archives {
+            let Some(category) = category else {
+                continue;
+            };
+            let name = archive.display();
+            let (ok, message) = if !complete {
+                (
+                    true,
+                    format!("kept {name}: not every file in it was unpacked"),
+                )
+            } else {
+                let volumes = crate::archive::volumes(self.fs.as_ref(), &archive);
+                let failed: Vec<String> = volumes
+                    .iter()
+                    .filter_map(|v| {
+                        self.fs
+                            .remove_file(v)
+                            .err()
+                            .map(|e| format!("{}: {e}", v.display()))
+                    })
+                    .collect();
+                if failed.is_empty() {
+                    (true, format!("deleted {name} ({} file(s))", volumes.len()))
+                } else {
+                    (false, format!("cannot delete {}", failed.join("; ")))
+                }
+            };
+            reports.push(PostReport {
+                category,
+                step: "archive".into(),
+                ok,
+                message,
+                created: vec![],
+            });
+        }
+        reports
+    }
+
     fn prune(
         &self,
         action: RenameAction,
@@ -1589,6 +1660,75 @@ mod tests {
         let modes = fs.modes.lock().unwrap();
         assert_eq!(modes[Path::new("/music/A/01.mp3")], 0o660);
         assert_eq!(modes[Path::new("/music/A/A.m3u")], 0o660);
+    }
+
+    #[test]
+    fn archives_are_deleted_after_moving_when_every_media_file_was_unpacked() {
+        let fs = Arc::new(InMemoryFileSystem::with_files(&[
+            "/dl/Show/Show.part1.rar",
+            "/dl/Show/Show.part2.rar",
+            "/dl/Show/Show.nfo",
+            "/dl/Half.zip",
+            "/dl/Other.7z",
+        ]));
+        fs.create_dir_all(Path::new("/dl/Show")).unwrap();
+        let skipped = |source: &str| {
+            let (mut item, _) = item(source, "/x", Some(Category::Series));
+            item.outcome = PlanOutcome::Skip(crate::rename::SkipReason::NotRecognized);
+            let result = ExecResult::Skipped {
+                source: source.into(),
+                reason: "not recognized".into(),
+            };
+            (item, result)
+        };
+        let items = [
+            item(
+                "/dl/Show/Show.part1.rar/e1.mkv",
+                "/tv/e1.mkv",
+                Some(Category::Series),
+            ),
+            item(
+                "/dl/Show/Show.part1.rar/e2.mkv",
+                "/tv/e2.mkv",
+                Some(Category::Series),
+            ),
+            item("/dl/Half.zip/a.mkv", "/tv/a.mkv", Some(Category::Series)),
+            skipped("/dl/Half.zip/sample.mkv"),
+            skipped("/dl/Other.7z/x.mkv"),
+        ];
+        let post = PostProcessor::new(fs.clone(), only(Category::Series, &["prune"]))
+            .with_archive_deletion(true);
+        let copy = run_kept(&post, &items, RenameAction::Copy, &["/dl"]);
+        assert!(
+            copy.iter().all(|r| r.step != "archive"),
+            "only after moving"
+        );
+
+        let reports = run_kept(&post, &items, RenameAction::Move, &["/dl"]);
+        let archive: Vec<&str> = reports
+            .iter()
+            .filter(|r| r.step == "archive")
+            .map(|r| r.message.as_str())
+            .collect();
+        assert_eq!(
+            archive,
+            [
+                "kept /dl/Half.zip: not every file in it was unpacked",
+                "deleted /dl/Show/Show.part1.rar (2 file(s))"
+            ]
+        );
+        assert_eq!(
+            fs.files(),
+            ["/dl/Half.zip", "/dl/Other.7z", "/dl/Show/Show.nfo"]
+                .map(PathBuf::from)
+                .to_vec()
+        );
+        // Prune looked at the archive's folder, not into the archive.
+        let prune = reports.iter().find(|r| r.step == "prune").unwrap();
+        assert_eq!(prune.message, "nothing to remove");
+
+        let off = PostProcessor::new(fs.clone(), only(Category::Series, &[]));
+        assert!(run_kept(&off, &items, RenameAction::Move, &["/dl"]).is_empty());
     }
 
     #[test]

@@ -10,8 +10,8 @@ use std::time::Duration;
 use mediasort_application::rename::{ExecResult, RenameAction};
 use mediasort_application::watch::{WatchEvent, WatchService};
 use mediasort_bootstrap::{Overrides, compose};
+use mediasort_infra::SystemClock;
 use mediasort_infra::settings::Settings;
-use mediasort_infra::{LocalFileSystem, SystemClock};
 use serde::Serialize;
 
 const LOG_SIZE: usize = 500;
@@ -207,12 +207,8 @@ impl Watcher {
             log.push("info", None, None, note);
         }
         let thread = std::thread::spawn(move || {
-            let mut watch = WatchService::new(
-                setup.service,
-                Arc::new(LocalFileSystem),
-                Arc::new(SystemClock),
-                settle,
-            );
+            let mut watch =
+                WatchService::new(setup.service, setup.fs, Arc::new(SystemClock), settle);
             if let Some(config) = &config {
                 watch = watch.with_history(Arc::new(mediasort_bootstrap::history(config)));
             }

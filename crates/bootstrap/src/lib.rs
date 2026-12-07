@@ -5,8 +5,12 @@ use std::fmt;
 use std::path::{MAIN_SEPARATOR, PathBuf};
 use std::sync::Arc;
 
+use mediasort_application::archive::{ArchiveFileSystem, Unpacking};
 use mediasort_application::history::HistoryService;
-use mediasort_application::ports::{EpisodeResolver, MediaServer, MetadataProvider, MovieResolver};
+use mediasort_application::ports::{
+    EpisodeResolver, FileSystem, Fingerprinter, MediaInspector, MediaServer, MetadataProvider,
+    MovieResolver, TagReader,
+};
 use mediasort_application::postprocess::PostProcessor;
 use mediasort_application::rename::{Formats, RenameService};
 use mediasort_application::resolver::ParsedNameResolver;
@@ -14,8 +18,8 @@ use mediasort_application::resolver::{AnimeFirst, Fallback};
 use mediasort_format::{Format, ParseError, RenderOptions};
 use mediasort_infra::settings::{Refresh, Settings};
 use mediasort_infra::{
-    ChromaprintFingerprinter, FfprobeInspector, JsonlHistoryStore, LocalFileSystem, LoftyTagReader,
-    ReleaseNameParser, ShellScriptRunner, SystemClock,
+    ChromaprintFingerprinter, FfprobeInspector, JsonlHistoryStore, LocalArchiveReader,
+    LocalFileSystem, LoftyTagReader, ReleaseNameParser, ShellScriptRunner, SystemClock,
 };
 use mediasort_providers::acoustid::AcoustIdIdentifier;
 use mediasort_providers::anilist::{AniListResolver, TitleLanguage};
@@ -107,6 +111,9 @@ pub struct Setup {
     pub movies: Arc<dyn MovieResolver>,
     /// Set when running offline without being asked to (no API key).
     pub note: Option<&'static str>,
+    /// The file system the service uses (archives as folders, when enabled); watchers list and
+    /// check files with it.
+    pub fs: Arc<dyn FileSystem>,
 }
 
 fn parse(kind: &'static str, format: String) -> Result<Format, FormatError> {
@@ -237,21 +244,35 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
     } else {
         episodes
     };
-    let mut service = RenameService::new(
-        Arc::new(LocalFileSystem),
-        Arc::new(ReleaseNameParser),
-        episodes.clone(),
-    )
-    .with_movie_resolver(movies.clone())
-    .with_tag_reader(Arc::new(LoftyTagReader))
-    .with_conflict(
-        overrides
-            .conflict
-            .as_deref()
-            .unwrap_or(&settings.rename.conflict)
-            .parse()
-            .unwrap_or_default(),
-    );
+    let local: Arc<dyn FileSystem> = Arc::new(LocalFileSystem);
+    let archives = settings.archives.enabled.then(|| {
+        Arc::new(ArchiveFileSystem::new(
+            local.clone(),
+            Arc::new(LocalArchiveReader),
+            std::env::temp_dir().join("mediasort"),
+        ))
+    });
+    let fs: Arc<dyn FileSystem> = match &archives {
+        Some(archives) => archives.clone(),
+        None => local,
+    };
+    // Tags, fingerprints and media info of files inside archives come from a temporary copy.
+    let tags: Arc<dyn TagReader> = Arc::new(LoftyTagReader);
+    let tags: Arc<dyn TagReader> = match &archives {
+        Some(a) => Arc::new(Unpacking::new(a.clone(), tags)),
+        None => tags,
+    };
+    let mut service = RenameService::new(fs.clone(), Arc::new(ReleaseNameParser), episodes.clone())
+        .with_movie_resolver(movies.clone())
+        .with_tag_reader(tags)
+        .with_conflict(
+            overrides
+                .conflict
+                .as_deref()
+                .unwrap_or(&settings.rename.conflict)
+                .parse()
+                .unwrap_or_default(),
+        );
     if settings.musicbrainz.enabled && !overrides.offline {
         let mut musicbrainz = MusicBrainzResolver::new(Arc::new(UreqHttpClient::new()));
         if let Some(dir) = &overrides.cache_dir {
@@ -266,7 +287,13 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
     if !acoustid_key.is_empty() && !overrides.offline {
         service = service.with_audio_identifier(Arc::new(AcoustIdIdentifier::new(
             Arc::new(UreqHttpClient::new()),
-            Arc::new(ChromaprintFingerprinter),
+            match &archives {
+                Some(a) => Arc::new(Unpacking::new(
+                    a.clone(),
+                    Arc::new(ChromaprintFingerprinter) as Arc<dyn Fingerprinter>,
+                )),
+                None => Arc::new(ChromaprintFingerprinter),
+            },
             acoustid_key,
         )));
     }
@@ -275,13 +302,18 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
             .ffprobe
             .clone()
             .unwrap_or_else(|| PathBuf::from(&settings.ffprobe.path));
-        service = service.with_inspector(Arc::new(FfprobeInspector::new(ffprobe)));
+        let ffprobe: Arc<dyn MediaInspector> = Arc::new(FfprobeInspector::new(ffprobe));
+        service = service.with_inspector(match &archives {
+            Some(a) => Arc::new(Unpacking::new(a.clone(), ffprobe)),
+            None => ffprobe,
+        });
     }
     let options = RenderOptions {
         separator: overrides.separator.unwrap_or(MAIN_SEPARATOR),
     };
     let mut post = PostProcessor::new(Arc::new(LocalFileSystem), settings.postprocess.to_config())
         .with_runner(Arc::new(ShellScriptRunner))
+        .with_archive_deletion(settings.archives.enabled && settings.archives.delete)
         .with_servers(media_servers(&settings.refresh))
         .with_file_mode(
             settings
@@ -300,6 +332,7 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         episodes,
         movies,
         note,
+        fs,
     })
 }
 

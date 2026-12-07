@@ -939,6 +939,8 @@ const Settings = {
       f["tmdb.api_key"].placeholder = s.has_tmdb_key ? `set (${s.tmdb_key}) – leave empty to keep` : "not set";
       f["ffprobe.path"].value = s.ffprobe;
       f["musicbrainz.enabled"].checked = s.musicbrainz;
+      f["archives.enabled"].checked = s.archives;
+      f["archives.delete"].checked = s.delete_archives;
       for (const [name, set] of [["acoustid.api_key", s.has_acoustid_key], ["tvdb.api_key", s.has_tvdb_key],
         ["tvdb.pin", s.has_tvdb_pin], ["omdb.api_key", s.has_omdb_key]]) {
         f[name].value = "";
@@ -978,6 +980,8 @@ const Settings = {
       "general.localize": [f["general.localize"].value.trim(), s.localize.join(", ")],
       "ffprobe.path": [f["ffprobe.path"].value.trim(), s.ffprobe],
       "musicbrainz.enabled": [String(f["musicbrainz.enabled"].checked), String(s.musicbrainz)],
+      "archives.enabled": [String(f["archives.enabled"].checked), String(s.archives)],
+      "archives.delete": [String(f["archives.delete"].checked), String(s.delete_archives)],
       "rename.conflict": [f["rename.conflict"].value, s.conflict],
       "anime.source": [f["anime.source"].value, s.anime_source],
       "anime.title": [f["anime.title"].value, s.anime_title],

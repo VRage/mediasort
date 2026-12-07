@@ -1,5 +1,6 @@
 //! Adapters that implement the application ports on the real system.
 
+mod archive;
 mod ffprobe;
 mod fingerprint;
 mod history_store;
@@ -9,6 +10,7 @@ mod script;
 pub mod settings;
 mod tags;
 
+pub use archive::LocalArchiveReader;
 pub use ffprobe::{
     CommandOutput, CommandRunner, FfprobeInspector, SystemCommandRunner, parse_ffprobe_json,
 };

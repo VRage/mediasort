@@ -212,3 +212,29 @@ pub trait MovieResolver: Send + Sync {
         Ok(Vec::new())
     }
 }
+
+/// A file inside an archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveEntry {
+    /// Path inside the archive, folders separated by `/` (`Show/Show.S01E01.mkv`).
+    pub name: String,
+    /// Unpacked size in bytes.
+    pub size: u64,
+}
+
+/// Reads archives (RAR – also split into volumes –, ZIP, 7z).
+pub trait ArchiveReader: Send + Sync {
+    /// The files in the archive (no folders).
+    fn entries(&self, archive: &Path) -> Result<Vec<ArchiveEntry>, PortError>;
+
+    /// Unpacks `entry` into the file `target` (created or replaced); with `limit` only its first
+    /// `limit` bytes (enough for ffprobe). `progress` gets (bytes written, entry size).
+    fn extract(
+        &self,
+        archive: &Path,
+        entry: &str,
+        target: &Path,
+        limit: Option<u64>,
+        progress: ProgressFn<'_>,
+    ) -> Result<(), PortError>;
+}

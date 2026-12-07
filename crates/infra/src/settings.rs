@@ -34,6 +34,7 @@ pub struct Settings {
     pub postprocess: PostProcess,
     pub refresh: Refresh,
     pub chmod: Chmod,
+    pub archives: Archives,
 }
 
 /// Media servers the `refresh` step asks to scan their libraries; empty URL = not used.
@@ -170,6 +171,25 @@ impl Default for Rename {
     fn default() -> Self {
         Self {
             conflict: "skip".into(),
+        }
+    }
+}
+
+/// Archives (RAR, ZIP, 7z) given or found in input and watch folders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Archives {
+    /// Look into archives and unpack the media files in them.
+    pub enabled: bool,
+    /// Delete an archive (all volumes) after moving, once every media file in it was unpacked.
+    pub delete: bool,
+}
+
+impl Default for Archives {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            delete: false,
         }
     }
 }
@@ -396,6 +416,14 @@ music = '{n}/{album}{" ("+y+")"}/{pi.pad(2)+" - "}{t}'
 # files go to a ".mediasort-replaced" folder next to them; undo puts them back.
 conflict = "skip"
 
+[archives]
+# Look into RAR (also split into volumes), ZIP and 7z archives: their media files are planned like
+# any other file and unpacked to their new place when moved, copied or linked.
+enabled = true
+# Delete the archive (all its volumes) after moving once every media file in it was unpacked.
+# Off by default: torrents need their archives to keep seeding.
+delete = false
+
 [tmdb]
 # Free API key from https://www.themoviedb.org/settings/api (v3 key or v4 read access token)
 api_key = ""
@@ -549,6 +577,8 @@ pub const KEYS: &[&str] = &[
     "tmdb.api_key",
     "rename.conflict",
     "musicbrainz.enabled",
+    "archives.enabled",
+    "archives.delete",
     "acoustid.api_key",
     "tvdb.api_key",
     "tvdb.pin",
@@ -659,15 +689,17 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
             }
             value(wanted)
         }
-        "musicbrainz.enabled" => match new_value.trim().to_ascii_lowercase().as_str() {
-            "true" | "yes" | "on" | "1" => value(true),
-            "false" | "no" | "off" | "0" => value(false),
-            _ => {
-                return Err(SettingsError(format!(
-                    "{key} must be true or false, got '{new_value}'"
-                )));
+        "musicbrainz.enabled" | "archives.enabled" | "archives.delete" => {
+            match new_value.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "on" | "1" => value(true),
+                "false" | "no" | "off" | "0" => value(false),
+                _ => {
+                    return Err(SettingsError(format!(
+                        "{key} must be true or false, got '{new_value}'"
+                    )));
+                }
             }
-        },
+        }
         "web.listen" => {
             new_value
                 .trim()
@@ -913,6 +945,14 @@ mod tests {
         set(&path, "musicbrainz.enabled", "Off").unwrap();
         assert!(!load(&path).unwrap().musicbrainz.enabled);
         assert!(set(&path, "musicbrainz.enabled", "maybe").is_err());
+        assert!(
+            s.archives.enabled && !s.archives.delete,
+            "archives read, kept"
+        );
+        set(&path, "archives.delete", "yes").unwrap();
+        set(&path, "archives.enabled", "no").unwrap();
+        let archives = load(&path).unwrap().archives;
+        assert!(archives.delete && !archives.enabled);
         assert!(!s.anime.uses_anilist(), "TMDb by default");
         assert_eq!(s.rename.conflict, "skip", "skip by default");
         set(&path, "rename.conflict", "Better").unwrap();

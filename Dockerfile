@@ -5,14 +5,15 @@
 #   docker run -v /share:/share -v ./config:/config mediasort watch /share/Download    (no UI)
 
 FROM rust:1-alpine AS build
-RUN apk add --no-cache musl-dev
+# g++: the built-in unrar library (RAR archives) is C++.
+RUN apk add --no-cache musl-dev g++
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p mediasort-cli
 
 FROM alpine:3.22
 # ffmpeg provides ffprobe (media info); tzdata makes TZ work for log time stamps.
-RUN apk add --no-cache ffmpeg tzdata ca-certificates
+RUN apk add --no-cache ffmpeg tzdata ca-certificates libstdc++
 COPY --from=build /src/target/release/mediasort /usr/local/bin/mediasort
 ENV MEDIASORT_CONFIG=/config/config.toml \
     TZ=Europe/Berlin

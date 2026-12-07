@@ -2,6 +2,7 @@
 //!
 //! The use cases depend only on the [`ports`]; adapters are injected by the composition root.
 
+pub mod archive;
 pub mod bindings;
 pub mod history;
 pub mod media_files;

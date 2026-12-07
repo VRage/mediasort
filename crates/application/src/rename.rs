@@ -734,7 +734,9 @@ impl RenameService {
         }
         let mut target = PathBuf::from(format!("{}.{ext}", rendered.path));
         if !target.has_root() {
-            target = path.parent().map(|p| p.join(&target)).unwrap_or(target);
+            // Files inside an archive are renamed next to the archive.
+            let source = crate::archive::outside(path);
+            target = source.parent().map(|p| p.join(&target)).unwrap_or(target);
         }
         if target == path {
             return PlanOutcome::Skip(SkipReason::AlreadyNamed);

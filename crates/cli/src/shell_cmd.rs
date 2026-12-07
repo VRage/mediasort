@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use mediasort_application::archive::ARCHIVE_EXTENSIONS;
 use mediasort_application::media_files::{AUDIO_EXTENSIONS, VIDEO_EXTENSIONS};
 
 #[derive(Subcommand, Debug)]
@@ -26,6 +27,7 @@ pub const ROOTS: &[&str] = &[
     r"Directory\Background\shell\mediasort",
     r"*\shell\mediasort",
     r"*\shell\mediasort.music",
+    r"*\shell\mediasort.archive",
 ];
 
 /// One registry key with its string values (`""` is the default value).
@@ -41,6 +43,8 @@ enum Target {
     Folder,
     Video,
     Audio,
+    /// RAR, ZIP, 7z: like a folder, it may hold any kind of media.
+    Archive,
 }
 
 fn applies_to(extensions: &[&str]) -> String {
@@ -69,6 +73,7 @@ pub fn menu_keys(cli: &Path, gui: &Path, config: Option<&Path>) -> Vec<RegKey> {
         (ROOTS[1], Target::Folder),
         (ROOTS[2], Target::Video),
         (ROOTS[3], Target::Audio),
+        (ROOTS[4], Target::Archive),
     ];
     let mut keys = Vec::new();
     for (root, menu) in menus {
@@ -81,6 +86,7 @@ pub fn menu_keys(cli: &Path, gui: &Path, config: Option<&Path>) -> Vec<RegKey> {
         match menu {
             Target::Video => values.push(("AppliesTo", applies_to(VIDEO_EXTENSIONS))),
             Target::Audio => values.push(("AppliesTo", applies_to(AUDIO_EXTENSIONS))),
+            Target::Archive => values.push(("AppliesTo", applies_to(ARCHIVE_EXTENSIONS))),
             Target::Folder => {}
         }
         keys.push(RegKey {
@@ -97,7 +103,7 @@ pub fn menu_keys(cli: &Path, gui: &Path, config: Option<&Path>) -> Vec<RegKey> {
         if audio {
             entries.push(("3music", "Sort as music", sort("music", target)));
         }
-        if menu == Target::Folder {
+        if matches!(menu, Target::Folder | Target::Archive) {
             entries.push(("4auto", "Sort automatically", sort("auto", target)));
         }
         entries.push((
@@ -281,6 +287,38 @@ mod tests {
         assert_eq!(
             command(&keys, r"Directory\shell\mediasort\shell\2movie"),
             "Sort as movie"
+        );
+    }
+
+    #[test]
+    fn archive_menu_sorts_like_a_folder() {
+        let keys = keys();
+        let root = keys
+            .iter()
+            .find(|k| k.path == r"*\shell\mediasort.archive")
+            .unwrap();
+        let applies = &root
+            .values
+            .iter()
+            .find(|(n, _)| *n == "AppliesTo")
+            .unwrap()
+            .1;
+        assert_eq!(
+            applies,
+            "System.FileExtension:=.rar OR System.FileExtension:=.zip OR System.FileExtension:=.7z"
+        );
+        assert_eq!(
+            command(&keys, r"*\shell\mediasort.archive\shell\4auto\command"),
+            r#""C:\Tools\mediasort.exe" rename "%1" --as auto --action move --confirm --pause"#
+        );
+        for id in ["1series", "2movie", "3music", "5open"] {
+            let path = format!(r"*\shell\mediasort.archive\shell\{id}");
+            assert!(keys.iter().any(|k| k.path == path), "{id}");
+        }
+        assert!(
+            !keys
+                .iter()
+                .any(|k| k.path == r"*\shell\mediasort.archive\shell\6watch")
         );
     }
 

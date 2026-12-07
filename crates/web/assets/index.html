@@ -183,6 +183,10 @@
           <span class="hint">Optional: IMDb ratings in NFO files. Free key from
             <a href="https://www.omdbapi.com/apikey.aspx" target="_blank" rel="noopener">omdbapi.com</a> (1000 requests a day).</span>
         </label>
+        <label class="inline"><input name="archives.enabled" type="checkbox"> Look into archives (RAR, ZIP, 7z)
+          <span class="hint">Media files inside are planned like other files and unpacked to their new place.</span></label>
+        <label class="inline"><input name="archives.delete" type="checkbox"> Delete archives after moving
+          <span class="hint">Once every media file in it was unpacked (all volumes). Leave off while torrents seed.</span></label>
         <label class="inline"><input name="musicbrainz.enabled" type="checkbox"> Complete music tags from MusicBrainz
           <span class="hint">Missing album, year or track number; files without tags by their "Artist - Title" name.</span></label>
         <label>AcoustID key

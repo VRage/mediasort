@@ -273,6 +273,12 @@ impl HistoryService {
         if !self.fs.exists(to) {
             return UndoStatus::Skipped(format!("{} no longer exists", to.display()));
         }
+        // A file from an archive was unpacked: the archive still has it, like a copy.
+        let action = match (action, crate::archive::archive_of(from)) {
+            (RenameAction::Move, Some(_)) => RenameAction::Copy,
+            _ => action,
+        };
+        let original = crate::archive::outside(from);
         match action {
             RenameAction::Move => {
                 if self.fs.exists(from) {
@@ -288,7 +294,7 @@ impl HistoryService {
                 }
             }
             RenameAction::Copy | RenameAction::HardLink => {
-                if !self.fs.exists(from) {
+                if !self.fs.exists(&original) {
                     return UndoStatus::Skipped(format!(
                         "the original {} is gone, the copy is kept",
                         from.display()
@@ -498,6 +504,27 @@ mod tests {
         assert_eq!(
             fs.files(),
             vec![PathBuf::from("/in/a.mkv"), PathBuf::from("/tv/b.mkv")]
+        );
+    }
+
+    #[test]
+    fn undo_deletes_files_unpacked_from_archives_while_the_archive_exists() {
+        let (fs, h) = setup(&["/in/a.rar", "/tv/a.mkv", "/tv/b.mkv"]);
+        let results = [
+            done("/in/a.rar/a.mkv", "/tv/a.mkv"),
+            done("/in/gone.zip/b.mkv", "/tv/b.mkv"),
+        ];
+        let id = h
+            .record(RenameAction::Move, "rename", &results, vec![])
+            .unwrap()
+            .unwrap();
+        let undone = h.undo(id).unwrap();
+        let status: Vec<_> = undone.iter().map(|r| &r.status).collect();
+        assert!(matches!(status[0], UndoStatus::Skipped(m) if m.contains("copy is kept")));
+        assert_eq!(status[1], &UndoStatus::Removed);
+        assert_eq!(
+            fs.files(),
+            vec![PathBuf::from("/in/a.rar"), PathBuf::from("/tv/b.mkv")]
         );
     }
 
