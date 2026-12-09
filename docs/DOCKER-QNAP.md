@@ -79,6 +79,10 @@ movie = '''/share/Movies/Filme/{ audio.language =~ /de/ ? localize.de.n : n } ({
 
 8. **Start it** and open `http://NAS:8080` (any user name, your password):
 
+   Port 8080 taken on the NAS? Create `docker/.env` with `MEDIASORT_PORT=8095` (any free port) and
+   open `http://NAS:8095` instead. Updates of the sources keep this file.
+
+
    ```sh
    docker compose up -d
    docker compose logs -f

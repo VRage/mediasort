@@ -28,4 +28,6 @@ services:
     # Without the UI use instead: command: ["watch", "/share/Download"]
     command: ["serve", "--listen", "0.0.0.0:8080", "--watch"]
     ports:
-      - "8080:8080"
+      # Port on the NAS: set MEDIASORT_PORT in docker/.env (e.g. MEDIASORT_PORT=8095) when 8080 is
+      # taken; .env is not part of the sources, so updates keep it.
+      - "${MEDIASORT_PORT:-8080}:8080"
