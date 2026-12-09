@@ -240,7 +240,7 @@ async fn require_password(
     let mut response = (StatusCode::UNAUTHORIZED, "password required").into_response();
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Basic realm=\"mediasort\""),
+        HeaderValue::from_static("Basic realm=\"mediasort\", charset=\"UTF-8\""),
     );
     response
 }
@@ -255,7 +255,9 @@ fn basic_password(request: &Request) -> Option<String> {
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
         .ok()?;
-    let text = String::from_utf8(decoded).ok()?;
+    // Browsers that ignore `charset="UTF-8"` send umlauts as Latin-1.
+    let text = String::from_utf8(decoded.clone())
+        .unwrap_or_else(|_| decoded.iter().map(|&b| char::from(b)).collect());
     text.split_once(':').map(|(_, p)| p.to_string())
 }
 
@@ -1041,6 +1043,25 @@ mod tests {
                 .0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn basic_passwords_in_utf8_and_latin1() {
+        let request = |raw: &[u8]| {
+            let value = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(raw)
+            );
+            axum::http::Request::get("/")
+                .header(header::AUTHORIZATION, value)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let utf8 = "user:Grün:ß".as_bytes();
+        assert_eq!(basic_password(&request(utf8)).as_deref(), Some("Grün:ß"));
+        let latin1: &[u8] = &[b'u', b':', b'G', b'r', 0xfc, b'n', 0xdf];
+        assert_eq!(basic_password(&request(latin1)).as_deref(), Some("Grünß"));
+        assert_eq!(basic_password(&request(b":x")).as_deref(), Some("x"));
     }
 
     #[tokio::test]
