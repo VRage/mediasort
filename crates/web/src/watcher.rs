@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use mediasort_application::rename::{ExecResult, RenameAction};
 use mediasort_application::watch::{WatchEvent, WatchService};
-use mediasort_bootstrap::{Overrides, compose};
+use mediasort_bootstrap::{Overrides, Setup, compose};
 use mediasort_infra::SystemClock;
 use mediasort_infra::settings::Settings;
 use serde::Serialize;
@@ -119,9 +119,55 @@ pub struct WatcherStatus {
 struct Running {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
-    status: WatcherStatus,
-    /// Current folders; changes when the settings file changes.
-    folders: Arc<Mutex<Vec<String>>>,
+    /// Folders, action and times; change when the settings file changes.
+    status: Arc<Mutex<WatcherStatus>>,
+}
+
+/// Everything the watcher takes from the settings.
+struct Config {
+    folders: Vec<PathBuf>,
+    action: RenameAction,
+    interval: Duration,
+    settle: Duration,
+    setup: Setup,
+}
+
+impl Config {
+    fn new(settings: &Settings, config: Option<&Path>) -> Result<Self, String> {
+        let action: RenameAction = settings.watch.action.parse()?;
+        let overrides = Overrides {
+            cache_dir: config.map(mediasort_bootstrap::cache_dir),
+            ..Default::default()
+        };
+        Ok(Self {
+            folders: settings.watch.folders.iter().map(PathBuf::from).collect(),
+            action,
+            interval: Duration::from_secs(settings.watch.interval.max(1)),
+            settle: Duration::from_secs(settings.watch.settle),
+            setup: compose(settings, &overrides).map_err(|e| e.to_string())?,
+        })
+    }
+
+    fn status(&self, settings: &Settings) -> WatcherStatus {
+        WatcherStatus {
+            running: true,
+            folders: self
+                .folders
+                .iter()
+                .map(|f| f.display().to_string())
+                .collect(),
+            action: settings.watch.action.clone(),
+            interval: self.interval.as_secs(),
+            settle: self.settle.as_secs(),
+            pending: 0,
+        }
+    }
+}
+
+/// The settings file's text when it differs from `last` (`None`: unchanged or unreadable).
+fn changed_text(config: &Path, last: &Option<String>) -> Option<String> {
+    let text = std::fs::read_to_string(config).ok()?;
+    (last.as_ref() != Some(&text)).then_some(text)
 }
 
 /// Start/stop handle shared by the API handlers.
@@ -141,8 +187,7 @@ impl Watcher {
         match guard.as_ref() {
             Some(r) => WatcherStatus {
                 pending: self.pending.load(Ordering::SeqCst),
-                folders: r.folders.lock().expect("folders lock").clone(),
-                ..r.status.clone()
+                ..r.status.lock().expect("status lock").clone()
             },
             None => WatcherStatus {
                 running: false,
@@ -155,9 +200,9 @@ impl Watcher {
         }
     }
 
-    /// Starts watching `watch.folders` with the current settings. With `config`, the folder
-    /// list is re-read from that settings file before each check, so added folders are
-    /// picked up without a restart (formats and other settings need a restart).
+    /// Starts watching `watch.folders` with the current settings. With `config`, that settings
+    /// file is checked before each check: when it changed, the watcher uses the new settings
+    /// (folders, formats, post-processing, keys …) without a restart.
     pub fn start(
         &self,
         settings: &Settings,
@@ -167,32 +212,19 @@ impl Watcher {
         if guard.as_ref().is_some_and(|r| !r.thread.is_finished()) {
             return Err("the watcher is already running".into());
         }
-        let folders: Vec<PathBuf> = settings.watch.folders.iter().map(PathBuf::from).collect();
-        if folders.is_empty() {
+        if settings.watch.folders.is_empty() {
             return Err("no folders to watch: add them in the settings (Watch folders)".into());
         }
-        let action: RenameAction = settings.watch.action.parse()?;
-        let overrides = Overrides {
-            cache_dir: config.map(mediasort_bootstrap::cache_dir),
-            ..Default::default()
-        };
-        let setup = compose(settings, &overrides).map_err(|e| e.to_string())?;
-        let interval = Duration::from_secs(settings.watch.interval.max(1));
-        let settle = Duration::from_secs(settings.watch.settle);
-        let status = WatcherStatus {
-            running: true,
-            folders: folders.iter().map(|f| f.display().to_string()).collect(),
-            action: settings.watch.action.clone(),
-            interval: interval.as_secs(),
-            settle: settle.as_secs(),
-            pending: 0,
-        };
-
+        let current = Config::new(settings, config)?;
+        let status = current.status(settings);
+        let shared = Arc::new(Mutex::new(status.clone()));
         let stop = Arc::new(AtomicBool::new(false));
         let (log, pending, stop_flag) = (self.log.clone(), self.pending.clone(), stop.clone());
-        let shared_folders = Arc::new(Mutex::new(status.folders.clone()));
-        let thread_folders = shared_folders.clone();
+        let thread_status = shared.clone();
         let config = config.map(Path::to_path_buf);
+        let mut last_text = config
+            .as_deref()
+            .and_then(|c| std::fs::read_to_string(c).ok());
         log.push(
             "info",
             None,
@@ -203,35 +235,78 @@ impl Watcher {
                 status.action
             ),
         );
-        if let Some(note) = setup.note {
+        if let Some(note) = current.setup.note {
             log.push("info", None, None, note);
         }
         let thread = std::thread::spawn(move || {
-            let mut watch =
-                WatchService::new(setup.service, setup.fs, Arc::new(SystemClock), settle);
+            let mut watch = WatchService::new(
+                current.setup.service,
+                current.setup.fs.clone(),
+                Arc::new(SystemClock),
+                current.settle,
+            );
             if let Some(config) = &config {
                 watch = watch.with_history(Arc::new(mediasort_bootstrap::history(config)));
             }
-            watch = watch.with_post(setup.post);
-            let mut folders = folders;
+            watch = watch.with_post(current.setup.post);
+            let (mut formats, mut options) = (current.setup.formats, current.setup.options);
+            let (mut folders, mut action, mut interval) =
+                (current.folders, current.action, current.interval);
             while !stop_flag.load(Ordering::SeqCst) {
-                if let Some(changed) = config.as_deref().and_then(|c| reload_folders(c, &folders)) {
-                    let shown: Vec<String> =
-                        changed.iter().map(|f| f.display().to_string()).collect();
-                    log.push(
-                        "info",
-                        None,
-                        None,
-                        if shown.is_empty() {
-                            "No folders to watch any more".to_string()
-                        } else {
-                            format!("Now watching {}", shown.join(", "))
-                        },
-                    );
-                    *thread_folders.lock().expect("folders lock") = shown;
-                    folders = changed;
+                if let Some((path, text)) = config
+                    .as_deref()
+                    .and_then(|c| changed_text(c, &last_text).map(|t| (c, t)))
+                {
+                    last_text = Some(text);
+                    let reloaded = mediasort_infra::settings::load(path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|s| Config::new(&s, Some(path)).map(|c| (c, s)));
+                    match reloaded {
+                        Ok((new, settings)) => {
+                            if new.folders != folders {
+                                let shown: Vec<String> = new
+                                    .folders
+                                    .iter()
+                                    .map(|f| f.display().to_string())
+                                    .collect();
+                                log.push(
+                                    "info",
+                                    None,
+                                    None,
+                                    if shown.is_empty() {
+                                        "No folders to watch any more".to_string()
+                                    } else {
+                                        format!("Now watching {}", shown.join(", "))
+                                    },
+                                );
+                            }
+                            log.push(
+                                "info",
+                                None,
+                                None,
+                                "Settings changed: the watcher uses them now",
+                            );
+                            *thread_status.lock().expect("status lock") = new.status(&settings);
+                            watch.reconfigure(
+                                new.setup.service,
+                                new.setup.fs,
+                                Some(new.setup.post),
+                                new.settle,
+                            );
+                            (formats, options) = (new.setup.formats, new.setup.options);
+                            (folders, action, interval) = (new.folders, new.action, new.interval);
+                        }
+                        Err(e) => log.push(
+                            "fail",
+                            None,
+                            None,
+                            format!(
+                                "Changed settings not used, the watcher keeps the old ones: {e}"
+                            ),
+                        ),
+                    }
                 }
-                let events = watch.tick(&folders, &setup.formats, &setup.options, action);
+                let events = watch.tick(&folders, &formats, &options, action);
                 for event in &events {
                     log.push_event(event);
                 }
@@ -255,8 +330,7 @@ impl Watcher {
         *guard = Some(Running {
             stop,
             thread,
-            status: status.clone(),
-            folders: shared_folders,
+            status: shared,
         });
         Ok(status)
     }
@@ -271,17 +345,6 @@ impl Watcher {
         self.pending.store(0, Ordering::SeqCst);
         self.status()
     }
-}
-
-/// The folders from the settings file when they differ from `current`.
-/// A file that cannot be read keeps the current folders.
-fn reload_folders(config: &Path, current: &[PathBuf]) -> Option<Vec<PathBuf>> {
-    if !config.exists() {
-        return None;
-    }
-    let settings = mediasort_infra::settings::load(config).ok()?;
-    let folders: Vec<PathBuf> = settings.watch.folders.iter().map(PathBuf::from).collect();
-    (folders != current).then_some(folders)
 }
 
 #[cfg(test)]
@@ -352,8 +415,15 @@ mod tests {
         );
 
         let config = dir.path().join("config.toml");
-        mediasort_infra::settings::set(&config, "watch.folders", &settings.watch.folders[0])
-            .unwrap();
+        for (key, value) in [
+            ("watch.folders", settings.watch.folders[0].clone()),
+            ("watch.settle", "0".into()),
+            ("watch.interval", "1".into()),
+            ("ffprobe.path", settings.ffprobe.path.clone()),
+            ("formats.series", settings.formats.series.clone()),
+        ] {
+            mediasort_infra::settings::set(&config, key, &value).unwrap();
+        }
         let watcher = Watcher::default();
         let status = watcher.start(&settings, Some(&config)).unwrap();
         assert!(status.running);
@@ -398,6 +468,27 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(watcher.status().folders.len(), 2);
+
+        // Other changed settings are used too: here a new post-processing step.
+        let mut post = mediasort_infra::settings::load(&config)
+            .unwrap()
+            .postprocess;
+        post.series = vec!["touch".into()];
+        mediasort_infra::settings::set_postprocess(&config, &post).unwrap();
+        fs::write(second.join("Dark.S01E03.mkv"), b"x").unwrap();
+        while !watcher
+            .log
+            .since(0)
+            .iter()
+            .any(|e| e.message.starts_with("Post-processing series · touch"))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "new step not used: {:?}",
+                watcher.log.since(0)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(
             watcher
                 .log

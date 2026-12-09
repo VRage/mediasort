@@ -385,7 +385,7 @@ Without folder arguments `watch.folders` from the settings is used, so a service
 ```
 
 `config add-folder D:\Incoming` adds one folder (duplicates are ignored). The watcher of `serve` and
-`mediasortw` re-reads `watch.folders` before each check, so added folders are watched without a restart.
+The watcher of `mediasortw` and `serve` checks the settings file before each check: changed settings (folders, formats, post-processing such as `refresh`, keys …) are used from the next check on, without a restart.
 
 Options: the same as `rename` (`-f/-F`, `-m/-M`, `--offline`, `--no-media-info`, `--explain`) plus
 `--action`, `--interval SECONDS`, `--settle SECONDS` and `--once` (check once and exit, no settle wait –

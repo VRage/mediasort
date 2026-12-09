@@ -64,6 +64,22 @@ impl WatchService {
         }
     }
 
+    /// Uses new settings (another rename service, file system, post-processing, settle time)
+    /// from the next check on. Files waiting to settle and files already handled are kept, so
+    /// nothing is renamed twice.
+    pub fn reconfigure(
+        &mut self,
+        rename: RenameService,
+        fs: Arc<dyn FileSystem>,
+        post: Option<PostProcessor>,
+        settle: Duration,
+    ) {
+        self.rename = rename;
+        self.fs = fs;
+        self.post = post;
+        self.settle = settle;
+    }
+
     /// Runs the post-processing steps after each check that renamed files.
     pub fn with_post(mut self, post: PostProcessor) -> Self {
         self.post = Some(post);
@@ -269,6 +285,46 @@ mod tests {
                 ExecResult::Failed { error, .. } => format!("FAIL {error}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn new_settings_apply_to_new_files_only() {
+        let mut s = setup(0);
+        s.fs.set_size("/in/Dark.S01E01.mkv", 10);
+        assert_eq!(
+            tick(&mut s, RenameAction::Test),
+            ["/tv/Dark/Dark S01E01.mkv"]
+        );
+
+        let parser = StubParser::default()
+            .with("Dark.S01E01.mkv", episode_release("Dark", 1, 1))
+            .with("Dark.S01E02.mkv", episode_release("Dark", 1, 2));
+        let rename =
+            RenameService::new(s.fs.clone(), Arc::new(parser), Arc::new(ParsedNameResolver));
+        let post = PostProcessor::new(
+            s.fs.clone(),
+            crate::postprocess::PostConfig {
+                series: vec!["touch".into()],
+                ..Default::default()
+            },
+        );
+        s.watch
+            .reconfigure(rename, s.fs.clone(), Some(post), Duration::from_secs(0));
+        s.clock.advance(1);
+        assert!(
+            tick(&mut s, RenameAction::Test).is_empty(),
+            "handled before"
+        );
+
+        s.fs.set_size("/in/Dark.S01E02.mkv", 10);
+        s.clock.advance(1);
+        assert_eq!(
+            tick(&mut s, RenameAction::Move),
+            ["/tv/Dark/Dark S01E02.mkv"]
+        );
+        let reports = s.watch.take_post_reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].step, "touch", "the new post-processing ran");
     }
 
     #[test]
