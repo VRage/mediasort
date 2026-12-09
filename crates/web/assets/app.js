@@ -77,18 +77,164 @@ const Watch = {
     } catch (e) { /* server restarting – keep the last state */ }
   },
 
+  /** Folder whose options are open. */
+  open: null,
+  last: null,
+
   render(w) {
+    const count = w.folders.filter(f => f.running).length;
     const badge = $("#badge-watch");
-    badge.textContent = w.running ? "Watching" : "Watcher off";
+    badge.textContent = w.running ? `Watching ${count}` : "Watcher off";
     badge.className = `badge ${w.running ? "ok" : ""}`;
     $("#watch-dot").classList.toggle("on", w.running);
-    $("#watch-title").textContent = w.running ? "Watcher running" : "Watcher stopped";
-    $("#watch-detail").textContent = w.running
-      ? `${w.folders.join(", ")} · ${w.action} · every ${w.interval} s, after ${w.settle} s unchanged` +
-        (w.pending ? ` · ${w.pending} file(s) waiting` : "")
-      : "Watches the folders from Settings and renames new files once they are complete.";
-    $("#watch-start").classList.toggle("hidden", w.running);
-    $("#watch-stop").classList.toggle("hidden", !w.running);
+    $("#watch-title").textContent = w.running
+      ? `Watching ${count} of ${w.folders.length} folder(s)` : "Watcher stopped";
+    const pending = w.folders.reduce((n, f) => n + f.pending, 0);
+    $("#watch-detail").textContent = w.folders.length
+      ? (pending ? `${pending} file(s) waiting until they are complete` : "New files are renamed once they are complete.")
+      : "Add a folder: new files in it are renamed once they are complete.";
+    const stopped = w.folders.filter(f => !f.running && f.enabled).length;
+    $("#watch-start-all").classList.toggle("hidden", !stopped);
+    $("#watch-stop-all").classList.toggle("hidden", !count);
+    // Do not redraw while the user edits options.
+    const key = JSON.stringify(w.folders);
+    if (key === this.last) return;
+    if (this.open && $("#watch-folders .watch-options")?.contains(document.activeElement)) {
+      this.renderStates(w);
+      return;
+    }
+    this.last = key;
+    this.renderFolders(w.folders);
+  },
+
+  /** Only dots, summaries and start/stop buttons. */
+  renderStates(w) {
+    for (const f of w.folders) {
+      const li = $$("#watch-folders > li").find(li => li.dataset.folder === f.folder);
+      if (!li) continue;
+      $(".dot", li).classList.toggle("on", f.running);
+      $(".summary", li).textContent = this.summary(f);
+    }
+  },
+
+  summary(f) {
+    const kinds = { auto: "series, movies and music", series: "series", movie: "movies", music: "music" };
+    const actions = { move: "Move", copy: "Copy", hardlink: "Hard link", test: "Test (only log)" };
+    const own = ["series", "movie", "music"].filter(k => f[`${k}_format`]).length;
+    return [
+      f.running ? "watching" : (f.enabled ? "not running" : "stopped"),
+      actions[f.action] || f.action,
+      kinds[f.kind] || f.kind,
+      `every ${f.interval} s, after ${f.settle} s unchanged`,
+      own ? `${own} own format(s)` : null,
+      f.pending ? `${f.pending} file(s) waiting` : null,
+    ].filter(Boolean).join(" · ");
+  },
+
+  renderFolders(folders) {
+    const list = $("#watch-folders");
+    if (!folders.length) {
+      list.replaceChildren(h("li", { class: "empty muted" }, "No folders yet. Add one to watch it."));
+      return;
+    }
+    list.replaceChildren(...folders.map(f => {
+      const li = h("li", { "data-folder": f.folder },
+        h("div", { class: "watch-folder" },
+          h("span", { class: `dot ${f.running ? "on" : ""}` }),
+          h("div", { class: "info" },
+            h("div", { class: "path", title: f.folder }, f.folder),
+            h("div", { class: "summary muted small" }, this.summary(f))),
+          h("div", { class: "actions" },
+            f.enabled
+              ? h("button", { onclick: () => this.update({ ...f, enabled: false }) }, "Stop")
+              : h("button", { class: "primary", onclick: () => this.update({ ...f, enabled: true }) }, "Start"),
+            h("button", { onclick: () => { this.open = this.open === f.folder ? null : f.folder; this.last = null; this.refresh(); } },
+              this.open === f.folder ? "Close" : "Options"),
+            h("button", { class: "danger", title: "Stop watching and remove from the list", onclick: () => this.remove(f.folder) }, "Remove"))));
+      if (this.open === f.folder) li.append(this.optionsForm(f));
+      return li;
+    }));
+  },
+
+  optionsForm(f) {
+    const select = (name, options) => h("select", { name },
+      ...Object.entries(options).map(([v, t]) => h("option", { value: v, selected: f[name] === v }, t)));
+    const format = (kind, label) => h("label", { class: "format", "data-kind": kind }, `${label} format`,
+      h("textarea", { name: `${kind}_format`, rows: 2, spellcheck: "false",
+        placeholder: "empty = the format from the Formats tab" }, f[`${kind}_format`] || ""));
+    const form = h("form", { class: "watch-options" },
+      h("div", { class: "grid2" },
+        h("label", {}, "Action", select("action",
+          { move: "Move", copy: "Copy", hardlink: "Hard link", test: "Test (only log)" })),
+        h("label", {}, "Treat as", select("kind",
+          { auto: "Automatic", series: "Series", movie: "Movie", music: "Music" }))),
+      h("div", { class: "grid2" },
+        h("label", {}, "Check every (s)", h("input", { name: "interval", type: "number", min: 1, value: f.interval })),
+        h("label", {}, "Wait unchanged (s)", h("input", { name: "settle", type: "number", min: 0, value: f.settle }))),
+      format("series", "Series"),
+      format("movie", "Movie"),
+      format("music", "Music"),
+      h("p", { class: "muted small" }, "Formats use the same bindings as the Formats tab. Changes apply from the next check on."),
+      h("div", { class: "row end" },
+        h("button", { type: "button", onclick: () => { this.open = null; this.last = null; this.refresh(); } }, "Cancel"),
+        h("button", { type: "submit", class: "primary" }, "Save")));
+    const showFormats = () => {
+      const kind = form.elements.kind.value;
+      $$(".format", form).forEach(l => l.classList.toggle("hidden", kind !== "auto" && l.dataset.kind !== kind));
+    };
+    form.elements.kind.addEventListener("change", showFormats);
+    showFormats();
+    form.addEventListener("submit", async e => {
+      e.preventDefault();
+      const changed = {
+        ...f,
+        action: form.elements.action.value,
+        kind: form.elements.kind.value,
+        interval: Number(form.elements.interval.value) || 1,
+        settle: Number(form.elements.settle.value) || 0,
+        series_format: form.elements.series_format.value.trim(),
+        movie_format: form.elements.movie_format.value.trim(),
+        music_format: form.elements.music_format.value.trim(),
+      };
+      if (await this.update(changed)) {
+        this.open = null;
+        this.last = null;
+        this.refresh();
+        notify("Options saved.", "ok");
+      }
+    });
+    return form;
+  },
+
+  async update(folder) {
+    const { running, pending, ...options } = folder;
+    try {
+      this.render(await api("PUT", "/api/watch/folders", options));
+      this.pollLog();
+      return true;
+    } catch (e) { notify(e.message); return false; }
+  },
+
+  async add() {
+    const path = await Browser.open("");
+    if (!path) return;
+    try {
+      const r = await api("POST", "/api/watch/folders", { path });
+      if (!r.added) notify(`${path} is already watched.`, "ok");
+      this.last = null;
+      this.render(r.watcher);
+      this.pollLog();
+    } catch (e) { notify(e.message); }
+  },
+
+  async remove(folder) {
+    if (!confirm(`Stop watching ${folder} and remove it from the list? Files in it are not touched.`)) return;
+    try {
+      if (this.open === folder) this.open = null;
+      this.last = null;
+      this.render(await api("POST", "/api/watch/folders/remove", { path: folder }));
+      this.pollLog();
+    } catch (e) { notify(e.message); }
   },
 
   async pollLog() {
@@ -122,14 +268,15 @@ const Watch = {
   },
 
   async stop() {
-    $("#watch-stop").disabled = true;
+    $("#watch-stop-all").disabled = true;
     try { this.render(await api("POST", "/api/watch/stop")); this.pollLog(); }
     catch (e) { notify(e.message); }
-    finally { $("#watch-stop").disabled = false; }
+    finally { $("#watch-stop-all").disabled = false; }
   },
 };
-$("#watch-start").addEventListener("click", () => Watch.start());
-$("#watch-stop").addEventListener("click", () => Watch.stop());
+$("#watch-start-all").addEventListener("click", () => Watch.start());
+$("#watch-stop-all").addEventListener("click", () => Watch.stop());
+$("#watch-add").addEventListener("click", () => Watch.add());
 $("#log-hide-skips").addEventListener("change", () => Watch.renderLog());
 
 // ---------- folder browser ----------
@@ -949,10 +1096,6 @@ const Settings = {
       f["rename.conflict"].value = s.conflict;
       f["anime.source"].value = s.anime_source;
       f["anime.title"].value = s.anime_title;
-      f["watch.folders"].value = s.watch_folders.join("\n");
-      f["watch.action"].value = s.watch_action;
-      f["watch.interval"].value = s.watch_interval;
-      f["watch.settle"].value = s.watch_settle;
       f["web.listen"].value = s.listen;
       f["web.password"].value = "";
       f["web.password"].placeholder = s.has_password ? "set – leave empty to keep" : "none";
@@ -974,7 +1117,6 @@ const Settings = {
     event.preventDefault();
     const f = $("#settings-form");
     const s = this.current;
-    const folders = f["watch.folders"].value.split("\n").map(x => x.trim()).filter(Boolean).join(",");
     const wanted = {
       "general.language": [f["general.language"].value.trim(), s.language],
       "general.localize": [f["general.localize"].value.trim(), s.localize.join(", ")],
@@ -985,10 +1127,6 @@ const Settings = {
       "rename.conflict": [f["rename.conflict"].value, s.conflict],
       "anime.source": [f["anime.source"].value, s.anime_source],
       "anime.title": [f["anime.title"].value, s.anime_title],
-      "watch.folders": [folders, s.watch_folders.join(",")],
-      "watch.action": [f["watch.action"].value, s.watch_action],
-      "watch.interval": [f["watch.interval"].value, String(s.watch_interval)],
-      "watch.settle": [f["watch.settle"].value, String(s.watch_settle)],
       "web.listen": [f["web.listen"].value.trim(), s.listen],
       "refresh.jellyfin_url": [f["refresh.jellyfin_url"].value.trim(), s.jellyfin_url],
       "refresh.plex_url": [f["refresh.plex_url"].value.trim(), s.plex_url],
@@ -1009,8 +1147,7 @@ const Settings = {
       Formats.saved = null;
       await this.load();
       Watch.refresh();
-      const running = $("#badge-watch").classList.contains("ok");
-      notify("Settings saved." + (running ? " Restart the watcher to apply them." : ""), "ok");
+      notify("Settings saved." + ($("#badge-watch").classList.contains("ok") ? " The watcher uses them from its next check on." : ""), "ok");
     } catch (e) { notify(e.message); }
   },
 };

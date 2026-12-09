@@ -88,9 +88,10 @@ movie = '''/share/Movies/Filme/{ audio.language =~ /de/ ? localize.de.n : n } ({
    docker compose logs -f
    ```
 
-   Under Settings → Watcher, enter `/share/Download` as the folder and save. Then click Start on the
-   Watcher tab (after a restart of the container it starts by itself). Formats, the TMDb key and
-   all other settings can be changed in the UI too.
+   On the Watcher tab, click *Add folder…* and pick `/share/Download`; it is watched right away
+   (after a restart of the container too). *Options* sets action, timing, *Treat as* and own formats
+   for that folder; add more folders the same way. Formats, the TMDb key and all other settings can
+   be changed in the UI too.
 
 Without the UI: `command: ["watch", "/share/Download"]` in the compose file (no `ports:` needed).
 Plain `watch` refuses to start without a settings file, so it never renames with the built-in defaults.

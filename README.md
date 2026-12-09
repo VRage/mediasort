@@ -34,7 +34,11 @@ The binary is `target/release/mediasort` (`mediasort.exe` on Windows).
 
 Then open <http://127.0.0.1:8080>. Tabs:
 
-- **Watcher**: start/stop the folder watcher, live activity log
+- **Watcher**: the watched folders. *Add folder…* picks one in a folder dialog; every folder has
+  its own options (*Options*): action (move, copy, hard link, test), check interval, how long a
+  file must stay unchanged, *Treat as* (automatic, series, movie, music, like in the Rename tab) and
+  own series/movie/music formats (empty = the Formats tab). Each folder can be started, stopped and
+  removed on its own; below is the live activity log
 - **Rename**: one or more folders/files (type, browse or drop them), choose automatic / series /
   movie, preview the new names, then move/copy/hard-link. The preview is grouped by source folder
   (collapsible, target folder in the group header, path parts colored by depth). Other files in the
@@ -46,9 +50,9 @@ Then open <http://127.0.0.1:8080>. Tabs:
 - **Formats**: edit the series, movie and music format with syntax check and live preview on sample
   files (German/English audio, part, subtitle), click bindings to insert them. Each format has a
   collapsible *Post-processing* list (see below): tick built-in steps, add, edit or delete own scripts
-- **Settings**: language, translations, TMDb key, ffprobe, watcher folders/timing, UI password
+- **Settings**: language, translations, TMDb key, ffprobe, post-processing, UI password
 
-`serve --watch` also starts the watcher right away. By default the UI only listens on this
+`serve --watch` also starts the watched folders that are not stopped. By default the UI only listens on this
 machine; `--listen 0.0.0.0:8080` opens it to the network – set a password first
 (`config set web.password <PASSWORD>` or in the Settings tab).
 
@@ -60,7 +64,8 @@ machine; `--listen 0.0.0.0:8080` opens it to the network – set a password firs
 `mediasortw.exe` (built next to `mediasort.exe`) runs the web UI and the watcher in the background
 with an icon in the notification area: blue while the watcher runs, grey when it is off. Tray menu:
 *Open mediasort*, *Start/Stop watcher*, *Quit*; a click on the icon opens the window. Closing the
-window keeps mediasort running in the tray. The watcher starts by itself when `watch.folders` is set.
+window keeps mediasort running in the tray. The watched folders start by themselves (except
+stopped ones); *Stop watcher* in the tray pauses all of them until *Start watcher*.
 
 - **Autostart:** put a shortcut to `mediasortw.exe` into `shell:startup` (instead of `mediasort serve`).
 - **Drag & drop:** drop folders or video files onto the window; they are added to the Rename tab.
@@ -80,7 +85,7 @@ window keeps mediasort running in the tray. The watcher starts by itself when `w
   |---|---|
   | Sort as series / movie / music / automatically | Console window: shows the plan, asks `Move N file(s)? [y/N]`, moves on `y` (`rename --as … --action move --confirm --pause`). Video files offer series/movie, audio files music |
   | Open in mediasort | Window with the folder on the Rename tab and the preview loaded |
-  | Add to watcher | Adds the folder to `watch.folders` and starts the watcher; a running watcher picks up new folders at its next check |
+  | Add to watcher | Adds the folder to the Watcher tab with the default options and starts watching it |
 
   `mediasort shell install --dry-run` prints the registry entries, `mediasort shell uninstall` removes
   them. Run `shell install` again after moving the exe files. A custom `--config FILE` is passed on to
@@ -130,10 +135,6 @@ Settings live in a TOML file: `%APPDATA%\mediasort\config.toml` on Windows,
 | `tmdb.api_key` | empty | TMDb v3 API key or v4 read access token |
 | `rename.conflict` | `skip` | when the target exists: `skip`, `better` or `replace` (see *Existing files*) |
 | `ffprobe.path` | `ffprobe` | ffprobe executable |
-| `watch.folders` | `[]` | folders for `watch` without arguments |
-| `watch.action` | `move` | what `watch` does: `move`, `copy`, `hardlink` or `test` |
-| `watch.interval` | `30` | seconds between two checks |
-| `watch.settle` | `60` | seconds a file must stay unchanged (download finished) before it is renamed |
 
 **TMDb key:** create a free account on themoviedb.org, then *Settings → API* and request a key.
 Put it into the file with an editor (or `config set tmdb.api_key <KEY>` – note that this ends up in
@@ -377,18 +378,30 @@ its subtitles and vice versa. Each file is handled once (unless it is replaced).
 instead of file system events because it works the same on local disks, SMB/NFS shares (QNAP)
 and Docker volumes.
 
-Without folder arguments `watch.folders` from the settings is used, so a service only needs
-`mediasort watch`. Set it up with:
+Without folder arguments the folders of the Watcher tab are used (stopped ones are left out),
+each with its own options, so a service only needs `mediasort watch`. They are stored as
+`[[watchers]]` in the settings file:
 
-```powershell
-.\target\release\mediasort.exe config set watch.folders "D:\Downloads,E:\Torrents"
+```toml
+[[watchers]]
+folder = 'D:\Downloads'
+enabled = true          # false = stopped
+action = "move"         # move, copy, hardlink or test
+interval = 30           # seconds between two checks
+settle = 60             # seconds a file must stay unchanged (download finished)
+kind = "auto"           # auto, series, movie or music
+series_format = ""      # empty = formats.series (same for movie_format, music_format)
 ```
 
-`config add-folder D:\Incoming` adds one folder (duplicates are ignored). The watcher of `serve` and
-The watcher of `mediasortw` and `serve` checks the settings file before each check: changed settings (folders, formats, post-processing such as `refresh`, keys …) are used from the next check on, without a restart.
+`config add-folder D:\Incoming` adds one folder with these defaults (duplicates are ignored). An
+old `[watch]` table (`folders`, `action`, `interval`, `settle`) is still read and turned into
+`[[watchers]]` the first time a folder is changed.
+The watched folders of `mediasortw` and `serve` check the settings file before each check: changed
+settings (their options, formats, post-processing such as `refresh`, keys …) are used from the next
+check on, without a restart.
 
 Options: the same as `rename` (`-f/-F`, `-m/-M`, `--offline`, `--no-media-info`, `--explain`) plus
-`--action`, `--interval SECONDS`, `--settle SECONDS` and `--once` (check once and exit, no settle wait –
+`--action`, `--interval SECONDS`, `--settle SECONDS` (these override the options of every folder) and `--once` (check once and exit, no settle wait –
 for scheduled tasks when no downloads are running).
 
 Ctrl+C (or `docker stop`) lets the watcher finish the current file before it exits. Without a

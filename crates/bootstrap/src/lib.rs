@@ -16,7 +16,7 @@ use mediasort_application::rename::{Formats, RenameService};
 use mediasort_application::resolver::ParsedNameResolver;
 use mediasort_application::resolver::{AnimeFirst, Fallback};
 use mediasort_format::{Format, ParseError, RenderOptions};
-use mediasort_infra::settings::{Refresh, Settings};
+use mediasort_infra::settings::{Refresh, Settings, WatchFolder};
 use mediasort_infra::{
     ChromaprintFingerprinter, FfprobeInspector, JsonlHistoryStore, LocalArchiveReader,
     LocalFileSystem, LoftyTagReader, ReleaseNameParser, ShellScriptRunner, SystemClock,
@@ -81,6 +81,19 @@ pub struct Overrides {
     pub cache_dir: Option<PathBuf>,
     /// Conflict handling instead of `rename.conflict` from the settings.
     pub conflict: Option<String>,
+}
+
+impl Overrides {
+    /// These overrides for one watched folder: its kind, and its formats where these
+    /// overrides have none (empty formats of the folder = from the settings).
+    pub fn for_watch_folder(mut self, folder: &WatchFolder) -> Result<Self, String> {
+        self.kind = folder.kind.parse()?;
+        let pick = |f: &String| (!f.trim().is_empty()).then(|| f.clone());
+        self.series_format = self.series_format.or_else(|| pick(&folder.series_format));
+        self.movie_format = self.movie_format.or_else(|| pick(&folder.movie_format));
+        self.music_format = self.music_format.or_else(|| pick(&folder.music_format));
+        Ok(self)
+    }
 }
 
 /// A format that does not parse; `kind` is "series", "movie" or "music".
@@ -382,6 +395,31 @@ mod tests {
 
     use super::*;
     use std::fs;
+
+    #[test]
+    fn watch_folder_sets_kind_and_missing_formats() {
+        let folder = WatchFolder {
+            kind: "series".into(),
+            series_format: "{n}".into(),
+            movie_format: "{n} ({y})".into(),
+            ..WatchFolder::new("D:/in")
+        };
+        let o = Overrides {
+            movie_format: Some("given".into()),
+            ..Default::default()
+        }
+        .for_watch_folder(&folder)
+        .unwrap();
+        assert_eq!(o.kind, Kind::Series);
+        assert_eq!(o.series_format.as_deref(), Some("{n}"));
+        assert_eq!(o.movie_format.as_deref(), Some("given"));
+        assert_eq!(o.music_format, None);
+        let bad = WatchFolder {
+            kind: "anime".into(),
+            ..WatchFolder::new("D:/in")
+        };
+        assert!(Overrides::default().for_watch_folder(&bad).is_err());
+    }
 
     #[test]
     fn composes_from_settings_and_overrides() {

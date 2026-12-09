@@ -306,3 +306,15 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
   align-items: center; justify-content: center; font-weight: 600; font-size: 1.1em; pointer-events: none;
 }
 .dropzone.dragging .drop-overlay { display: flex; }
+
+/* watched folders */
+.watch-folders { list-style: none; margin: 0; padding: 0; }
+.watch-folders > li { border-top: 1px solid var(--border); padding: 10px 0; }
+.watch-folders > li.empty { border-top: 0; padding: 6px 0; }
+.watch-folder { display: flex; align-items: center; gap: 12px; }
+.watch-folder .path { font-weight: 600; word-break: break-all; }
+.watch-folder .info { min-width: 0; flex: 1; }
+.watch-options { margin: 10px 0 2px 24px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+.watch-options label { display: block; margin: 6px 0; }
+.watch-options textarea { width: 100%; font-family: var(--mono, monospace); }
+button.danger { color: var(--fail); }

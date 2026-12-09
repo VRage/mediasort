@@ -21,7 +21,7 @@ use mediasort_application::samples::{SampleOptions, sample_episode, sample_movie
 use mediasort_bootstrap::{Kind, Overrides, compose, online};
 use mediasort_domain::Language;
 use mediasort_format::{ParseError, RenderOptions, Rendered};
-use mediasort_infra::settings::{self, PostProcess, Script, Settings};
+use mediasort_infra::settings::{self, PostProcess, Script, Settings, WatchFolder};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -79,7 +79,7 @@ pub async fn status(State(state): State<Arc<AppState>>) -> ApiResult<StatusView>
         config_path: state.config_path.display().to_string(),
         config_exists: state.config_path.exists(),
         online: online(&settings, &Overrides::default()),
-        watcher: state.watcher.status(),
+        watcher: state.watcher.status(&settings),
     }))
 }
 
@@ -108,10 +108,6 @@ pub struct SettingsView {
     anime_source: String,
     anime_title: String,
     ffprobe: String,
-    watch_folders: Vec<String>,
-    watch_action: String,
-    watch_interval: u64,
-    watch_settle: u64,
     listen: String,
     has_password: bool,
     jellyfin_url: String,
@@ -146,10 +142,6 @@ fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
         anime_source: s.anime.source.clone(),
         anime_title: s.anime.title.clone(),
         ffprobe: s.ffprobe.path.clone(),
-        watch_folders: s.watch.folders.clone(),
-        watch_action: s.watch.action.clone(),
-        watch_interval: s.watch.interval,
-        watch_settle: s.watch.settle,
         listen: s.web.listen.clone(),
         has_password: !s.web.password.is_empty(),
         jellyfin_url: s.refresh.jellyfin_url.clone(),
@@ -168,7 +160,7 @@ pub async fn get_settings(State(state): State<Arc<AppState>>) -> ApiResult<Setti
     Ok(Json(settings_view(&state, &s)))
 }
 
-/// Changes settings: `{ "tmdb.api_key": "...", "watch.folders": "D:\\a,E:\\b", ... }`.
+/// Changes settings: `{ "tmdb.api_key": "...", "web.listen": "0.0.0.0:8080", ... }`.
 pub async fn put_settings(
     State(state): State<Arc<AppState>>,
     Json(changes): Json<HashMap<String, String>>,
@@ -1105,22 +1097,35 @@ pub async fn put_postprocess(
 
 // ---- watcher ----
 
-pub async fn watch_status(State(state): State<Arc<AppState>>) -> Json<WatcherStatus> {
-    Json(state.watcher.status())
+fn watch_view(state: &AppState) -> ApiResult<WatcherStatus> {
+    Ok(Json(state.watcher.status(&load_settings(state)?)))
 }
 
+pub async fn watch_status(State(state): State<Arc<AppState>>) -> ApiResult<WatcherStatus> {
+    watch_view(&state)
+}
+
+/// Starts every enabled folder.
 pub async fn watch_start(State(state): State<Arc<AppState>>) -> ApiResult<WatcherStatus> {
-    let settings = load_settings(&state)?;
-    state
-        .watcher
-        .start(&settings, Some(&state.config_path))
-        .map(Json)
-        .map_err(ApiError::bad_request)
+    let s = state.clone();
+    blocking(move || {
+        let settings = load_settings(&s)?;
+        s.watcher
+            .start_all(&settings, Some(&s.config_path))
+            .map_err(ApiError::bad_request)?;
+        watch_view(&s)
+    })
+    .await?
 }
 
+/// Stops every folder until the next start (the settings are not changed).
 pub async fn watch_stop(State(state): State<Arc<AppState>>) -> ApiResult<WatcherStatus> {
     let s = state.clone();
-    Ok(Json(blocking(move || s.watcher.stop()).await?))
+    blocking(move || {
+        s.watcher.stop_all();
+        watch_view(&s)
+    })
+    .await?
 }
 
 #[derive(Deserialize)]
@@ -1128,15 +1133,75 @@ pub struct FolderRequest {
     path: String,
 }
 
-/// Adds a folder to `watch.folders`; a running watcher picks it up at its next check.
+/// Starts or stops `folder` as the settings say now.
+fn apply_folder(state: &AppState, folder: &str) -> Result<(), ApiError> {
+    let settings = load_settings(state)?;
+    state
+        .watcher
+        .apply(&settings, folder, Some(&state.config_path))
+        .map_err(ApiError::bad_request)
+}
+
+/// Adds a watched folder with the default options and starts watching it.
 pub async fn watch_add_folder(
     State(state): State<Arc<AppState>>,
     Json(req): Json<FolderRequest>,
 ) -> ApiResult<serde_json::Value> {
-    let added = settings::add_watch_folder(&state.config_path, &req.path)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let folders = load_settings(&state)?.watch.folders;
-    Ok(Json(json!({ "added": added, "folders": folders })))
+    let s = state.clone();
+    blocking(move || {
+        let added = settings::add_watch_folder(&s.config_path, &req.path)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        apply_folder(&s, &req.path)?;
+        let status = watch_view(&s)?.0;
+        Ok(Json(json!({ "added": added, "watcher": status })))
+    })
+    .await?
+}
+
+/// Changes the options of a watched folder (`enabled: false` stops it).
+pub async fn watch_update_folder(
+    State(state): State<Arc<AppState>>,
+    Json(folder): Json<WatchFolder>,
+) -> ApiResult<WatcherStatus> {
+    for (kind, format) in [
+        ("series", &folder.series_format),
+        ("movie", &folder.movie_format),
+        ("music", &folder.music_format),
+    ] {
+        if !format.trim().is_empty() {
+            check_format(format)
+                .map_err(|e| ApiError::bad_request(format!("{kind} format: {e}")))?;
+        }
+    }
+    let s = state.clone();
+    blocking(move || {
+        settings::update_watch_folder(&s.config_path, &folder)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        apply_folder(&s, &folder.folder)?;
+        watch_view(&s)
+    })
+    .await?
+}
+
+/// Stops watching a folder and removes it from the list.
+pub async fn watch_remove_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<FolderRequest>,
+) -> ApiResult<WatcherStatus> {
+    let s = state.clone();
+    blocking(move || {
+        s.watcher.stop_folder(&req.path);
+        if !settings::remove_watch_folder(&s.config_path, &req.path)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+        {
+            return Err(ApiError::bad_request(format!(
+                "{} is not watched",
+                req.path
+            )));
+        }
+        watch_view(&s)
+    })
+    .await?
 }
 
 /// Shows paths in the desktop window (Explorer "Open in mediasort").

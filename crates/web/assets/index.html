@@ -31,18 +31,22 @@
 
     <!-- Watcher -->
     <section id="tab-watch" class="tab active">
-      <div class="card status-card">
-        <div class="status-main">
-          <span id="watch-dot" class="dot"></span>
-          <div>
-            <h2 id="watch-title">Watcher stopped</h2>
-            <p id="watch-detail" class="muted">Watches folders and renames new files once they are complete.</p>
+      <div class="card">
+        <div class="card-head">
+          <div class="status-main">
+            <span id="watch-dot" class="dot"></span>
+            <div>
+              <h2 id="watch-title">Watcher stopped</h2>
+              <p id="watch-detail" class="muted small">Watches folders and renames new files once they are complete.</p>
+            </div>
+          </div>
+          <div class="actions">
+            <button id="watch-start-all" class="hidden">Start all</button>
+            <button id="watch-stop-all" class="hidden">Stop all</button>
+            <button id="watch-add" class="primary">Add folder…</button>
           </div>
         </div>
-        <div class="actions">
-          <button id="watch-start" class="primary">Start</button>
-          <button id="watch-stop" class="hidden">Stop</button>
-        </div>
+        <ul id="watch-folders" class="watch-folders"><li class="empty muted">No folders yet. Add one to watch it.</li></ul>
       </div>
       <div class="card">
         <div class="card-head">
@@ -233,23 +237,6 @@
           <input name="chmod.mode" type="text" class="narrow" placeholder="664">
           <span class="hint">Octal, e.g. 664 (owner and group may write) or 644. No effect on Windows.</span>
         </label>
-
-        <h3>Watcher</h3>
-        <label>Folders (one per line)
-          <textarea name="watch.folders" rows="3" spellcheck="false" placeholder="D:\Downloads"></textarea>
-        </label>
-        <div class="grid3">
-          <label>Action
-            <select name="watch.action">
-              <option value="move">Move</option>
-              <option value="copy">Copy</option>
-              <option value="hardlink">Hard link</option>
-              <option value="test">Test (only log)</option>
-            </select>
-          </label>
-          <label>Check every (s) <input name="watch.interval" type="number" min="1"></label>
-          <label>Wait unchanged (s) <input name="watch.settle" type="number" min="0"></label>
-        </div>
 
         <h3>Web UI</h3>
         <label>Address

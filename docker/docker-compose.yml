@@ -23,8 +23,8 @@ services:
     volumes:
       - ./config:/config
       - /share:/share
-    # Web UI on port 8080 with the watcher started right away (folders: watch.folders in the
-    # settings, editable in the UI). SET A PASSWORD: mediasort config set web.password <PASSWORD>
+    # Web UI on port 8080 with the watched folders started right away (Watcher tab of the UI).
+    # SET A PASSWORD: mediasort config set web.password <PASSWORD>
     # Without the UI use instead: command: ["watch", "/share/Download"]
     command: ["serve", "--listen", "0.0.0.0:8080", "--watch"]
     ports:

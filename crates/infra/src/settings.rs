@@ -29,7 +29,11 @@ pub struct Settings {
     pub omdb: Omdb,
     pub anime: Anime,
     pub ffprobe: Ffprobe,
+    /// Old single watcher (`[watch]`); read only to move its folders to `watchers`.
+    #[serde(skip_serializing)]
     pub watch: Watch,
+    /// Watched folders, each with its own options (`[[watchers]]`).
+    pub watchers: Vec<WatchFolder>,
     pub web: Web,
     pub postprocess: PostProcess,
     pub refresh: Refresh,
@@ -277,7 +281,8 @@ impl Default for Web {
     }
 }
 
-/// `mediasort watch` without arguments.
+/// The old `[watch]` table: one set of options for all folders. Files that still have it
+/// are moved to `[[watchers]]` the next time a watcher is changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Watch {
@@ -297,6 +302,97 @@ impl Default for Watch {
             interval: 30,
             settle: 60,
         }
+    }
+}
+
+/// One watched folder with its own options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchFolder {
+    pub folder: String,
+    /// `false`: stopped (kept in the list).
+    pub enabled: bool,
+    /// move, copy, hardlink or test
+    pub action: String,
+    /// Seconds between two checks.
+    pub interval: u64,
+    /// Seconds a file must stay unchanged before it is renamed.
+    pub settle: u64,
+    /// auto, series, movie or music (like "Treat as" in the Rename tab).
+    pub kind: String,
+    /// Formats for this folder; empty = the format from the Formats tab.
+    pub series_format: String,
+    pub movie_format: String,
+    pub music_format: String,
+}
+
+impl Default for WatchFolder {
+    fn default() -> Self {
+        Self {
+            folder: String::new(),
+            enabled: true,
+            action: "move".into(),
+            interval: 30,
+            settle: 60,
+            kind: "auto".into(),
+            series_format: String::new(),
+            movie_format: String::new(),
+            music_format: String::new(),
+        }
+    }
+}
+
+pub const WATCH_KINDS: &[&str] = &["auto", "series", "movie", "music"];
+
+impl WatchFolder {
+    pub fn new(folder: &str) -> Self {
+        Self {
+            folder: folder.trim().to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// Lower-cases action and kind; errors on an empty folder, an unknown action or kind.
+    pub fn normalized(mut self) -> Result<Self, SettingsError> {
+        self.folder = self.folder.trim().to_string();
+        if self.folder.is_empty() {
+            return Err(SettingsError("empty folder".into()));
+        }
+        self.action = self.action.trim().to_ascii_lowercase();
+        self.action
+            .parse::<mediasort_application::rename::RenameAction>()
+            .map_err(SettingsError)?;
+        self.kind = self.kind.trim().to_ascii_lowercase();
+        if self.kind.is_empty() {
+            self.kind = "auto".into();
+        }
+        if !WATCH_KINDS.contains(&self.kind.as_str()) {
+            return Err(SettingsError(format!(
+                "unknown kind '{}' (expected auto, series, movie or music)",
+                self.kind
+            )));
+        }
+        self.interval = self.interval.max(1);
+        Ok(self)
+    }
+}
+
+impl Settings {
+    /// The watched folders, including those of an old `[watch]` table.
+    pub fn watch_folders(&self) -> Vec<WatchFolder> {
+        let mut list = self.watchers.clone();
+        for folder in &self.watch.folders {
+            if !list.iter().any(|w| same_folder(&w.folder, folder)) {
+                list.push(WatchFolder {
+                    folder: folder.clone(),
+                    action: self.watch.action.clone(),
+                    interval: self.watch.interval,
+                    settle: self.watch.settle,
+                    ..WatchFolder::default()
+                });
+            }
+        }
+        list
     }
 }
 
@@ -462,16 +558,6 @@ title = "romaji"
 # ffprobe executable (part of FFmpeg) used to read media info
 path = "ffprobe"
 
-[watch]
-# Folders checked by `mediasort watch` (without arguments), e.g. ['D:\Downloads']
-folders = []
-# move, copy, hardlink or test
-action = "move"
-# Seconds between two checks
-interval = 30
-# Seconds a file must stay unchanged (download finished) before it is renamed
-settle = 60
-
 [web]
 # Address of the web UI; "0.0.0.0:8080" makes it reachable from the network (set a password then)
 listen = "127.0.0.1:8080"
@@ -510,6 +596,16 @@ kodi_password = ""
 [chmod]
 # Permissions the "chmod" step sets on new files (Linux, NAS, Docker; octal)
 mode = "664"
+
+# Watched folders (Watcher tab of the web UI), each with its own options:
+# [[watchers]]
+# folder = 'D:\Downloads'
+# enabled = true          # false = stopped
+# action = "move"         # move, copy, hardlink or test
+# interval = 30           # seconds between two checks
+# settle = 60             # seconds a file must stay unchanged (download finished)
+# kind = "auto"           # auto, series, movie or music
+# series_format = ""      # empty = formats.series (same for movie_format, music_format)
 "#;
 
 /// Resolves the config file location from environment variables.
@@ -586,10 +682,6 @@ pub const KEYS: &[&str] = &[
     "anime.source",
     "anime.title",
     "ffprobe.path",
-    "watch.folders",
-    "watch.action",
-    "watch.interval",
-    "watch.settle",
     "web.listen",
     "web.password",
     "refresh.jellyfin_url",
@@ -641,36 +733,6 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
                 array.push(l.iso2());
             }
             value(array)
-        }
-        "watch.folders" => {
-            let mut array = Array::new();
-            for folder in new_value
-                .split(',')
-                .map(str::trim)
-                .filter(|f| !f.is_empty())
-            {
-                array.push(folder);
-            }
-            value(array)
-        }
-        "watch.action" => {
-            new_value
-                .parse::<mediasort_application::rename::RenameAction>()
-                .map_err(SettingsError)?;
-            value(new_value.trim().to_ascii_lowercase())
-        }
-        "watch.interval" | "watch.settle" => {
-            let seconds: i64 = new_value
-                .trim()
-                .parse()
-                .ok()
-                .filter(|s| *s >= 0)
-                .ok_or_else(|| {
-                    SettingsError(format!(
-                        "{key} must be a number of seconds, got '{new_value}'"
-                    ))
-                })?;
-            value(seconds)
         }
         "anime.source" | "anime.title" | "rename.conflict" => {
             let allowed: &[&str] = if key == "rename.conflict" {
@@ -781,24 +843,87 @@ pub fn same_folder(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-/// Adds a folder to `watch.folders` unless it is already there.
-/// Returns `false` when it was already watched.
-pub fn add_watch_folder(path: &Path, folder: &str) -> Result<bool, SettingsError> {
-    let folder = folder.trim();
-    if folder.is_empty() {
-        return Err(SettingsError("empty folder".into()));
+/// Writes the watched folders as `[[watchers]]` and drops an old `[watch]` table.
+fn write_watchers(path: &Path, watchers: &[WatchFolder]) -> Result<(), SettingsError> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TEMPLATE.to_string(),
+        Err(e) => {
+            return Err(SettingsError(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e| SettingsError(format!("invalid settings in {}: {e}", path.display())))?;
+    doc.remove("watch");
+    let mut tables = ArrayOfTables::new();
+    for w in watchers {
+        let mut t = Table::new();
+        t["folder"] = value(w.folder.as_str());
+        t["enabled"] = value(w.enabled);
+        t["action"] = value(w.action.as_str());
+        t["interval"] = value(w.interval as i64);
+        t["settle"] = value(w.settle as i64);
+        t["kind"] = value(w.kind.as_str());
+        for (key, format) in [
+            ("series_format", &w.series_format),
+            ("movie_format", &w.movie_format),
+            ("music_format", &w.music_format),
+        ] {
+            if !format.trim().is_empty() {
+                t[key] = value(format.as_str());
+            }
+        }
+        tables.push(t);
     }
-    let mut folders = load(path)?.watch.folders;
-    if folders.iter().any(|f| same_folder(f, folder)) {
+    if tables.is_empty() {
+        doc.remove("watchers");
+    } else {
+        doc["watchers"] = Item::ArrayOfTables(tables);
+    }
+    write(path, &doc.to_string())
+}
+
+/// Adds a watched folder with the default options unless it is already watched.
+/// Returns `false` when it was already there.
+pub fn add_watch_folder(path: &Path, folder: &str) -> Result<bool, SettingsError> {
+    let new = WatchFolder::new(folder).normalized()?;
+    let mut watchers = load(path)?.watch_folders();
+    if watchers.iter().any(|w| same_folder(&w.folder, &new.folder)) {
         return Ok(false);
     }
-    if folder.contains(',') {
-        return Err(SettingsError(format!(
-            "folder names with a comma are not supported: {folder}"
-        )));
+    watchers.push(new);
+    write_watchers(path, &watchers)?;
+    Ok(true)
+}
+
+/// Replaces the options of the watched folder with the same folder.
+pub fn update_watch_folder(path: &Path, changed: &WatchFolder) -> Result<(), SettingsError> {
+    let changed = changed.clone().normalized()?;
+    let mut watchers = load(path)?.watch_folders();
+    let entry = watchers
+        .iter_mut()
+        .find(|w| same_folder(&w.folder, &changed.folder))
+        .ok_or_else(|| SettingsError(format!("{} is not watched", changed.folder)))?;
+    *entry = WatchFolder {
+        folder: entry.folder.clone(),
+        ..changed
+    };
+    write_watchers(path, &watchers)
+}
+
+/// Removes a watched folder; `false` when it was not watched.
+pub fn remove_watch_folder(path: &Path, folder: &str) -> Result<bool, SettingsError> {
+    let mut watchers = load(path)?.watch_folders();
+    let before = watchers.len();
+    watchers.retain(|w| !same_folder(&w.folder, folder));
+    if watchers.len() == before {
+        return Ok(false);
     }
-    folders.push(folder.to_string());
-    set(path, "watch.folders", &folders.join(","))?;
+    write_watchers(path, &watchers)?;
     Ok(true)
 }
 
@@ -999,41 +1124,106 @@ mod tests {
     }
 
     #[test]
-    fn watch_settings() {
-        let s = Settings::default();
-        assert_eq!(
-            s.watch,
-            Watch {
-                folders: vec![],
-                action: "move".into(),
-                interval: 30,
-                settle: 60
-            }
-        );
+    fn watch_folders_have_their_own_options() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         init(&path, false).unwrap();
-        set(&path, "watch.folders", r"D:\Downloads, \NAS\in").unwrap();
-        set(&path, "watch.action", "Copy").unwrap();
-        set(&path, "watch.interval", "10").unwrap();
-        set(&path, "watch.settle", "0").unwrap();
-        let w = load(&path).unwrap().watch;
-        assert_eq!(w.folders, vec![r"D:\Downloads", r"\NAS\in"]);
-        assert_eq!(w.action, "copy");
-        assert_eq!((w.interval, w.settle), (10, 0));
+        assert!(load(&path).unwrap().watch_folders().is_empty());
+        assert!(add_watch_folder(&path, "D:/Downloads").unwrap());
+        assert!(add_watch_folder(&path, r"\\NAS\in").unwrap());
+        let mut changed = WatchFolder {
+            action: "Copy".into(),
+            interval: 10,
+            settle: 0,
+            kind: "Series".into(),
+            series_format: "{n}/{s00e00}".into(),
+            enabled: false,
+            ..WatchFolder::new(r"D:\Downloads\")
+        };
+        update_watch_folder(&path, &changed).unwrap();
+        let watchers = load(&path).unwrap().watch_folders();
+        assert_eq!(watchers.len(), 2);
+        assert_eq!(
+            watchers[0],
+            WatchFolder {
+                folder: "D:/Downloads".into(),
+                enabled: false,
+                action: "copy".into(),
+                interval: 10,
+                settle: 0,
+                kind: "series".into(),
+                series_format: "{n}/{s00e00}".into(),
+                ..WatchFolder::default()
+            }
+        );
+        assert_eq!(watchers[1], WatchFolder::new(r"\\NAS\in"));
+
+        changed.action = "delete".into();
         assert!(
-            set(&path, "watch.action", "delete")
+            update_watch_folder(&path, &changed)
                 .unwrap_err()
                 .0
                 .contains("unknown action")
         );
+        changed.action = "move".into();
+        changed.kind = "anime".into();
         assert!(
-            set(&path, "watch.interval", "-1")
+            update_watch_folder(&path, &changed)
                 .unwrap_err()
                 .0
-                .contains("number of seconds")
+                .contains("unknown kind")
         );
-        assert!(set(&path, "watch.settle", "soon").is_err());
+        assert!(
+            update_watch_folder(&path, &WatchFolder::new("E:/x"))
+                .unwrap_err()
+                .0
+                .contains("not watched")
+        );
+
+        assert!(remove_watch_folder(&path, "d:/downloads").unwrap() || !cfg!(windows));
+        assert!(!remove_watch_folder(&path, "E:/x").unwrap());
+        // The rest of the file is kept.
+        assert!(fs::read_to_string(&path).unwrap().contains("[chmod]"));
+    }
+
+    #[test]
+    fn old_watch_table_is_moved_to_watchers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[watch]\nfolders = ['D:/a', 'D:/b']\naction = \"copy\"\ninterval = 5\nsettle = 7\n\n[web]\nlisten = \"0.0.0.0:8080\"\n",
+        )
+        .unwrap();
+        let watchers = load(&path).unwrap().watch_folders();
+        assert_eq!(watchers.len(), 2);
+        assert_eq!(
+            (
+                watchers[1].action.as_str(),
+                watchers[1].interval,
+                watchers[1].settle
+            ),
+            ("copy", 5, 7)
+        );
+        assert!(add_watch_folder(&path, "D:/c").unwrap());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("[watch]"), "{text}");
+        let s = load(&path).unwrap();
+        assert!(s.watch.folders.is_empty());
+        assert_eq!(s.watchers.len(), 3);
+        assert_eq!(s.watchers[0].action, "copy");
+        assert_eq!(s.web.listen, "0.0.0.0:8080");
+    }
+
+    #[test]
+    fn adding_a_watch_folder_skips_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(add_watch_folder(&path, "D:/Downloads").unwrap());
+        assert!(!add_watch_folder(&path, "D:/Downloads/").unwrap());
+        assert!(!add_watch_folder(&path, r"D:\Downloads").unwrap());
+        assert!(add_watch_folder(&path, " ").is_err());
+        assert_eq!(load(&path).unwrap().watchers.len(), 1);
     }
 
     #[test]
@@ -1048,28 +1238,6 @@ mod tests {
                 .unwrap_err()
                 .0
                 .contains("web.listen")
-        );
-    }
-
-    #[test]
-    fn add_watch_folder_skips_duplicates() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        init(&path, false).unwrap();
-        assert!(add_watch_folder(&path, "D:/Downloads").unwrap());
-        assert!(add_watch_folder(&path, r"\\NAS\in").unwrap());
-        assert!(!add_watch_folder(&path, "D:/Downloads/").unwrap());
-        assert!(!add_watch_folder(&path, r"D:\Downloads").unwrap());
-        assert_eq!(
-            load(&path).unwrap().watch.folders,
-            vec!["D:/Downloads", r"\\NAS\in"]
-        );
-        assert!(add_watch_folder(&path, " ").is_err());
-        assert!(add_watch_folder(&path, "a,b").is_err());
-        assert!(
-            fs::read_to_string(&path)
-                .unwrap()
-                .contains("# Folders checked")
         );
     }
 

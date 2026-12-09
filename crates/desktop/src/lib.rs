@@ -151,14 +151,6 @@ impl Instance {
         let answer = self.post("/api/watch/folders", json!({ "path": folder }))?;
         Ok(answer["added"].as_bool().unwrap_or(false))
     }
-
-    /// Starts the watcher; already running is fine.
-    pub fn start_watcher(&self) -> Result<()> {
-        match self.post("/api/watch/start", json!({})) {
-            Err(e) if e.to_string().contains("already running") => Ok(()),
-            other => other.map(|_| ()),
-        }
-    }
 }
 
 /// Tray / window icon: the black hole of the web UI's logo (`assets/logo.svg`), drawn for
@@ -412,17 +404,8 @@ mod tests {
         assert!(sent.contains(&format!("Basic {token}")), "{sent}");
         assert!(sent.contains(r#""paths":["D:/a"]"#), "{sent}");
 
-        let (addr, _rx) = serve_once("200 OK", r#"{"added":false,"folders":[]}"#);
+        let (addr, _rx) = serve_once("200 OK", r#"{"added":false,"watcher":{}}"#);
         assert!(!Instance::new(addr, "").add_folder("D:/in").unwrap());
-
-        let (addr, _rx) = serve_once(
-            "400 Bad Request",
-            r#"{"error":"the watcher is already running"}"#,
-        );
-        Instance::new(addr, "").start_watcher().unwrap();
-        let (addr, _rx) = serve_once("400 Bad Request", r#"{"error":"no folders to watch"}"#);
-        let err = Instance::new(addr, "").start_watcher().unwrap_err();
-        assert!(err.to_string().contains("no folders"), "{err}");
     }
 
     #[test]

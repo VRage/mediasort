@@ -22,12 +22,13 @@ pub enum ConfigCommand {
     /// Change one setting, e.g. `config set tmdb.api_key <KEY>`
     Set {
         /// general.language, general.localize, formats.series, formats.movie, tmdb.api_key,
-        /// ffprobe.path, watch.folders, watch.action, watch.interval, watch.settle, web.listen or web.password
+        /// ffprobe.path, web.listen, web.password … (`mediasort config show` lists them)
         key: String,
         /// New value (general.localize: comma-separated, e.g. "de,fr")
         value: String,
     },
-    /// Add a folder to watch.folders (a running watcher picks it up at its next check)
+    /// Add a watched folder with the default options (Watcher tab; `mediasort serve` starts it
+    /// at its next start, the Watcher tab right away)
     AddFolder { folder: std::path::PathBuf },
 }
 
@@ -137,11 +138,9 @@ mod tests {
         assert!(out.starts_with("Watching "), "{out}");
         let out = run_with(&config, &["config", "add-folder", f]).unwrap();
         assert!(out.contains("already watched"), "{out}");
-        let folders = mediasort_infra::settings::load(&config)
-            .unwrap()
-            .watch
-            .folders;
-        assert_eq!(folders, vec![f.to_string()]);
+        let watchers = mediasort_infra::settings::load(&config).unwrap().watchers;
+        assert_eq!(watchers.len(), 1);
+        assert_eq!(watchers[0].folder, f);
     }
 
     #[test]

@@ -11,28 +11,29 @@ use clap::Args;
 use mediasort_application::history::HistoryService;
 use mediasort_application::rename::RenameAction;
 use mediasort_application::watch::WatchService;
+use mediasort_bootstrap::Kind;
 use mediasort_infra::SystemClock;
-use mediasort_infra::settings::Settings;
+use mediasort_infra::settings::{Settings, WatchFolder};
 
-use crate::rename_cmd::{Counts, ProcessArgs, compose, parse_action, write_item};
+use crate::rename_cmd::{Counts, ProcessArgs, compose_with, overrides, parse_action, write_item};
 
 #[derive(Args, Debug)]
 pub struct WatchArgs {
-    /// Folders to watch (default: watch.folders from the settings)
+    /// Folders to watch (default: the enabled folders of the Watcher tab, each with its options)
     pub folders: Vec<PathBuf>,
 
     #[command(flatten)]
     pub process: ProcessArgs,
 
-    /// move, copy, hardlink or test (default: watch.action from the settings)
+    /// move, copy, hardlink or test (default: move, or each folder's action)
     #[arg(long, value_parser = parse_action)]
     pub action: Option<RenameAction>,
 
-    /// Seconds between two checks (default: watch.interval)
+    /// Seconds between two checks (default: 30, or each folder's interval)
     #[arg(long)]
     pub interval: Option<u64>,
 
-    /// Seconds a file must stay unchanged before it is renamed (default: watch.settle)
+    /// Seconds a file must stay unchanged before it is renamed (default: 60, or each folder's)
     #[arg(long)]
     pub settle: Option<u64>,
 
@@ -42,45 +43,67 @@ pub struct WatchArgs {
     pub once: bool,
 }
 
-/// Effective watch configuration (arguments over settings).
+/// One watcher of the loop: folders with their options (arguments over settings).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WatchConfig {
     pub folders: Vec<PathBuf>,
     pub action: RenameAction,
     pub interval: Duration,
     pub settle: Duration,
+    /// The watched folder from the settings (its kind and formats); `None` for folders given
+    /// as arguments.
+    pub options: Option<WatchFolder>,
 }
 
-pub(crate) fn config(args: &WatchArgs, settings: &Settings) -> Result<WatchConfig> {
-    let folders: Vec<PathBuf> = if args.folders.is_empty() {
-        settings.watch.folders.iter().map(PathBuf::from).collect()
-    } else {
-        args.folders.clone()
+/// Folders given as arguments form one watcher; otherwise every enabled folder of the
+/// settings is its own watcher.
+pub(crate) fn config(args: &WatchArgs, settings: &Settings) -> Result<Vec<WatchConfig>> {
+    let settle = |own: u64| {
+        if args.once {
+            0
+        } else {
+            args.settle.unwrap_or(own)
+        }
     };
-    if folders.is_empty() {
-        bail!(
-            "no folders to watch: pass them as arguments or set watch.folders (mediasort config set watch.folders D:\\Downloads)"
-        );
+    let timing = |action: RenameAction, interval: u64, own_settle: u64| {
+        (
+            args.action.unwrap_or(action),
+            Duration::from_secs(args.interval.unwrap_or(interval).max(1)),
+            Duration::from_secs(settle(own_settle)),
+        )
+    };
+    if !args.folders.is_empty() {
+        let d = WatchFolder::default();
+        let (action, interval, settle) = timing(RenameAction::Move, d.interval, d.settle);
+        return Ok(vec![WatchConfig {
+            folders: args.folders.clone(),
+            action,
+            interval,
+            settle,
+            options: None,
+        }]);
     }
-    let action = match args.action {
-        Some(a) => a,
-        None => settings
-            .watch
+    let mut list = Vec::new();
+    for w in settings.watch_folders().into_iter().filter(|w| w.enabled) {
+        let action: RenameAction = w
             .action
             .parse()
-            .map_err(|e| anyhow!("watch.action in the settings: {e}"))?,
-    };
-    let settle = if args.once {
-        0
-    } else {
-        args.settle.unwrap_or(settings.watch.settle)
-    };
-    Ok(WatchConfig {
-        folders,
-        action,
-        interval: Duration::from_secs(args.interval.unwrap_or(settings.watch.interval).max(1)),
-        settle: Duration::from_secs(settle),
-    })
+            .map_err(|e| anyhow!("action of the watched folder {}: {e}", w.folder))?;
+        let (action, interval, settle) = timing(action, w.interval, w.settle);
+        list.push(WatchConfig {
+            folders: vec![PathBuf::from(&w.folder)],
+            action,
+            interval,
+            settle,
+            options: Some(w),
+        });
+    }
+    if list.is_empty() {
+        bail!(
+            "no folders to watch: pass them as arguments or add them in the Watcher tab of the web UI (or `mediasort config add-folder D:\\Downloads`)"
+        );
+    }
+    Ok(list)
 }
 
 /// An unattended watcher must not run on built-in defaults (relative formats would rename files
@@ -143,87 +166,124 @@ pub(crate) fn run_loop(
     out: &mut dyn Write,
     wait: &mut dyn FnMut(Duration) -> bool,
 ) -> Result<()> {
-    let config = config(args, settings)?;
-    let setup = compose(&args.process, mediasort_bootstrap::Kind::Auto, settings)?;
-    let mut watch = WatchService::new(
-        setup.service,
-        setup.fs,
-        Arc::new(SystemClock),
-        config.settle,
-    );
-    if let Some(history) = history {
-        watch = watch.with_history(history);
+    struct Job {
+        config: WatchConfig,
+        watch: WatchService,
+        formats: mediasort_application::rename::Formats,
+        options: mediasort_format::RenderOptions,
+        /// Time until the next check.
+        due: Duration,
     }
-    watch = watch.with_post(setup.post);
-
-    let names: Vec<String> = config
-        .folders
-        .iter()
-        .map(|f| f.display().to_string())
-        .collect();
-    if args.once {
-        writeln!(
-            out,
-            "Checking {} once (action: {:?}).",
-            names.join(", "),
-            config.action
-        )?;
-    } else {
-        writeln!(
-            out,
-            "Watching {} every {} s; files are renamed after {} s without changes (action: {:?}). Press Ctrl+C to stop.",
-            names.join(", "),
-            config.interval.as_secs(),
-            config.settle.as_secs(),
-            config.action
-        )?;
-    }
-    for folder in &config.folders {
-        if !folder.is_dir() {
-            writeln!(out, "  ! {} does not exist (yet)", folder.display())?;
+    let mut jobs = Vec::new();
+    for config in config(args, settings)? {
+        let mut o = overrides(&args.process, Kind::Auto)?;
+        if let Some(folder) = &config.options {
+            o = o
+                .for_watch_folder(folder)
+                .map_err(|e| anyhow!("{}: {e}", folder.folder))?;
         }
+        let setup = compose_with(settings, &o)?;
+        let mut watch = WatchService::new(
+            setup.service,
+            setup.fs,
+            Arc::new(SystemClock),
+            config.settle,
+        );
+        if let Some(history) = &history {
+            watch = watch.with_history(history.clone());
+        }
+        watch = watch.with_post(setup.post);
+
+        let names: Vec<String> = config
+            .folders
+            .iter()
+            .map(|f| f.display().to_string())
+            .collect();
+        if args.once {
+            writeln!(
+                out,
+                "Checking {} once (action: {:?}).",
+                names.join(", "),
+                config.action
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Watching {} every {} s; files are renamed after {} s without changes (action: {:?}).",
+                names.join(", "),
+                config.interval.as_secs(),
+                config.settle.as_secs(),
+                config.action
+            )?;
+        }
+        for folder in &config.folders {
+            if !folder.is_dir() {
+                writeln!(out, "  ! {} does not exist (yet)", folder.display())?;
+            }
+        }
+        if let Some(note) = setup.note {
+            writeln!(out, "{note}")?;
+        }
+        if config.action == RenameAction::Test {
+            writeln!(
+                out,
+                "Test mode: nothing is changed. Use --action move|copy|hardlink to apply."
+            )?;
+        }
+        jobs.push(Job {
+            config,
+            watch,
+            formats: setup.formats,
+            options: setup.options,
+            due: Duration::ZERO,
+        });
     }
-    if let Some(note) = setup.note {
-        writeln!(out, "{note}")?;
-    }
-    if config.action == RenameAction::Test {
-        writeln!(
-            out,
-            "Test mode: nothing is changed. Use --action move|copy|hardlink to apply."
-        )?;
+    if !args.once {
+        writeln!(out, "Press Ctrl+C to stop.")?;
     }
     out.flush()?;
 
     loop {
-        let events = watch.tick(
-            &config.folders,
-            &setup.formats,
-            &setup.options,
-            config.action,
-        );
-        let prefix = format!("{} ", timestamp());
-        let mut counts = Counts::default();
-        for event in &events {
-            write_item(
-                out,
-                &prefix,
-                &event.item,
-                &event.result,
-                config.action,
-                args.process.explain,
-                &mut counts,
-            )?;
+        for job in jobs.iter_mut().filter(|j| j.due.is_zero()) {
+            let events = job.watch.tick(
+                &job.config.folders,
+                &job.formats,
+                &job.options,
+                job.config.action,
+            );
+            let prefix = format!("{} ", timestamp());
+            let mut counts = Counts::default();
+            for event in &events {
+                write_item(
+                    out,
+                    &prefix,
+                    &event.item,
+                    &event.result,
+                    job.config.action,
+                    args.process.explain,
+                    &mut counts,
+                )?;
+            }
+            let reports = job.watch.take_post_reports();
+            crate::rename_cmd::write_post(out, &prefix, &reports)?;
+            job.due = job.config.interval;
         }
-        let reports = watch.take_post_reports();
-        crate::rename_cmd::write_post(out, &prefix, &reports)?;
         out.flush()?;
         if args.once {
             return Ok(());
         }
-        if !wait(config.interval) {
-            writeln!(out, "{}Stopped.", prefix)?;
+        let sleep = jobs
+            .iter()
+            .map(|j| j.due)
+            .min()
+            .unwrap_or(Duration::from_secs(1));
+        if !wait(sleep) {
+            writeln!(out, "{} Stopped.", timestamp())?;
             out.flush()?;
             return Ok(());
+        }
+        for job in &mut jobs {
+            job.due = job.due.saturating_sub(sleep);
         }
     }
 }
@@ -255,12 +315,35 @@ mod tests {
 
     #[test]
     fn config_prefers_arguments_over_settings() {
-        let mut settings = Settings::default();
-        settings.watch.folders = vec!["D:/in".into()];
+        let settings = Settings {
+            watchers: vec![
+                WatchFolder {
+                    action: "copy".into(),
+                    interval: 10,
+                    settle: 20,
+                    kind: "movie".into(),
+                    ..WatchFolder::new("D:/in")
+                },
+                WatchFolder {
+                    enabled: false,
+                    ..WatchFolder::new("D:/stopped")
+                },
+                WatchFolder::new("D:/other"),
+            ],
+            ..Default::default()
+        };
         let c = config(&args(&[]), &settings).unwrap();
-        assert_eq!(c.folders, vec![PathBuf::from("D:/in")]);
-        assert_eq!(c.action, RenameAction::Move);
-        assert_eq!((c.interval.as_secs(), c.settle.as_secs()), (30, 60));
+        assert_eq!(c.len(), 2, "stopped folders are left out");
+        assert_eq!(c[0].folders, vec![PathBuf::from("D:/in")]);
+        assert_eq!(c[0].action, RenameAction::Copy);
+        assert_eq!((c[0].interval.as_secs(), c[0].settle.as_secs()), (10, 20));
+        assert_eq!(c[0].options.as_ref().unwrap().kind, "movie");
+        assert_eq!(c[1].action, RenameAction::Move);
+        assert_eq!((c[1].interval.as_secs(), c[1].settle.as_secs()), (30, 60));
+
+        let c = config(&args(&["--action", "test", "--settle", "5"]), &settings).unwrap();
+        assert_eq!(c[0].action, RenameAction::Test);
+        assert_eq!(c[0].settle.as_secs(), 5);
 
         let c = config(
             &args(&[
@@ -275,16 +358,18 @@ mod tests {
             &settings,
         )
         .unwrap();
-        assert_eq!(c.folders, vec![PathBuf::from("E:/x")]);
-        assert_eq!(c.action, RenameAction::Copy);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].folders, vec![PathBuf::from("E:/x")]);
+        assert_eq!(c[0].action, RenameAction::Copy);
+        assert_eq!(c[0].options, None);
         assert_eq!(
-            (c.interval.as_secs(), c.settle.as_secs()),
+            (c[0].interval.as_secs(), c[0].settle.as_secs()),
             (1, 5),
             "interval is at least 1 s"
         );
 
         assert_eq!(
-            config(&args(&["--once"]), &settings).unwrap().settle,
+            config(&args(&["--once"]), &settings).unwrap()[0].settle,
             Duration::ZERO
         );
     }
@@ -293,15 +378,43 @@ mod tests {
     fn config_errors() {
         let err = config(&args(&[]), &Settings::default()).unwrap_err();
         assert!(err.to_string().contains("no folders to watch"), "{err}");
-        let mut settings = Settings::default();
-        settings.watch.folders = vec!["D:/in".into()];
-        settings.watch.action = "delete".into();
+        let settings = Settings {
+            watchers: vec![WatchFolder {
+                action: "delete".into(),
+                ..WatchFolder::new("D:/in")
+            }],
+            ..Default::default()
+        };
         assert!(
             config(&args(&[]), &settings)
                 .unwrap_err()
                 .to_string()
-                .contains("watch.action")
+                .contains("action of the watched folder D:/in")
         );
+    }
+
+    #[test]
+    fn folders_from_the_settings_use_their_own_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        fs::write(input.join("Dark.S01E01.mkv"), b"x").unwrap();
+        let lib = dir.path().join("lib");
+        let settings = Settings {
+            watchers: vec![WatchFolder {
+                series_format: format!("{}/own/{{n}} {{s00e00}}", s(&lib).replace('\\', "/")),
+                ..WatchFolder::new(s(&input))
+            }],
+            ..Default::default()
+        };
+        let a = args(&["--once", "--offline", "--no-media-info"]);
+        let mut out = Vec::new();
+        run_loop(&a, &settings, None, &mut out, &mut |_| {
+            panic!("no sleep with --once")
+        })
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(lib.join("own").join("Dark S01E01.mkv").exists(), "{out}");
     }
 
     #[test]
@@ -333,6 +446,7 @@ mod tests {
         .unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with("Watching "), "{out}");
+        assert!(out.contains("Press Ctrl+C"), "{out}");
         assert_eq!(out.matches("[MOVE] ").count(), 1, "{out}");
         assert!(lib.join("Dark").join("Dark S01E01.mkv").exists());
         assert_eq!(sleeps, vec![Duration::from_secs(30); 3]);

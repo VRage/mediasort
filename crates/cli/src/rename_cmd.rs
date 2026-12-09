@@ -110,7 +110,18 @@ fn label(action: RenameAction) -> &'static str {
 
 /// Composition root: command line options over settings.
 pub(crate) fn compose(args: &ProcessArgs, kind: Kind, settings: &Settings) -> Result<Setup> {
-    let overrides = Overrides {
+    compose_with(settings, &overrides(args, kind)?)
+}
+
+/// Composes with ready overrides; format errors point at the faulty part.
+pub(crate) fn compose_with(settings: &Settings, overrides: &Overrides) -> Result<Setup> {
+    mediasort_bootstrap::compose(settings, overrides)
+        .map_err(|e| anyhow!("{} format: {}", e.kind, describe(&e.format, &e.error)))
+}
+
+/// The command line options as overrides of the settings.
+pub(crate) fn overrides(args: &ProcessArgs, kind: Kind) -> Result<Overrides> {
+    Ok(Overrides {
         series_format: read_format(
             args.source.format.as_ref(),
             args.source.format_file.as_ref(),
@@ -124,9 +135,7 @@ pub(crate) fn compose(args: &ProcessArgs, kind: Kind, settings: &Settings) -> Re
         kind,
         cache_dir: args.cache_dir.clone(),
         conflict: args.conflict.clone(),
-    };
-    mediasort_bootstrap::compose(settings, &overrides)
-        .map_err(|e| anyhow!("{} format: {}", e.kind, describe(&e.format, &e.error)))
+    })
 }
 
 pub fn run(

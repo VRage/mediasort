@@ -73,8 +73,8 @@ pub fn main() -> Result<()> {
 /// Hands a request to the instance that is already running.
 fn forward(instance: &Instance, command: Option<&Command>, request: OpenRequest) -> Result<()> {
     if let Some(Command::WatchAdd { folder }) = command {
+        // The running instance starts watching it right away.
         instance.add_folder(&absolute(folder))?;
-        instance.start_watcher()?;
     }
     if !instance.open(&request)? {
         // `mediasort serve` without a window: use the browser.
@@ -98,8 +98,11 @@ fn run(
         let _ = opener_proxy.send_event(UserEvent::Open(request));
     }));
 
-    // Web server (and watcher) on its own thread.
-    let start_watcher = !settings::load(&config)?.watch.folders.is_empty();
+    // Web server (and the enabled watched folders) on its own thread.
+    let start_watcher = settings::load(&config)?
+        .watch_folders()
+        .iter()
+        .any(|w| w.enabled);
     listener.set_nonblocking(true)?;
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let server_state = state.clone();
@@ -213,13 +216,13 @@ fn run(
         }
 
         if let Some(tray) = &tray {
-            let status = state.watcher.status();
-            let tooltip = if status.running {
-                format!("mediasort – watching {} folder(s)", status.folders.len())
+            let count = state.watcher.running_count();
+            let tooltip = if count > 0 {
+                format!("mediasort – watching {count} folder(s)")
             } else {
                 "mediasort – watcher off".to_string()
             };
-            let now = (status.running, tooltip);
+            let now = (count > 0, tooltip);
             if shown.as_ref() != Some(&now) {
                 let _ =
                     tray.set_icon(tray_icon::Icon::from_rgba(icon_rgba(32, now.0), 32, 32).ok());
@@ -247,13 +250,13 @@ fn build_tray(menu: Menu) -> Result<TrayIcon> {
 /// Starts or stops the watcher off the UI thread (stopping waits for the current file).
 fn toggle_watcher(state: Arc<AppState>, config: PathBuf, proxy: EventLoopProxy<UserEvent>) {
     std::thread::spawn(move || {
-        if state.watcher.status().running {
-            state.watcher.stop();
+        if state.watcher.running_count() > 0 {
+            state.watcher.stop_all();
             return;
         }
         let result = settings::load(&config)
             .map_err(|e| e.to_string())
-            .and_then(|s| state.watcher.start(&s, Some(&config)));
+            .and_then(|s| state.watcher.start_all(&s, Some(&config)));
         if let Err(e) = result {
             let _ = proxy.send_event(UserEvent::Error(format!(
                 "The watcher could not be started: {e}"

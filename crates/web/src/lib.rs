@@ -22,7 +22,7 @@ use base64::Engine;
 use mediasort_application::history::HistoryService;
 use mediasort_application::rename::PlanItem;
 
-pub use watcher::{LogEntry, Watcher, WatcherStatus};
+pub use watcher::{FolderStatus, LogEntry, Watcher, WatcherStatus};
 
 /// What another process asks the desktop window to show (`POST /api/open`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -214,7 +214,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/watch/start", post(api::watch_start))
         .route("/api/watch/stop", post(api::watch_stop))
         .route("/api/watch/log", get(api::watch_log))
-        .route("/api/watch/folders", post(api::watch_add_folder))
+        .route(
+            "/api/watch/folders",
+            post(api::watch_add_folder).put(api::watch_update_folder),
+        )
+        .route("/api/watch/folders/remove", post(api::watch_remove_folder))
         .route("/api/open", post(api::open))
         .route("/api/browse", get(api::browse))
         .layer(middleware::from_fn_with_state(
@@ -261,7 +265,7 @@ fn basic_password(request: &Request) -> Option<String> {
     text.split_once(':').map(|(_, p)| p.to_string())
 }
 
-/// Runs the server until Ctrl+C / SIGTERM; optionally starts the watcher right away.
+/// Runs the server until Ctrl+C / SIGTERM; optionally starts the enabled watched folders.
 pub async fn serve(
     addr: SocketAddr,
     config_path: PathBuf,
@@ -287,18 +291,23 @@ pub async fn serve_on(
     if start_watcher {
         let settings = api::load_settings(&state)
             .map_err(|_| std::io::Error::other("cannot read the settings"))?;
-        if let Err(e) = state.watcher.start(&settings, Some(&state.config_path)) {
+        if let Err(e) = state.watcher.start_all(&settings, Some(&state.config_path)) {
+            let kind = if settings.watch_folders().iter().any(|w| w.enabled) {
+                "fail"
+            } else {
+                "info"
+            };
             state
                 .watcher
                 .log
-                .push("fail", None, None, format!("watcher not started: {e}"));
+                .push(kind, None, None, format!("watcher not started: {e}"));
         }
     }
     axum::serve(listener, router(state.clone()))
         .with_graceful_shutdown(shutdown)
         .await?;
     let s = state.clone();
-    let _ = tokio::task::spawn_blocking(move || s.watcher.stop()).await;
+    let _ = tokio::task::spawn_blocking(move || s.watcher.stop_all()).await;
     Ok(())
 }
 
@@ -401,15 +410,13 @@ mod tests {
         assert_eq!(status["online"], false);
         assert_eq!(status["watcher"]["running"], false);
 
-        let changes = json!({ "tmdb.api_key": "secretkey1234", "general.localize": "de,fr", "watch.folders": "D:/a, E:/b", "watch.settle": "5" });
+        let changes = json!({ "tmdb.api_key": "secretkey1234", "general.localize": "de,fr" });
         let (code, s) = call(&f.app, Method::PUT, "/api/settings", Some(changes)).await;
         assert_eq!(code, StatusCode::OK, "{s}");
         assert_eq!(s["tmdb_key"], "****1234");
         assert_eq!(s["has_tmdb_key"], true);
         assert!(!s.to_string().contains("secretkey"), "key never sent back");
         assert_eq!(s["localize"], json!(["de", "fr"]));
-        assert_eq!(s["watch_folders"], json!(["D:/a", "E:/b"]));
-        assert_eq!(s["watch_settle"], 5);
         assert!(s["music_format"].as_str().unwrap().contains("{album}"));
         assert_eq!(s["exists"], true);
         assert_eq!(
@@ -895,7 +902,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watcher_start_stop_and_log() {
+    async fn watch_folders_are_added_changed_started_and_removed() {
         let f = fixture();
         let (code, err) = call(&f.app, Method::POST, "/api/watch/start", None).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
@@ -903,17 +910,97 @@ mod tests {
 
         let input = f.dir.path().join("in");
         fs::create_dir_all(&input).unwrap();
-        let changes = json!({ "watch.folders": input.display().to_string(), "watch.action": "test", "watch.interval": "1" });
-        call(&f.app, Method::PUT, "/api/settings", Some(changes)).await;
-        let (code, status) = call(&f.app, Method::POST, "/api/watch/start", None).await;
-        assert_eq!(code, StatusCode::OK, "{status}");
-        assert_eq!(status["running"], true);
+        let folder = input.display().to_string();
+        let (code, body) = call(
+            &f.app,
+            Method::POST,
+            "/api/watch/folders",
+            Some(json!({ "path": folder })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["added"], true);
+        let watched = &body["watcher"]["folders"][0];
+        assert_eq!(watched["folder"], folder.as_str());
         assert_eq!(
-            call(&f.app, Method::GET, "/api/watch", None).await.1["running"],
-            true
+            watched["running"], true,
+            "added folders are watched right away"
         );
+        assert_eq!(watched["action"], "move");
+        let (_, body) = call(
+            &f.app,
+            Method::POST,
+            "/api/watch/folders",
+            Some(json!({ "path": format!("{folder}/") })),
+        )
+        .await;
+        assert_eq!(body["added"], false);
+        let (code, _) = call(
+            &f.app,
+            Method::POST,
+            "/api/watch/folders",
+            Some(json!({ "path": " " })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        // Changing its options; a broken format is refused.
+        let mut options = json!({ "folder": folder, "enabled": false, "action": "test", "interval": 1,
+            "settle": 0, "kind": "movie", "series_format": "", "movie_format": "{n", "music_format": "" });
+        let (code, err) = call(
+            &f.app,
+            Method::PUT,
+            "/api/watch/folders",
+            Some(options.clone()),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(
+            err["error"].as_str().unwrap().contains("movie format"),
+            "{err}"
+        );
+        options["movie_format"] = json!("{n} ({y})");
+        let (code, status) = call(
+            &f.app,
+            Method::PUT,
+            "/api/watch/folders",
+            Some(options.clone()),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{status}");
+        assert_eq!(status["running"], false, "stopped");
+        let watched = &status["folders"][0];
+        assert_eq!(
+            (
+                &watched["kind"],
+                &watched["action"],
+                &watched["movie_format"]
+            ),
+            (&json!("movie"), &json!("test"), &json!("{n} ({y})"))
+        );
+        options["enabled"] = json!(true);
+        let (_, status) = call(&f.app, Method::PUT, "/api/watch/folders", Some(options)).await;
+        assert_eq!(status["folders"][0]["running"], true);
+
         let (_, stopped) = call(&f.app, Method::POST, "/api/watch/stop", None).await;
         assert_eq!(stopped["running"], false);
+        assert_eq!(
+            stopped["folders"][0]["enabled"], true,
+            "stop keeps the settings"
+        );
+        let (code, started) = call(&f.app, Method::POST, "/api/watch/start", None).await;
+        assert_eq!(code, StatusCode::OK, "{started}");
+        assert_eq!(started["running"], true);
+
+        let (code, removed) = call(
+            &f.app,
+            Method::POST,
+            "/api/watch/folders/remove",
+            Some(json!({ "path": folder })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{removed}");
+        assert_eq!(removed, json!({ "running": false, "folders": [] }));
         let (_, log) = call(&f.app, Method::GET, "/api/watch/log?after=0", None).await;
         let messages: Vec<&str> = log
             .as_array()
@@ -925,40 +1012,14 @@ mod tests {
             messages.iter().any(|m| m.starts_with("Watching ")),
             "{messages:?}"
         );
-        assert_eq!(messages.last(), Some(&"Watcher stopped"));
+        assert!(messages.last().unwrap().starts_with("Stopped watching"));
     }
 
     #[tokio::test]
-    async fn add_watch_folder_and_open() {
+    async fn open_in_the_window() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path().join("config.toml"));
         let app = router(state.clone());
-        let (code, body) = call(
-            &app,
-            Method::POST,
-            "/api/watch/folders",
-            Some(json!({ "path": "D:/in" })),
-        )
-        .await;
-        assert_eq!(code, StatusCode::OK, "{body}");
-        assert_eq!(body, json!({ "added": true, "folders": ["D:/in"] }));
-        let (_, body) = call(
-            &app,
-            Method::POST,
-            "/api/watch/folders",
-            Some(json!({ "path": "D:/in/" })),
-        )
-        .await;
-        assert_eq!(body["added"], false);
-        let (code, _) = call(
-            &app,
-            Method::POST,
-            "/api/watch/folders",
-            Some(json!({ "path": " " })),
-        )
-        .await;
-        assert_eq!(code, StatusCode::BAD_REQUEST);
-
         let paths = json!({ "paths": ["D:/a", "D:/b"] });
         let (_, body) = call(&app, Method::POST, "/api/open", Some(paths.clone())).await;
         assert_eq!(body["opened"], false, "no window without an opener");
