@@ -327,7 +327,9 @@ impl Watcher {
             if let Some(config) = &config {
                 watch = watch.with_history(Arc::new(mediasort_bootstrap::history(config)));
             }
-            watch = watch.with_post(current.setup.post);
+            watch = watch
+                .with_post(current.setup.post)
+                .with_archives(current.setup.archives);
             let (mut formats, mut options) = (current.setup.formats, current.setup.options);
             let (mut action, mut interval) = (current.action, current.interval);
             while !stop_flag.load(Ordering::SeqCst) {
@@ -353,6 +355,7 @@ impl Watcher {
                                                 new.setup.service,
                                                 new.setup.fs,
                                                 Some(new.setup.post),
+                                                new.setup.archives,
                                                 new.settle,
                                             );
                                             (formats, options) =
@@ -384,6 +387,14 @@ impl Watcher {
                 let events = watch.tick(&folders, &formats, &options, action);
                 for event in &events {
                     log.push_event(event);
+                }
+                for note in watch.take_notes() {
+                    log.push(
+                        if note.ok { "info" } else { "fail" },
+                        None,
+                        None,
+                        note.message,
+                    );
                 }
                 for r in watch.take_post_reports() {
                     log.push(

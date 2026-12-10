@@ -192,7 +192,7 @@ pub(crate) fn run_loop(
         if let Some(history) = &history {
             watch = watch.with_history(history.clone());
         }
-        watch = watch.with_post(setup.post);
+        watch = watch.with_post(setup.post).with_archives(setup.archives);
 
         let names: Vec<String> = config
             .folders
@@ -263,6 +263,10 @@ pub(crate) fn run_loop(
                     args.process.explain,
                     &mut counts,
                 )?;
+            }
+            for note in job.watch.take_notes() {
+                let mark = if note.ok { "[INFO]" } else { "[FAIL]" };
+                writeln!(out, "{prefix}{mark} {}", note.message)?;
             }
             let reports = job.watch.take_post_reports();
             crate::rename_cmd::write_post(out, &prefix, &reports)?;

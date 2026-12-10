@@ -31,6 +31,49 @@ pub const VIDEO_HEAD: u64 = 64 * 1024 * 1024;
 /// Suffix of a file while it is being unpacked; renamed to its name once complete.
 const PART_SUFFIX: &str = ".mediasort-part";
 
+/// Written into a folder that archives inside an archive were unpacked to (see
+/// [`ArchiveFileSystem::unpack_nested`]); holds the name of the outer archive.
+pub const UNPACKED_MARKER: &str = ".mediasort-unpacked";
+
+/// A sample: `sample` or `samples` as a word in the file name or in a folder inside the
+/// archive. Samples in archives are never unpacked.
+pub fn is_sample(name: &str) -> bool {
+    name.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == "sample" || w == "samples")
+}
+
+/// An archive or a volume of one, by name.
+pub fn is_archive_file(name: &str) -> bool {
+    let path = Path::new(name);
+    is_archive(path) || is_extra_volume(path)
+}
+
+/// Where the archives inside `archive` are unpacked to: a folder next to it, named like it
+/// without the archive extensions (`Film.tar.gz` → `Film`).
+pub fn unpack_folder(archive: &Path) -> PathBuf {
+    let name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut stem = name.as_str();
+    for _ in 0..2 {
+        match stem.rsplit_once('.') {
+            Some((s, ext))
+                if !s.is_empty() && ARCHIVE_EXTENSIONS.contains(&ext.to_lowercase().as_str()) =>
+            {
+                stem = s
+            }
+            _ => break,
+        }
+    }
+    if stem == name {
+        archive.with_file_name(format!("{name}-unpacked"))
+    } else {
+        archive.with_file_name(stem)
+    }
+}
+
 fn lower_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
@@ -177,14 +220,20 @@ impl ArchiveFileSystem {
             }
         }
         let entries = self.reader.entries(archive).ok().map(|entries| {
-            // Names that could point outside the archive (`../x`, `C:/x`) are left out.
+            // Names that could point outside the archive (`../x`, `C:/x`) are left out, and
+            // so are samples: they are never unpacked.
             let safe = |name: &str| {
                 !name.contains(':')
                     && name
                         .split('/')
                         .all(|part| !part.is_empty() && part != "." && part != "..")
             };
-            Arc::new(entries.into_iter().filter(|e| safe(&e.name)).collect())
+            Arc::new(
+                entries
+                    .into_iter()
+                    .filter(|e| safe(&e.name) && !is_sample(&e.name))
+                    .collect(),
+            )
         });
         self.listings.lock().expect("listing lock").insert(
             archive.to_path_buf(),
@@ -277,6 +326,85 @@ impl ArchiveFileSystem {
         result
     }
 
+    /// The archives (with all their volumes) inside `archive`, e.g. a split RAR in a tar.
+    /// They cannot be read in place; [`Self::unpack_nested`] unpacks them.
+    pub fn nested(&self, archive: &Path) -> Vec<String> {
+        self.listing(archive)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| is_archive_file(&e.name))
+                    .map(|e| e.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// True when the archives inside `archive` were unpacked (see [`Self::unpack_nested`]).
+    pub fn is_unpacked(&self, archive: &Path) -> bool {
+        self.inner
+            .exists(&unpack_folder(archive).join(UNPACKED_MARKER))
+    }
+
+    /// Unpacks the archives inside `archive` into [`unpack_folder`], where they are read like any
+    /// other archive. Further volumes come first and the first volume last, so the archive is
+    /// complete once it shows up. Files already there with the right size are kept. Returns the
+    /// folder.
+    pub fn unpack_nested(&self, archive: &Path, progress: ProgressFn<'_>) -> io::Result<PathBuf> {
+        let mut nested: Vec<ArchiveEntry> = self
+            .listing(archive)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| is_archive_file(&e.name))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if nested.is_empty() {
+            return Err(io::Error::other(format!(
+                "{} holds no archives",
+                archive.display()
+            )));
+        }
+        nested.sort_by_key(|e| (is_archive(Path::new(&e.name)), e.name.clone()));
+        let folder = unpack_folder(archive);
+        let total: u64 = nested.iter().map(|e| e.size).sum();
+        let mut done = 0;
+        for entry in &nested {
+            let mut target = folder.clone();
+            target.extend(entry.name.split('/'));
+            if let Some(parent) = target.parent() {
+                self.inner.create_dir_all(parent)?;
+            }
+            if self.inner.stat(&target).is_ok_and(|s| s.size == entry.size) {
+                done += entry.size;
+                continue;
+            }
+            let name = target.file_name().unwrap_or_default().to_string_lossy();
+            let part = target.with_file_name(format!("{name}{PART_SUFFIX}"));
+            let unpacked = self
+                .reader
+                .extract(archive, &entry.name, &part, None, &mut |n, _| {
+                    progress(done + n, total)
+                })
+                .map_err(|e| io::Error::other(format!("{}: {}", entry.name, e.0)))
+                .and_then(|()| self.inner.move_file(&part, &target));
+            if unpacked.is_err() {
+                let _ = self.inner.remove_file(&part);
+            }
+            unpacked?;
+            done += entry.size;
+        }
+        let outer = archive
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.inner
+            .write_file(&folder.join(UNPACKED_MARKER), outer.as_bytes())?;
+        Ok(folder)
+    }
+
     fn entry_paths(archive: &Path, names: impl Iterator<Item = String>) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = names
             .map(|name| {
@@ -325,10 +453,17 @@ impl FileSystem for ArchiveFileSystem {
                 continue;
             }
             match self.listing(&file).filter(|_| recursive) {
-                Some(entries) => files.extend(Self::entry_paths(
-                    &file,
-                    entries.iter().map(|e| e.name.clone()),
-                )),
+                Some(entries) => {
+                    // Archives inside it that were unpacked are listed in their folder.
+                    let unpacked = self.is_unpacked(&file);
+                    files.extend(Self::entry_paths(
+                        &file,
+                        entries
+                            .iter()
+                            .filter(|e| !(unpacked && is_archive_file(&e.name)))
+                            .map(|e| e.name.clone()),
+                    ))
+                }
                 None => files.push(file),
             }
         }
@@ -666,6 +801,128 @@ mod tests {
         );
         assert!(archives.exists(&rar.join("Show.S01E02.mkv")));
         assert!(!archives.exists(&rar.join("Show.S01E09.mkv")));
+    }
+
+    #[test]
+    fn samples_in_archives_are_left_out() {
+        assert!(is_sample("Movie.2020.sample.mkv"));
+        assert!(is_sample("Sample/movie.mkv"));
+        assert!(is_sample("movie-SAMPLE.mkv"));
+        assert!(!is_sample("Samplers.2020.mkv"));
+        let fs = Arc::new(InMemoryFileSystem::with_files(&["/dl/Movie.zip"]));
+        let reader = Arc::new(FakeReader {
+            fs: fs.clone(),
+            archives: HashMap::from([(
+                PathBuf::from("/dl/Movie.zip"),
+                vec![
+                    entry("Movie.2020.mkv", 9),
+                    entry("Movie.2020.sample.mkv", 1),
+                    entry("Sample/movie.mkv", 1),
+                ],
+            )]),
+            extracted: Mutex::new(Vec::new()),
+            reads: Mutex::new(0),
+        });
+        let archives = ArchiveFileSystem::new(fs, reader, PathBuf::from("/tmp"));
+        assert_eq!(
+            archives.list_files(Path::new("/dl"), true).unwrap(),
+            vec![PathBuf::from("/dl/Movie.zip/Movie.2020.mkv")]
+        );
+        assert!(!archives.exists(Path::new("/dl/Movie.zip/Movie.2020.sample.mkv")));
+        assert!(
+            archives
+                .copy_file(
+                    Path::new("/dl/Movie.zip/Movie.2020.sample.mkv"),
+                    Path::new("/lib/x.mkv")
+                )
+                .is_err(),
+            "never unpacked"
+        );
+    }
+
+    fn nested_setup() -> (Arc<InMemoryFileSystem>, Arc<FakeReader>, ArchiveFileSystem) {
+        let fs = Arc::new(InMemoryFileSystem::with_files(&["/dl/Film.tar"]));
+        let reader = Arc::new(FakeReader {
+            fs: fs.clone(),
+            archives: HashMap::from([(
+                PathBuf::from("/dl/Film.tar"),
+                vec![
+                    entry("Film/film.nfo", 3),
+                    entry("Film/film.rar", 13),
+                    entry("Film/film.r00", 13),
+                    entry("Film/film.r01", 13),
+                    entry("Film/Sample/film.rar", 13),
+                ],
+            )]),
+            extracted: Mutex::new(Vec::new()),
+            reads: Mutex::new(0),
+        });
+        let archives = ArchiveFileSystem::new(fs.clone(), reader.clone(), PathBuf::from("/tmp"));
+        (fs, reader, archives)
+    }
+
+    #[test]
+    fn archives_inside_archives_are_unpacked_next_to_it() {
+        assert_eq!(
+            unpack_folder(Path::new("/dl/Film.tar")),
+            Path::new("/dl/Film")
+        );
+        assert_eq!(
+            unpack_folder(Path::new("/dl/Film.2020.tar.gz")),
+            Path::new("/dl/Film.2020")
+        );
+        assert_eq!(
+            unpack_folder(Path::new("/dl/.zip")),
+            Path::new("/dl/.zip-unpacked")
+        );
+
+        let (fs, reader, archives) = nested_setup();
+        let tar = Path::new("/dl/Film.tar");
+        assert_eq!(
+            archives.nested(tar),
+            vec!["Film/film.rar", "Film/film.r00", "Film/film.r01"],
+            "the sample is left out"
+        );
+        assert!(!archives.is_unpacked(tar));
+        let mut seen = Vec::new();
+        let folder = archives
+            .unpack_nested(tar, &mut |done, total| seen.push((done, total)))
+            .unwrap();
+        assert_eq!(folder, Path::new("/dl/Film"));
+        let order: Vec<String> = reader
+            .extracted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(e, _, _)| e.clone())
+            .collect();
+        assert_eq!(
+            order,
+            ["Film/film.r00", "Film/film.r01", "Film/film.rar"],
+            "first volume last"
+        );
+        assert_eq!(seen.last(), Some(&(39, 39)));
+        assert!(fs.exists(Path::new("/dl/Film/Film/film.rar")));
+        assert!(fs.exists(Path::new("/dl/Film/Film/film.r01")));
+        assert!(!fs.exists(Path::new("/dl/Film/Film/film.rar.mediasort-part")));
+        assert!(archives.is_unpacked(tar));
+        // The tar lists its other files only; the RAR is read in its folder.
+        let listed = archives.list_files(Path::new("/dl"), true).unwrap();
+        assert!(listed.contains(&PathBuf::from("/dl/Film.tar/Film/film.nfo")));
+        assert!(!listed.contains(&PathBuf::from("/dl/Film.tar/Film/film.rar")));
+
+        // Again: what is there already is kept, a file with another size is unpacked again.
+        for name in ["film.rar", "film.r00", "film.r01"] {
+            fs.set_size(&format!("/dl/Film/Film/{name}"), 13);
+        }
+        fs.set_size("/dl/Film/Film/film.r01", 5);
+        archives.unpack_nested(tar, &mut |_, _| {}).unwrap();
+        assert_eq!(reader.extracted.lock().unwrap().len(), 4);
+        assert!(
+            archives
+                .unpack_nested(Path::new("/dl/Other.zip"), &mut |_, _| {})
+                .is_err()
+        );
     }
 
     #[test]

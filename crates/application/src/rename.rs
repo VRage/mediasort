@@ -82,6 +82,8 @@ pub enum SkipReason {
         existing: String,
         new: String,
     },
+    /// The preview was stopped before this file was looked up.
+    Cancelled,
 }
 
 impl fmt::Display for SkipReason {
@@ -119,6 +121,7 @@ impl fmt::Display for SkipReason {
                 f,
                 "the existing file is as good or better ({existing}) than this one ({new})"
             ),
+            SkipReason::Cancelled => f.write_str("not looked up: the preview was stopped"),
         }
     }
 }
@@ -412,13 +415,45 @@ impl RenameService {
         options: &RenderOptions,
         progress: &(dyn Fn(PlanProgress<'_>) + Sync),
     ) -> Vec<PlanItem> {
+        self.plan_cancellable(inputs, formats, options, progress, &|| false)
+    }
+
+    /// [`Self::plan_with_progress`] that stops looking up files once `cancelled` returns true:
+    /// files not started yet are skipped with [`SkipReason::Cancelled`], the ones being looked
+    /// up are finished.
+    pub fn plan_cancellable(
+        &self,
+        inputs: &[PathBuf],
+        formats: &Formats,
+        options: &RenderOptions,
+        progress: &(dyn Fn(PlanProgress<'_>) + Sync),
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<PlanItem> {
         let files = self.collect(inputs);
         progress(PlanProgress::Files(&files));
-        let music = self.read_music_tags(&files);
+        let music = if cancelled() {
+            MusicTags::default()
+        } else {
+            self.read_music_tags(&files)
+        };
         // In parallel: lookups and ffprobe on a network share take most of the time.
         let mut items = parallel_map_with(
             &files,
-            |f| self.plan_file(f, formats, options, &music),
+            |f| {
+                if cancelled() {
+                    PlanItem {
+                        source: f.clone(),
+                        outcome: PlanOutcome::Skip(SkipReason::Cancelled),
+                        warnings: Vec::new(),
+                        extra: false,
+                        category: None,
+                        matched: None,
+                        released: None,
+                    }
+                } else {
+                    self.plan_file(f, formats, options, &music)
+                }
+            },
             |index, item| progress(PlanProgress::Item(index, item)),
         );
         mark_duplicates(&mut items);
@@ -1420,6 +1455,41 @@ mod tests {
             .map(|(i, item)| format!("{i} {}", item.source.display()))
             .collect();
         assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn a_stopped_plan_skips_the_files_not_looked_up_yet() {
+        let s = service(fs(&["/in/Dark.S01E01.mkv", "/in/Dark.S01E02.mkv"]));
+        let input = [PathBuf::from("/in")];
+        let stopped = s.plan_cancellable(
+            &input,
+            &format("/tv/{n} {s00e00}"),
+            &SLASH,
+            &|_| {},
+            &|| true,
+        );
+        assert_eq!(stopped.len(), 2);
+        assert!(
+            stopped
+                .iter()
+                .all(|i| i.outcome == PlanOutcome::Skip(SkipReason::Cancelled))
+        );
+        let running = s.plan_cancellable(
+            &input,
+            &format("/tv/{n} {s00e00}"),
+            &SLASH,
+            &|_| {},
+            &|| false,
+        );
+        assert!(
+            running
+                .iter()
+                .all(|i| matches!(i.outcome, PlanOutcome::Rename { .. }))
+        );
+        assert_eq!(
+            SkipReason::Cancelled.to_string(),
+            "not looked up: the preview was stopped"
+        );
     }
 
     #[test]

@@ -318,3 +318,4 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
 .watch-options label { display: block; margin: 6px 0; }
 .watch-options textarea { width: 100%; font-family: var(--mono, monospace); }
 button.danger { color: var(--fail); }
+.nested { padding: 8px 12px; border: 1px solid var(--warn); border-radius: 8px; color: var(--warn); }

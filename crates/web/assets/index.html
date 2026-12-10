@@ -79,6 +79,7 @@
           <label class="inline"><input type="checkbox" id="rename-offline"> Offline (no TMDb lookup)</label>
           <span class="grow"></span>
           <button id="rename-preview" class="primary">Preview</button>
+          <button id="rename-cancel" class="hidden" title="Stop looking up; files done so far are kept">Stop</button>
         </div>
         <p class="muted small">Uses the formats from the Formats tab (saved). Nothing is changed until you click Apply. Ctrl+Enter starts the preview.</p>
         <div class="drop-overlay">Drop to add</div>
@@ -96,6 +97,10 @@
           </div>
         </div>
         <p id="rename-note" class="muted small hidden"></p>
+        <div id="rename-nested" class="row nested hidden">
+          <span class="grow"></span>
+          <button id="rename-unpack">Unpack inner archives</button>
+        </div>
         <ul id="rename-post" class="post-report hidden"></ul>
         <div id="rename-undo-row" class="row hidden"><button id="rename-undo">Undo this run</button></div>
         <div id="rename-groups" class="groups"></div>

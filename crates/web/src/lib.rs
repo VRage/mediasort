@@ -200,7 +200,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/plan", post(api::plan))
         .route("/api/plan/start", post(api::plan_start))
         .route("/api/plan/{job}", get(api::plan_progress))
+        .route("/api/plan/{job}/cancel", post(api::plan_cancel))
         .route("/api/candidates", get(api::candidates))
+        .route("/api/archives/unpack", post(api::unpack_nested))
         .route("/api/apply", post(api::apply))
         .route("/api/apply/start", post(api::apply_start))
         .route("/api/apply/{job}", get(api::apply_progress))
@@ -547,7 +549,45 @@ mod tests {
             "the whole plan has the other files too: {plan}"
         );
         assert!(plan["id"].as_u64().is_some());
+        assert_eq!(plan["nested"], json!([]), "no archives inside archives");
         let (code, _) = call(&f.app, Method::GET, "/api/plan/999", None).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_preview_can_be_stopped() {
+        let f = fixture();
+        let input = f.dir.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        for n in 1..=8 {
+            fs::write(input.join(format!("Dark.S01E0{n}.mkv")), b"x").unwrap();
+        }
+        let req = json!({ "inputs": [input.display().to_string()], "series_format": "/tv/{n} {s00e00}", "offline": true });
+        let (_, started) = call(&f.app, Method::POST, "/api/plan/start", Some(req)).await;
+        let job = started["job"].as_u64().unwrap();
+        let (code, body) = call(
+            &f.app,
+            Method::POST,
+            &format!("/api/plan/{job}/cancel"),
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let plan = loop {
+            let (_, view) = call(&f.app, Method::GET, &format!("/api/plan/{job}"), None).await;
+            if view["finished"] == true {
+                break view["plan"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let items = plan["items"].as_array().unwrap();
+        assert_eq!(items.len(), 8, "every file is in the plan: {plan}");
+        assert!(
+            items.iter().all(|i| i["status"] == "rename"
+                || i["reason"] == "not looked up: the preview was stopped"),
+            "{plan}"
+        );
+        let (code, _) = call(&f.app, Method::POST, "/api/plan/999/cancel", None).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
     }
 

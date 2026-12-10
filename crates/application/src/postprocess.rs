@@ -646,6 +646,45 @@ impl PostProcessor {
 
     /// Removes the old folders of moved files that are empty now, and their empty parents.
     /// Deletes archives all of whose media files were unpacked by a move.
+    /// After `archive` was deleted: when it came out of another archive (see
+    /// [`crate::archive::ArchiveFileSystem::unpack_nested`]) and its folder holds nothing else,
+    /// that archive and the folder are deleted too.
+    fn delete_outer(&self, archive: &Path) -> Option<String> {
+        use crate::archive::{UNPACKED_MARKER, is_archive, unpack_folder, volumes};
+        let folder = archive
+            .ancestors()
+            .skip(1)
+            .find(|d| self.fs.exists(&d.join(UNPACKED_MARKER)))?;
+        let marker = folder.join(UNPACKED_MARKER);
+        let rest = self.fs.list_files(folder, true).ok()?;
+        if rest.iter().any(|f| f != &marker) {
+            return None;
+        }
+        let outer = self
+            .fs
+            .list_files(folder.parent()?, false)
+            .ok()?
+            .into_iter()
+            .find(|f| is_archive(f) && unpack_folder(f) == folder)?;
+        let all = volumes(self.fs.as_ref(), &outer);
+        if all.iter().any(|v| self.fs.remove_file(v).is_err()) {
+            return Some(format!("cannot delete {}", outer.display()));
+        }
+        let _ = self.fs.remove_file(&marker);
+        for dir in archive.ancestors().skip(1) {
+            let _ = self.fs.remove_dir(dir);
+            if dir == folder {
+                break;
+            }
+        }
+        Some(format!(
+            "deleted {} it was unpacked from ({} file(s)) and {}",
+            outer.display(),
+            all.len(),
+            folder.display()
+        ))
+    }
+
     fn delete_unpacked(&self, executed: &[(&PlanItem, &ExecResult)]) -> Vec<PostReport> {
         // Archive → (category of an unpacked file, all media files unpacked).
         let mut archives: BTreeMap<PathBuf, (Option<Category>, bool)> = BTreeMap::new();
@@ -683,7 +722,14 @@ impl PostProcessor {
                     })
                     .collect();
                 if failed.is_empty() {
-                    (true, format!("deleted {name} ({} file(s))", volumes.len()))
+                    let outer = self
+                        .delete_outer(&archive)
+                        .map(|m| format!("; {m}"))
+                        .unwrap_or_default();
+                    (
+                        true,
+                        format!("deleted {name} ({} file(s)){outer}", volumes.len()),
+                    )
                 } else {
                     (false, format!("cannot delete {}", failed.join("; ")))
                 }
@@ -1729,6 +1775,54 @@ mod tests {
 
         let off = PostProcessor::new(fs.clone(), only(Category::Series, &[]));
         assert!(run_kept(&off, &items, RenameAction::Move, &["/dl"]).is_empty());
+    }
+
+    #[test]
+    fn archives_unpacked_from_another_archive_take_it_along() {
+        let fs = Arc::new(InMemoryFileSystem::with_files(&[
+            "/dl/Film.tar",
+            "/dl/Film/.mediasort-unpacked",
+            "/dl/Film/Film/film.rar",
+            "/dl/Film/Film/film.r00",
+            "/dl/Keep.tar",
+            "/dl/Keep/.mediasort-unpacked",
+            "/dl/Keep/keep.rar",
+            "/dl/Keep/other.rar",
+        ]));
+        let items = [
+            item(
+                "/dl/Film/Film/film.rar/film.mkv",
+                "/movies/film.mkv",
+                Some(Category::Movie),
+            ),
+            item(
+                "/dl/Keep/keep.rar/keep.mkv",
+                "/movies/keep.mkv",
+                Some(Category::Movie),
+            ),
+        ];
+        let post =
+            PostProcessor::new(fs.clone(), only(Category::Movie, &[])).with_archive_deletion(true);
+        let reports = run_kept(&post, &items, RenameAction::Move, &["/dl"]);
+        let messages: Vec<&str> = reports.iter().map(|r| r.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "deleted /dl/Film/Film/film.rar (2 file(s)); deleted /dl/Film.tar it was unpacked from (1 file(s)) and /dl/Film",
+                "deleted /dl/Keep/keep.rar (1 file(s))"
+            ]
+        );
+        assert_eq!(
+            fs.files(),
+            [
+                "/dl/Keep/.mediasort-unpacked",
+                "/dl/Keep/other.rar",
+                "/dl/Keep.tar"
+            ]
+            .map(PathBuf::from)
+            .to_vec(),
+            "another archive in the folder keeps the tar"
+        );
     }
 
     #[test]

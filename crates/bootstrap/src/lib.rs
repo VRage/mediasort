@@ -127,6 +127,8 @@ pub struct Setup {
     /// The file system the service uses (archives as folders, when enabled); watchers list and
     /// check files with it.
     pub fs: Arc<dyn FileSystem>,
+    /// The archives as folders, when enabled (also unpacks archives inside archives).
+    pub archives: Option<Arc<ArchiveFileSystem>>,
 }
 
 fn parse(kind: &'static str, format: String) -> Result<Format, FormatError> {
@@ -269,6 +271,7 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         Some(archives) => archives.clone(),
         None => local,
     };
+    let archive_fs = archives.clone();
     // Tags, fingerprints and media info of files inside archives come from a temporary copy.
     let tags: Arc<dyn TagReader> = Arc::new(LoftyTagReader);
     let tags: Arc<dyn TagReader> = match &archives {
@@ -346,6 +349,7 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         movies,
         note,
         fs,
+        archives: archive_fs,
     })
 }
 

@@ -388,6 +388,49 @@ pub struct PlanView {
     id: u64,
     note: Option<&'static str>,
     items: Vec<ItemView>,
+    /// Archives holding archives (a split RAR in a tar): unpack them with
+    /// `POST /api/archives/unpack` to rename what is inside.
+    nested: Vec<String>,
+}
+
+/// Archives with archives inside, from the files of a plan.
+fn nested_archives(items: &[PlanItem]) -> Vec<String> {
+    let outer: std::collections::BTreeSet<PathBuf> = items
+        .iter()
+        .filter_map(|i| mediasort_application::archive::archive_of(&i.source))
+        .filter(|(_, inside)| mediasort_application::archive::is_archive_file(inside))
+        .map(|(archive, _)| archive)
+        .collect();
+    outer.iter().map(|a| a.display().to_string()).collect()
+}
+
+#[derive(Deserialize)]
+pub struct UnpackRequest {
+    archives: Vec<String>,
+}
+
+/// Unpacks the archives inside archives next to them; answers with the folders.
+pub async fn unpack_nested(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UnpackRequest>,
+) -> ApiResult<serde_json::Value> {
+    let settings = load_settings(&state)?;
+    blocking(move || {
+        let setup = compose(&settings, &Overrides::default())
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        let archives = setup.archives.ok_or_else(|| {
+            ApiError::bad_request("archives are switched off (Settings → Archives)")
+        })?;
+        let mut folders = Vec::new();
+        for archive in &req.archives {
+            let folder = archives
+                .unpack_nested(Path::new(archive), &mut |_, _| {})
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            folders.push(json!({ "archive": archive, "folder": folder.display().to_string() }));
+        }
+        Ok(Json(json!({ "unpacked": folders })))
+    })
+    .await?
 }
 
 /// Checks a plan request and composes the service for it.
@@ -441,11 +484,12 @@ fn make_plan(
     inputs: &[PathBuf],
     setup: &mediasort_bootstrap::Setup,
     progress: &(dyn Fn(PlanProgress<'_>) + Sync),
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Vec<PlanItem> {
     let mut items =
         setup
             .service
-            .plan_with_progress(inputs, &setup.formats, &setup.options, progress);
+            .plan_cancellable(inputs, &setup.formats, &setup.options, progress, cancelled);
     let extras = setup.service.plan_extras(inputs, &items);
     items.extend(extras);
     items
@@ -493,6 +537,7 @@ fn store_plan(
     note: Option<&'static str>,
 ) -> PlanView {
     let views = items.iter().map(item_view).collect();
+    let nested = nested_archives(&items);
     let id = state.next_plan.fetch_add(1, Ordering::SeqCst) + 1;
     let kept = kept_folders(&mediasort_infra::LocalFileSystem, inputs);
     state
@@ -504,6 +549,7 @@ fn store_plan(
         id,
         note,
         items: views,
+        nested,
     }
 }
 
@@ -514,7 +560,7 @@ pub async fn plan(
     let (inputs, setup) = prepare_plan(&state, req)?;
     let note = setup.note;
     let planned = inputs.clone();
-    let items = blocking(move || make_plan(&planned, &setup, &|_| {})).await?;
+    let items = blocking(move || make_plan(&planned, &setup, &|_| {}, &|| false)).await?;
     Ok(Json(store_plan(&state, items, &inputs, note)))
 }
 
@@ -527,6 +573,8 @@ pub struct PlanJob {
     arrived: Vec<(usize, ItemView)>,
     plan: Option<PlanView>,
     error: Option<String>,
+    /// Set by `POST /api/plan/{job}/cancel`: files not looked up yet are skipped.
+    cancelled: bool,
 }
 
 impl PlanJob {
@@ -575,8 +623,9 @@ pub async fn plan_start(
             }
             PlanProgress::Item(index, item) => lock().arrived.push((index, item_view(item))),
         };
+        let cancelled = || lock().cancelled;
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            make_plan(&inputs, &setup, &progress)
+            make_plan(&inputs, &setup, &progress, &cancelled)
         }));
         match made {
             Ok(items) => {
@@ -587,6 +636,18 @@ pub async fn plan_start(
         }
     });
     Ok(Json(JobView { job: id }))
+}
+
+/// Stops looking up the files of a preview; the plan then holds what was looked up so far.
+pub async fn plan_cancel(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<u64>,
+) -> ApiResult<serde_json::Value> {
+    let job = state
+        .plan_job(id)
+        .ok_or_else(|| ApiError::bad_request(format!("unknown preview {id}")))?;
+    job.lock().expect("plan job lock").cancelled = true;
+    Ok(Json(json!({ "cancelled": true })))
 }
 
 #[derive(Deserialize)]

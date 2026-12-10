@@ -46,7 +46,9 @@ Then open <http://127.0.0.1:8080>. Tabs:
   all of its rows): media files are ticked, other files are not, and only ticked rows are executed.
   Ticked other files move unchanged into the folder most media files of their folder go to. While applying, every
   row shows a progress bar (bytes copied when copying or moving to another drive or share). After a
-  move, folders and files whose media files were all moved are removed from the input list
+  move, folders and files whose media files were all moved are removed from the input list.
+  *Stop* next to *Preview* ends the lookup: files looked up so far keep their result and can be
+  applied, the others are skipped as "not looked up"
 - **Formats**: edit the series, movie and music format with syntax check and live preview on sample
   files (German/English audio, part, subtitle), click bindings to insert them. Each format has a
   collapsible *Post-processing* list (see below): tick built-in steps, add, edit or delete own scripts
@@ -342,6 +344,15 @@ straight to its new place (under a temporary `.mediasort-part` name until it is 
   after a move, once every media file in it was unpacked; post-processing reports it as `archive`.
 - The watcher waits until all volumes stopped changing. Undo deletes the unpacked files while the
   archive still exists.
+- **Samples** (`sample` or `samples` as a word in the file name or in a folder inside the archive)
+  are left out: they are never planned or unpacked.
+- **Archives inside archives** (e.g. a split RAR inside a tar) cannot be read in place. Their files
+  (all volumes) are unpacked into a folder next to the outer archive, named like it without the
+  extension (`Film.tar` → `Film\`), and then read like any other archive. The watcher does this by
+  itself once the outer archive stopped changing (not with the action `test`); the Rename tab shows
+  a hint with *Unpack inner archives*, which unpacks them and previews the folder. With
+  `archives.delete = true` the outer archive and that folder are deleted too, once the archives in
+  it were deleted after a move.
 - `archives.enabled = false` turns this off.
 
 ## Rename files

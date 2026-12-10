@@ -358,13 +358,20 @@ const Rename = {
     if (!inputs.length) { notify("Add a folder or file first."); return; }
     localStorage.setItem("mediasort.lastInput", inputs.join("\n"));
     const btn = $("#rename-preview");
+    const cancel = $("#rename-cancel");
     btn.disabled = true; btn.textContent = "Looking up…";
+    cancel.disabled = false; cancel.textContent = "Stop";
     this.planId = null;
     $("#rename-groups").replaceChildren();
     $("#rename-apply").disabled = true;
     try {
       const { job } = await api("POST", "/api/plan/start", { inputs, kind: $("#rename-kind").value,
         offline: $("#rename-offline").checked, matches: Object.values(this.matches) });
+      cancel.onclick = async () => {
+        cancel.disabled = true; cancel.textContent = "Stopping…";
+        try { await api("POST", `/api/plan/${job}/cancel`); } catch (e) { notify(e.message); }
+      };
+      cancel.classList.remove("hidden");
       // The list grows while the files are looked up; the whole plan replaces it at the end.
       const items = [];
       let since = 0, shown = -1, files = null;
@@ -393,7 +400,10 @@ const Rename = {
         await new Promise(r => setTimeout(r, 300));
       }
     } catch (e) { notify(e.message); }
-    finally { btn.disabled = false; btn.textContent = "Preview"; }
+    finally {
+      btn.disabled = false; btn.textContent = "Preview";
+      cancel.classList.add("hidden"); cancel.onclick = null;
+    }
   },
 
   /** Splits a path into tokens: segments and separators (`\\NAS\a/b` → ["", "\\", "NAS", "\", "a", "/", "b"]). */
@@ -435,6 +445,12 @@ const Rename = {
     const note = $("#rename-note");
     note.textContent = plan.note || "";
     note.classList.toggle("hidden", !plan.note);
+    this.nested = plan.nested || [];
+    $("#rename-nested").classList.toggle("hidden", !this.nested.length);
+    $("#rename-nested span").textContent = this.nested.length
+      ? `${this.nested.map(a => splitPath(a)[1]).join(", ")} hold(s) archives (e.g. a split RAR). `
+        + "They are unpacked into a folder next to it; then their contents can be renamed."
+      : "";
 
     // Group by source folder, in plan order.
     const groups = new Map();
@@ -644,6 +660,19 @@ function fmtBytes(n) {
   return `${n.toFixed(i && n < 10 ? 1 : 0)} ${units[i]}`;
 }
 $("#rename-preview").addEventListener("click", () => Rename.preview());
+$("#rename-unpack").addEventListener("click", async () => {
+  const btn = $("#rename-unpack");
+  btn.disabled = true; btn.textContent = "Unpacking…";
+  try {
+    const r = await api("POST", "/api/archives/unpack", { archives: Rename.nested });
+    // An archive given as input is replaced by its folder.
+    const folders = new Map(r.unpacked.map(u => [u.archive.toLowerCase(), u.folder]));
+    Rename.setPaths(Rename.paths().map(p => folders.get(p.toLowerCase()) || p));
+    notify(`Unpacked to ${r.unpacked.map(u => u.folder).join(", ")}.`, "ok");
+    await Rename.preview();
+  } catch (e) { notify(e.message); }
+  finally { btn.disabled = false; btn.textContent = "Unpack inner archives"; }
+});
 
 // ---- picking another match (TMDb) ----
 

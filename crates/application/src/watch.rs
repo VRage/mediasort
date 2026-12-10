@@ -4,13 +4,14 @@
 //! Docker volumes and Windows, where change notifications are unreliable or missing.
 //! A file counts as complete when its size and modification time did not change for `settle`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use mediasort_format::RenderOptions;
 
+use crate::archive::{ArchiveFileSystem, archive_of, is_archive_file};
 use crate::history::HistoryService;
 use crate::media_files::{MediaKind, companion_video, media_kind};
 use crate::ports::{Clock, FileStat, FileSystem};
@@ -22,6 +23,13 @@ use crate::rename::{ExecResult, Formats, PlanItem, RenameAction, RenameService};
 pub struct WatchEvent {
     pub item: PlanItem,
     pub result: ExecResult,
+}
+
+/// Something a check did besides renaming, e.g. unpacking archives inside an archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchNote {
+    pub ok: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +50,11 @@ pub struct WatchService {
     history: Option<Arc<HistoryService>>,
     post: Option<PostProcessor>,
     post_reports: Vec<PostReport>,
+    /// Unpacks archives inside archives (a split RAR in a tar) once the outer one is complete.
+    archives: Option<Arc<ArchiveFileSystem>>,
+    nested_pending: HashMap<PathBuf, Pending>,
+    nested_done: HashMap<PathBuf, FileStat>,
+    notes: Vec<WatchNote>,
 }
 
 impl WatchService {
@@ -61,7 +74,24 @@ impl WatchService {
             history: None,
             post: None,
             post_reports: Vec::new(),
+            archives: None,
+            nested_pending: HashMap::new(),
+            nested_done: HashMap::new(),
+            notes: Vec::new(),
         }
+    }
+
+    /// Archives inside archives in the watched folders are unpacked next to them (see
+    /// [`ArchiveFileSystem::unpack_nested`]) once the outer archive is complete; the archives
+    /// they hold are then renamed like any other.
+    pub fn with_archives(mut self, archives: Option<Arc<ArchiveFileSystem>>) -> Self {
+        self.archives = archives;
+        self
+    }
+
+    /// What was done besides renaming since the last call.
+    pub fn take_notes(&mut self) -> Vec<WatchNote> {
+        std::mem::take(&mut self.notes)
     }
 
     /// Uses new settings (another rename service, file system, post-processing, settle time)
@@ -72,11 +102,13 @@ impl WatchService {
         rename: RenameService,
         fs: Arc<dyn FileSystem>,
         post: Option<PostProcessor>,
+        archives: Option<Arc<ArchiveFileSystem>>,
         settle: Duration,
     ) {
         self.rename = rename;
         self.fs = fs;
         self.post = post;
+        self.archives = archives;
         self.settle = settle;
     }
 
@@ -99,7 +131,70 @@ impl WatchService {
 
     /// Files seen but not complete yet.
     pub fn pending(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.nested_pending.len()
+    }
+
+    /// Unpacks the archives inside complete archives (not in test mode).
+    fn unpack_nested(&mut self, folders: &[PathBuf], action: RenameAction) {
+        let Some(archives) = self.archives.clone() else {
+            return;
+        };
+        let now = self.clock.now();
+        let mut outer = BTreeSet::new();
+        for folder in folders.iter().filter(|f| self.fs.is_dir(f)) {
+            for file in archives.list_files(folder, true).unwrap_or_default() {
+                if let Some((archive, inside)) = archive_of(&file) {
+                    if is_archive_file(&inside) {
+                        outer.insert(archive);
+                    }
+                }
+            }
+        }
+        self.nested_pending.retain(|a, _| outer.contains(a));
+        self.nested_done.retain(|a, _| outer.contains(a));
+        for archive in outer {
+            let Ok(stat) = archives.stat(&archive) else {
+                continue;
+            };
+            if self.nested_done.get(&archive) == Some(&stat) {
+                continue;
+            }
+            match self.nested_pending.get(&archive) {
+                Some(p) if p.stat == stat => {
+                    if now.duration_since(p.since).unwrap_or_default() < self.settle {
+                        continue;
+                    }
+                }
+                _ => {
+                    self.nested_pending
+                        .insert(archive, Pending { stat, since: now });
+                    continue;
+                }
+            }
+            self.nested_pending.remove(&archive);
+            self.nested_done.insert(archive.clone(), stat);
+            let name = archive.display();
+            let note = if action == RenameAction::Test {
+                WatchNote {
+                    ok: true,
+                    message: format!(
+                        "{name} holds archives: they are unpacked when the action is not test"
+                    ),
+                }
+            } else {
+                match archives.unpack_nested(&archive, &mut |_, _| {}) {
+                    Ok(folder) => WatchNote {
+                        ok: true,
+                        message: format!("unpacked the archives in {name} to {}", folder.display()),
+                    },
+                    Err(e) => WatchNote {
+                        ok: false,
+                        message: format!("cannot unpack the archives in {name}: {e}"),
+                    },
+                }
+            };
+            self.notes.push(note);
+        }
     }
 
     /// Checks the folders once and renames the files that became complete.
@@ -110,6 +205,7 @@ impl WatchService {
         options: &RenderOptions,
         action: RenameAction,
     ) -> Vec<WatchEvent> {
+        self.unpack_nested(folders, action);
         let now = self.clock.now();
         let mut present = HashSet::new();
         for file in self.rename.collect(folders) {
@@ -308,8 +404,13 @@ mod tests {
                 ..Default::default()
             },
         );
-        s.watch
-            .reconfigure(rename, s.fs.clone(), Some(post), Duration::from_secs(0));
+        s.watch.reconfigure(
+            rename,
+            s.fs.clone(),
+            Some(post),
+            None,
+            Duration::from_secs(0),
+        );
         s.clock.advance(1);
         assert!(
             tick(&mut s, RenameAction::Test).is_empty(),
@@ -325,6 +426,87 @@ mod tests {
         let reports = s.watch.take_post_reports();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].step, "touch", "the new post-processing ran");
+    }
+
+    /// `/in/Film.tar` holds a split RAR; unpacking writes the entry name.
+    struct TarWithRar(Arc<InMemoryFileSystem>);
+
+    impl crate::ports::ArchiveReader for TarWithRar {
+        fn entries(
+            &self,
+            archive: &Path,
+        ) -> Result<Vec<crate::ports::ArchiveEntry>, crate::ports::PortError> {
+            if archive != Path::new("/in/Film.tar") {
+                return Err(crate::ports::PortError("not readable".into()));
+            }
+            Ok(["film.rar", "film.r00"]
+                .map(|name| crate::ports::ArchiveEntry {
+                    name: name.into(),
+                    size: 8,
+                })
+                .to_vec())
+        }
+
+        fn extract(
+            &self,
+            _: &Path,
+            entry: &str,
+            target: &Path,
+            _: Option<u64>,
+            _: crate::ports::ProgressFn<'_>,
+        ) -> Result<(), crate::ports::PortError> {
+            self.0.write_file(target, entry.as_bytes()).unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn archives_inside_archives_are_unpacked_once_complete() {
+        let mut s = setup(60);
+        s.fs.set_size("/in/Film.tar", 16);
+        let archives = Arc::new(ArchiveFileSystem::new(
+            s.fs.clone(),
+            Arc::new(TarWithRar(s.fs.clone())),
+            PathBuf::from("/tmp"),
+        ));
+        s.watch.archives = Some(archives.clone());
+
+        tick(&mut s, RenameAction::Move);
+        assert!(s.watch.take_notes().is_empty(), "waits for the tar");
+        assert_eq!(s.watch.pending(), 1);
+        s.clock.advance(60);
+        tick(&mut s, RenameAction::Test);
+        let notes = s.watch.take_notes();
+        assert!(
+            notes[0]
+                .message
+                .contains("unpacked when the action is not test"),
+            "{notes:?}"
+        );
+        assert!(!s.fs.exists(Path::new("/in/Film/film.rar")));
+        tick(&mut s, RenameAction::Move);
+        assert!(s.watch.take_notes().is_empty(), "told once");
+
+        // The tar changes (copied again): now it is unpacked.
+        s.fs.set_size("/in/Film.tar", 17);
+        tick(&mut s, RenameAction::Move);
+        s.clock.advance(60);
+        tick(&mut s, RenameAction::Move);
+        let notes = s.watch.take_notes();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].ok);
+        assert!(
+            notes[0]
+                .message
+                .starts_with("unpacked the archives in /in/Film.tar to /in"),
+            "{notes:?}"
+        );
+        assert!(s.fs.exists(Path::new("/in/Film/film.rar")));
+        assert!(archives.is_unpacked(Path::new("/in/Film.tar")));
+        s.clock.advance(60);
+        tick(&mut s, RenameAction::Move);
+        assert!(s.watch.take_notes().is_empty());
+        assert_eq!(s.watch.pending(), 0);
     }
 
     #[test]
