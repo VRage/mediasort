@@ -84,6 +84,8 @@ pub enum SkipReason {
     },
     /// The preview was stopped before this file was looked up.
     Cancelled,
+    /// The format uses `{drive}` but no drive is set.
+    NoDrive,
 }
 
 impl fmt::Display for SkipReason {
@@ -122,6 +124,9 @@ impl fmt::Display for SkipReason {
                 "the existing file is as good or better ({existing}) than this one ({new})"
             ),
             SkipReason::Cancelled => f.write_str("not looked up: the preview was stopped"),
+            SkipReason::NoDrive => {
+                f.write_str("the format uses {drive}, but no drive is set (Formats tab → Drives)")
+            }
         }
     }
 }
@@ -316,6 +321,8 @@ pub struct RenameService {
     /// Matches picked by the user: (category, title key) → database id.
     matches: HashMap<(Category, String), u64>,
     conflict: Conflict,
+    /// The target drive for `{drive}`.
+    drive: Option<String>,
 }
 
 impl RenameService {
@@ -335,7 +342,15 @@ impl RenameService {
             audio_identifier: None,
             matches: HashMap::new(),
             conflict: Conflict::Skip,
+            drive: None,
         }
+    }
+
+    /// The target drive formats use as `{drive}` (e.g. `\\NAS\Movies`); a format with
+    /// `{drive}` skips its files while none is set.
+    pub fn with_drive(mut self, drive: Option<String>) -> Self {
+        self.drive = drive.filter(|d| !d.trim().is_empty());
+        self
     }
 
     /// What to do with targets that already exist.
@@ -693,6 +708,9 @@ impl RenameService {
                 return PlanOutcome::Skip(reason);
             }
         };
+        if self.drive.is_none() && format.binding_names().contains("drive") {
+            return PlanOutcome::Skip(SkipReason::NoDrive);
+        }
         *category = Some(match identified {
             Identified::Episode(_) => Category::Series,
             Identified::Movie(_) => Category::Movie,
@@ -748,6 +766,7 @@ impl RenameService {
             },
             original_name: path.file_stem().map(|s| s.to_string_lossy().into_owned()),
             extension: Some(ext.clone()),
+            drive: self.drive.clone(),
         };
         let bindings = match identified {
             Identified::Episode(episode) => episode_bindings(episode, media, file),
@@ -1455,6 +1474,28 @@ mod tests {
             .map(|(i, item)| format!("{i} {}", item.source.display()))
             .collect();
         assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn the_drive_binding_comes_from_the_chosen_drive() {
+        let input = [PathBuf::from("/in")];
+        let format = format("{drive}/Serien/{n} {s00e00}");
+        let without = service(fs(&["/in/Dark.S01E01.mkv"])).plan(&input, &format, &SLASH);
+        assert_eq!(without[0].outcome, PlanOutcome::Skip(SkipReason::NoDrive));
+        let with = service(fs(&["/in/Dark.S01E01.mkv"]))
+            .with_drive(Some("//NAS/Movies".into()))
+            .plan(&input, &format, &SLASH);
+        assert!(
+            matches!(&with[0].outcome, PlanOutcome::Rename { target, .. }
+                if target == Path::new("//NAS/Movies/Serien/Dark S01E01.mkv")),
+            "{:?}",
+            with[0].outcome
+        );
+        let empty = service(fs(&["/in/Dark.S01E01.mkv"])).with_drive(Some(" ".into()));
+        assert_eq!(
+            empty.plan(&input, &format, &SLASH)[0].outcome,
+            PlanOutcome::Skip(SkipReason::NoDrive)
+        );
     }
 
     #[test]

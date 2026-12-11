@@ -127,6 +127,7 @@ const Watch = {
       kinds[f.kind] || f.kind,
       `every ${f.interval} s, after ${f.settle} s unchanged`,
       own ? `${own} own format(s)` : null,
+      Drives.list.length ? `drive ${f.drive || Drives.list[0]}` : null,
       f.pending ? `${f.pending} file(s) waiting` : null,
     ].filter(Boolean).join(" · ");
   },
@@ -171,6 +172,7 @@ const Watch = {
       h("div", { class: "grid2" },
         h("label", {}, "Check every (s)", h("input", { name: "interval", type: "number", min: 1, value: f.interval })),
         h("label", {}, "Wait unchanged (s)", h("input", { name: "settle", type: "number", min: 0, value: f.settle }))),
+      h("label", {}, "Drive ", h("code", {}, "{drive}"), Drives.select(f.drive || "")),
       format("series", "Series"),
       format("movie", "Movie"),
       format("music", "Music"),
@@ -195,6 +197,7 @@ const Watch = {
         series_format: form.elements.series_format.value.trim(),
         movie_format: form.elements.movie_format.value.trim(),
         music_format: form.elements.music_format.value.trim(),
+        drive: form.elements.drive.value,
       };
       if (await this.update(changed)) {
         this.open = null;
@@ -366,7 +369,8 @@ const Rename = {
     $("#rename-apply").disabled = true;
     try {
       const { job } = await api("POST", "/api/plan/start", { inputs, kind: $("#rename-kind").value,
-        offline: $("#rename-offline").checked, matches: Object.values(this.matches) });
+        offline: $("#rename-offline").checked, matches: Object.values(this.matches),
+        drive: Drives.list.length ? $("#rename-drive").value : null });
       cancel.onclick = async () => {
         cancel.disabled = true; cancel.textContent = "Stopping…";
         try { await api("POST", `/api/plan/${job}/cancel`); } catch (e) { notify(e.message); }
@@ -790,8 +794,37 @@ window.mediasortDragging = on => {
 };
 
 // ---------- formats ----------
+// ---------- drives ({drive}) ----------
+const Drives = {
+  list: [],
+
+  async load() {
+    try { this.set((await api("GET", "/api/settings")).drives || []); } catch (e) { /* keep */ }
+  },
+
+  set(list) {
+    this.list = list;
+    $$(".drive-choice").forEach(l => l.classList.toggle("hidden", !list.length));
+    const fill = (select, value) => {
+      select.replaceChildren(...list.map(d => h("option", { value: d }, d)));
+      select.value = list.includes(value) ? value : (list[0] || "");
+    };
+    fill($("#sample-drive"), $("#sample-drive").value);
+    fill($("#rename-drive"), localStorage.getItem("mediasort.drive") || "");
+  },
+
+  /** Choice for a watched folder: "" = the first drive. */
+  select(current) {
+    return h("select", { name: "drive" },
+      h("option", { value: "", selected: !current }, this.list.length ? `Default (${this.list[0]})` : "Default (none set)"),
+      ...this.list.map(d => h("option", { value: d, selected: current === d }, d)),
+      current && !this.list.includes(current) ? h("option", { value: current, selected: true }, `${current} (not in the list)`) : null);
+  },
+};
+$("#rename-drive").addEventListener("change", e => localStorage.setItem("mediasort.drive", e.target.value));
+
 const BINDINGS = [
-  ["n", "name"], ["y", "year"], ["ny", "name (year)"], ["t", "episode title"], ["s00e00", "S01E02"],
+  ["drive", "target drive (Drives)"], ["n", "name"], ["y", "year"], ["ny", "name (year)"], ["t", "episode title"], ["s00e00", "S01E02"],
   ["sxe", "1x02"], ["s", "season"], ["s00", "season 01"], ["e", "episode"], ["absolute", "absolute no."], ["airdate", "air date 2017-12-01"],
   ["localize.de.n", "German name"], ["localize.de.t", "German title"], ["collection", "movie collection"],
   ["vf", "1080p"], ["hdr", "HDR10 / Dolby Vision"], ["ac", "audio codec"], ["vc", "video codec"],
@@ -811,12 +844,15 @@ const Formats = {
     if (this.saved) return;
     try {
       const s = await api("GET", "/api/settings");
-      this.saved = { "formats.series": s.series_format, "formats.movie": s.movie_format, "formats.music": s.music_format };
+      this.saved = { "formats.series": s.series_format, "formats.movie": s.movie_format, "formats.music": s.music_format,
+        "drives.paths": s.drives.join("\n") };
+      Drives.set(s.drives);
       this.reset();
     } catch (e) { notify(e.message); }
   },
 
   reset() {
+    $("#drives").value = this.saved["drives.paths"];
     for (const card of $$(".format-card")) {
       $("textarea", card).value = this.saved[card.dataset.key];
       this.update(card);
@@ -829,6 +865,7 @@ const Formats = {
       german_audio: $("#sample-german").checked,
       part: Number.isFinite(part) ? part : null,
       subtitle: $("#sample-subtitle").value || null,
+      drive: $("#sample-drive").value || null,
     };
   },
 
@@ -869,10 +906,16 @@ const Formats = {
       const value = $("textarea", card).value;
       if (value !== this.saved[card.dataset.key]) changes[card.dataset.key] = value;
     }
+    const drives = $("#drives").value.split(/\r?\n/).map(d => d.trim()).filter(Boolean).join("\n");
+    if (drives !== this.saved["drives.paths"]) changes["drives.paths"] = drives;
     if (!Object.keys(changes).length) { notify("Nothing changed.", "ok"); return; }
     try {
       const s = await api("PUT", "/api/settings", changes);
-      this.saved = { "formats.series": s.series_format, "formats.movie": s.movie_format, "formats.music": s.music_format };
+      this.saved = { "formats.series": s.series_format, "formats.movie": s.movie_format, "formats.music": s.music_format,
+        "drives.paths": s.drives.join("\n") };
+      Drives.set(s.drives);
+      $("#drives").value = this.saved["drives.paths"];
+      Watch.last = null;
       $$(".format-card").forEach(c => this.update(c));
       notify("Formats saved.", "ok");
     } catch (e) { notify(e.message); }
@@ -894,7 +937,7 @@ for (const card of $$(".format-card")) {
   area.addEventListener("input", update);
   area.addEventListener("focus", () => { Formats.focused = area; });
 }
-["#sample-german", "#sample-part", "#sample-subtitle"].forEach(sel =>
+["#sample-german", "#sample-part", "#sample-subtitle", "#sample-drive"].forEach(sel =>
   $(sel).addEventListener("input", () => $$(".format-card").forEach(c => Formats.update(c))));
 $("#formats-save").addEventListener("click", () => Formats.save());
 $("#formats-reset").addEventListener("click", () => Formats.reset());
@@ -1193,6 +1236,7 @@ function openFromHash() {
 }
 window.addEventListener("hashchange", openFromHash);
 openFromHash();
+Drives.load();
 Watch.refresh();
 Watch.pollLog();
 setInterval(() => Watch.refresh(), 3000);

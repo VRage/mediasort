@@ -32,6 +32,7 @@ fn file(options: SampleOptions, extension: &str) -> FileContext {
         } else {
             extension.into()
         }),
+        drive: None,
     }
 }
 

@@ -60,6 +60,9 @@ pub struct ProcessArgs {
     /// (default: rename.conflict from the settings)
     #[arg(long, value_parser = ["skip", "better", "replace"])]
     pub conflict: Option<String>,
+    /// Target drive for {drive} in the formats (default: the first of drives.paths)
+    #[arg(long)]
+    pub drive: Option<String>,
     /// Set from the settings file's folder, not on the command line.
     #[arg(skip)]
     pub cache_dir: Option<PathBuf>,
@@ -135,6 +138,7 @@ pub(crate) fn overrides(args: &ProcessArgs, kind: Kind) -> Result<Overrides> {
         kind,
         cache_dir: args.cache_dir.clone(),
         conflict: args.conflict.clone(),
+        drive: args.drive.clone(),
     })
 }
 

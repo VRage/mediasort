@@ -81,6 +81,8 @@ pub struct Overrides {
     pub cache_dir: Option<PathBuf>,
     /// Conflict handling instead of `rename.conflict` from the settings.
     pub conflict: Option<String>,
+    /// Target drive for `{drive}` instead of the first of `drives.paths`.
+    pub drive: Option<String>,
 }
 
 impl Overrides {
@@ -92,6 +94,7 @@ impl Overrides {
         self.series_format = self.series_format.or_else(|| pick(&folder.series_format));
         self.movie_format = self.movie_format.or_else(|| pick(&folder.movie_format));
         self.music_format = self.music_format.or_else(|| pick(&folder.music_format));
+        self.drive = self.drive.or_else(|| pick(&folder.drive));
         Ok(self)
     }
 }
@@ -288,6 +291,13 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
                 .unwrap_or(&settings.rename.conflict)
                 .parse()
                 .unwrap_or_default(),
+        )
+        .with_drive(
+            overrides
+                .drive
+                .clone()
+                .filter(|d| !d.trim().is_empty())
+                .or_else(|| settings.drives.paths.first().cloned()),
         );
     if settings.musicbrainz.enabled && !overrides.offline {
         let mut musicbrainz = MusicBrainzResolver::new(Arc::new(UreqHttpClient::new()));

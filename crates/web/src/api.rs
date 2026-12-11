@@ -118,6 +118,8 @@ pub struct SettingsView {
     kodi_user: String,
     has_kodi_password: bool,
     chmod: String,
+    /// Target drives for `{drive}`; the first is the default.
+    drives: Vec<String>,
 }
 
 fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
@@ -152,6 +154,7 @@ fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
         kodi_user: s.refresh.kodi_user.clone(),
         has_kodi_password: !s.refresh.kodi_password.is_empty(),
         chmod: s.chmod.mode.clone(),
+        drives: s.drives.paths.clone(),
     }
 }
 
@@ -220,6 +223,9 @@ pub struct PreviewRequest {
     part: Option<u32>,
     #[serde(default)]
     subtitle: Option<String>,
+    /// Target drive for `{drive}`.
+    #[serde(default)]
+    drive: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -266,15 +272,18 @@ pub async fn preview(Json(req): Json<PreviewRequest>) -> ApiResult<PreviewView> 
     };
     let rendered = match req.kind.as_str() {
         "episode" => {
-            let (e, m, f) = sample_episode(options);
+            let (e, m, mut f) = sample_episode(options);
+            f.drive = req.drive.clone();
             preview_episode(&req.format, e, Some(m), f, &render)
         }
         "movie" => {
-            let (mv, m, f) = sample_movie(options);
+            let (mv, m, mut f) = sample_movie(options);
+            f.drive = req.drive.clone();
             preview_movie(&req.format, mv, Some(m), f, &render)
         }
         "music" => {
-            let (t, m, f) = sample_track(options);
+            let (t, m, mut f) = sample_track(options);
+            f.drive = req.drive.clone();
             preview_track(&req.format, t, Some(m), f, &render)
         }
         other => {
@@ -331,6 +340,9 @@ pub struct PlanRequest {
     /// Matches the user picked instead of the search result.
     #[serde(default)]
     matches: Vec<MatchPick>,
+    /// Target drive for `{drive}` (empty: the first of the Formats tab).
+    #[serde(default)]
+    drive: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -465,6 +477,7 @@ fn prepare_plan(
         offline: req.offline,
         kind,
         cache_dir: Some(mediasort_bootstrap::cache_dir(&state.config_path)),
+        drive: req.drive.filter(|d| !d.trim().is_empty()),
         ..Default::default()
     };
     let mut matches = HashMap::new();

@@ -37,7 +37,7 @@ Then open <http://127.0.0.1:8080>. Tabs:
 - **Watcher**: the watched folders. *Add folder…* picks one in a folder dialog; every folder has
   its own options (*Options*): action (move, copy, hard link, test), check interval, how long a
   file must stay unchanged, *Treat as* (automatic, series, movie, music, like in the Rename tab) and
-  own series/movie/music formats (empty = the Formats tab). Each folder can be started, stopped and
+  own series/movie/music formats (empty = the Formats tab) and the *Drive* for `{drive}`. Each folder can be started, stopped and
   removed on its own; below is the live activity log
 - **Rename**: one or more folders/files (type, browse or drop them), choose automatic / series /
   movie, preview the new names, then move/copy/hard-link. The preview is grouped by source folder
@@ -51,7 +51,11 @@ Then open <http://127.0.0.1:8080>. Tabs:
   applied, the others are skipped as "not looked up"
 - **Formats**: edit the series, movie and music format with syntax check and live preview on sample
   files (German/English audio, part, subtitle), click bindings to insert them. Each format has a
-  collapsible *Post-processing* list (see below): tick built-in steps, add, edit or delete own scripts
+  collapsible *Post-processing* list (see below): tick built-in steps, add, edit or delete own scripts.
+  *Drives* lists target drives, one per line (e.g. `\\NAS\Movies` and `\\ExternDrive\Movies`).
+  A format that starts with `{drive}` (`{drive}\Serien\{n}\…`) goes to the drive chosen per
+  watched folder (*Options* → *Drive*) or in the Rename tab (*Drive*); the first one is the
+  default. CLI: `rename --drive <PATH>`, config: `[drives] paths = [...]`
 - **Settings**: language, translations, TMDb key, ffprobe, post-processing, UI password
 
 `serve --watch` also starts the watched folders that are not stopped. By default the UI only listens on this

@@ -39,6 +39,15 @@ pub struct Settings {
     pub refresh: Refresh,
     pub chmod: Chmod,
     pub archives: Archives,
+    pub drives: Drives,
+}
+
+/// Target drives for `{drive}`: one is chosen per watched folder and in the Rename tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Drives {
+    /// E.g. `\\NAS\Movies` and `\\ExternDrive\Movies`; the first is the default.
+    pub paths: Vec<String>,
 }
 
 /// Media servers the `refresh` step asks to scan their libraries; empty URL = not used.
@@ -324,6 +333,8 @@ pub struct WatchFolder {
     pub series_format: String,
     pub movie_format: String,
     pub music_format: String,
+    /// Target drive for `{drive}`; empty = the first of `[drives]`.
+    pub drive: String,
 }
 
 impl Default for WatchFolder {
@@ -338,6 +349,7 @@ impl Default for WatchFolder {
             series_format: String::new(),
             movie_format: String::new(),
             music_format: String::new(),
+            drive: String::new(),
         }
     }
 }
@@ -512,6 +524,11 @@ music = '{n}/{album}{" ("+y+")"}/{pi.pad(2)+" - "}{t}'
 # files go to a ".mediasort-replaced" folder next to them; undo puts them back.
 conflict = "skip"
 
+[drives]
+# Target drives for {drive} in the formats, e.g. ['\\NAS\Movies', '\\ExternDrive\Movies'].
+# The first is used unless a watched folder or the Rename tab chooses another one.
+paths = []
+
 [archives]
 # Look into RAR (also split into volumes), ZIP and 7z archives: their media files are planned like
 # any other file and unpacked to their new place when moved, copied or linked.
@@ -682,6 +699,7 @@ pub const KEYS: &[&str] = &[
     "anime.source",
     "anime.title",
     "ffprobe.path",
+    "drives.paths",
     "web.listen",
     "web.password",
     "refresh.jellyfin_url",
@@ -720,6 +738,13 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
             let l = Language::find(new_value)
                 .ok_or_else(|| SettingsError(format!("unknown language '{new_value}'")))?;
             value(l.iso2())
+        }
+        "drives.paths" => {
+            let mut array = Array::new();
+            for path in new_value.lines().map(str::trim).filter(|p| !p.is_empty()) {
+                array.push(path);
+            }
+            value(array)
         }
         "general.localize" => {
             let mut array = Array::new();
@@ -872,6 +897,7 @@ fn write_watchers(path: &Path, watchers: &[WatchFolder]) -> Result<(), SettingsE
             ("series_format", &w.series_format),
             ("movie_format", &w.movie_format),
             ("music_format", &w.music_format),
+            ("drive", &w.drive),
         ] {
             if !format.trim().is_empty() {
                 t[key] = value(format.as_str());
@@ -1224,6 +1250,29 @@ mod tests {
         assert!(!add_watch_folder(&path, r"D:\Downloads").unwrap());
         assert!(add_watch_folder(&path, " ").is_err());
         assert_eq!(load(&path).unwrap().watchers.len(), 1);
+    }
+
+    #[test]
+    fn drives_are_one_per_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        init(&path, false).unwrap();
+        assert!(load(&path).unwrap().drives.paths.is_empty());
+        set(&path, "drives.paths", "\\\\NAS\\Movies\n\n D:\\Media \n").unwrap();
+        assert_eq!(
+            load(&path).unwrap().drives.paths,
+            vec!["\\\\NAS\\Movies", "D:\\Media"]
+        );
+        add_watch_folder(&path, "D:/in").unwrap();
+        update_watch_folder(
+            &path,
+            &WatchFolder {
+                drive: "D:\\Media".into(),
+                ..WatchFolder::new("D:/in")
+            },
+        )
+        .unwrap();
+        assert_eq!(load(&path).unwrap().watchers[0].drive, "D:\\Media");
     }
 
     #[test]

@@ -4,6 +4,18 @@
 /// colons become ` - `. Path separators are kept, so `{'/Season '+s}` can still create folders.
 pub fn sanitize_value(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
+    // A value that is a path on a drive (`D:\Media`, e.g. `{drive}`) keeps its drive letter.
+    let b = value.as_bytes();
+    let value = if b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+    {
+        out.push_str(&value[..2]);
+        &value[2..]
+    } else {
+        value
+    };
     let mut chars = value.chars().peekable();
     while let Some(c) = chars.next() {
         match c {

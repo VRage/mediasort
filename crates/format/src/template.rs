@@ -247,6 +247,23 @@ mod tests {
     }
 
     #[test]
+    fn a_path_value_keeps_its_drive_letter() {
+        let b = MapBindings::new()
+            .with("drive", "D:\\Media\\Serien")
+            .with("unc", "\\\\NAS\\Movies")
+            .with("n", "Dark: Season");
+        let f = |t: &str| {
+            Format::parse(t)
+                .unwrap()
+                .render_with(&b, MethodRegistry::shared(), &SLASH)
+                .path
+        };
+        assert_eq!(f("{drive}/{n}"), "D:/Media/Serien/Dark - Season");
+        assert_eq!(f("{unc}/{n}"), "//NAS/Movies/Dark - Season");
+        assert_eq!(f("{n}"), "Dark - Season");
+    }
+
+    #[test]
     fn parse_segments() {
         let f = Format::parse("a{n}b").unwrap();
         assert_eq!(f.source(), "a{n}b");
