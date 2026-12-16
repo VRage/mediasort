@@ -335,6 +335,7 @@ const Rename = {
   setPaths(paths) {
     $("#rename-input").value = paths.join("\n");
     $("#rename-input").rows = Math.min(Math.max(paths.length, 2), 8);
+    if (this.ready) Custom.update();
   },
 
   /**
@@ -356,21 +357,27 @@ const Rename = {
     localStorage.setItem("mediasort.lastInput", kept.join("\n"));
   },
 
+  /** What a plan is made from. */
+  request(inputs) {
+    return { inputs, ...Custom.request(), offline: $("#rename-offline").checked,
+      matches: Object.values(this.matches), drive: Drives.list.length ? $("#rename-drive").value : null };
+  },
+
   async preview() {
     const inputs = this.paths();
     if (!inputs.length) { notify("Add a folder or file first."); return; }
+    if (Custom.active() && !Custom.format().trim()) { notify("Enter a custom format first."); return; }
     localStorage.setItem("mediasort.lastInput", inputs.join("\n"));
     const btn = $("#rename-preview");
     const cancel = $("#rename-cancel");
     btn.disabled = true; btn.textContent = "Looking up…";
     cancel.disabled = false; cancel.textContent = "Stop";
     this.planId = null;
+    this.naming = Custom.signature();
     $("#rename-groups").replaceChildren();
     $("#rename-apply").disabled = true;
     try {
-      const { job } = await api("POST", "/api/plan/start", { inputs, kind: $("#rename-kind").value,
-        offline: $("#rename-offline").checked, matches: Object.values(this.matches),
-        drive: Drives.list.length ? $("#rename-drive").value : null });
+      const { job } = await api("POST", "/api/plan/start", this.request(inputs));
       cancel.onclick = async () => {
         cancel.disabled = true; cancel.textContent = "Stopping…";
         try { await api("POST", `/api/plan/${job}/cancel`); } catch (e) { notify(e.message); }
@@ -570,7 +577,11 @@ const Rename = {
       ? `${chosen} of ${items.length - skipped} selected` + (skipped ? `, ${skipped} skipped` : "")
         + (others ? ` · ${others} other file(s)` : "")
       : "No media files found";
-    if (!this.applied) $("#rename-apply").disabled = chosen === 0 || this.loading;
+    if (this.applied) return;
+    // The list was made with another custom format: applying it would not give the shown result.
+    const outdated = !this.loading && this.naming !== Custom.signature();
+    $("#rename-apply").disabled = chosen === 0 || this.loading || outdated;
+    if (outdated) $("#rename-summary").textContent += " · format changed, click Preview again";
   },
 
   async apply() {
@@ -869,31 +880,36 @@ const Formats = {
     };
   },
 
+  /** Shows a syntax error with a caret below the position. */
+  showError(card, format, { error, column }) {
+    const check = $(".check", card);
+    const caret = $(".caret-line", card);
+    check.textContent = "✗ " + error;
+    check.className = "check bad";
+    caret.textContent = column != null && !format.includes("\n") ? format + "\n" + " ".repeat(column) + "^" : "";
+    caret.classList.toggle("hidden", !caret.textContent);
+    $(".path", card).textContent = "–";
+    $(".empty-blocks", card).replaceChildren();
+  },
+
+  showBlocks(card, blocks) {
+    $(".empty-blocks", card).replaceChildren(...blocks.map(b =>
+      h("li", {}, "Empty: ", h("code", {}, b.block), " – ", b.error)));
+  },
+
   async update(card) {
     const format = $("textarea", card).value;
     const check = $(".check", card);
     const caret = $(".caret-line", card);
     try {
       const p = await api("POST", "/api/format/preview", { format, kind: card.dataset.kind, ...this.sample() });
-      if (!p.check.ok) {
-        check.textContent = "✗ " + p.check.error;
-        check.className = "check bad";
-        const lines = format.split("\n");
-        caret.textContent = p.check.column != null && lines.length === 1
-          ? format + "\n" + " ".repeat(p.check.column) + "^"
-          : "";
-        caret.classList.toggle("hidden", !caret.textContent);
-        $(".path", card).textContent = "–";
-        $(".empty-blocks", card).replaceChildren();
-        return;
-      }
+      if (!p.check.ok) { this.showError(card, format, p.check); return; }
       const changed = format !== this.saved[card.dataset.key];
       check.textContent = (p.warning ? "⚠ " + p.warning : "✓ valid") + (changed ? " · not saved" : "");
       check.className = p.warning ? "check bad" : "check ok";
       caret.classList.add("hidden");
       $(".path", card).textContent = p.path || "(empty)";
-      $(".empty-blocks", card).replaceChildren(...p.empty_blocks.map(b =>
-        h("li", {}, "Empty: ", h("code", {}, b.block), " – ", b.error)));
+      this.showBlocks(card, p.empty_blocks);
     } catch (e) {
       check.textContent = e.message;
       check.className = "check bad";
@@ -923,12 +939,17 @@ const Formats = {
 
   insert(text) {
     const area = this.focused || $(".format-card textarea");
+    this.insertInto(area, text);
+    this.update(area.closest(".format-card"));
+  },
+
+  /** Puts `{text}` at the cursor of a format box. */
+  insertInto(area, text) {
     const snippet = `{${text}}`;
     const { selectionStart: a, selectionEnd: b, value } = area;
     area.value = value.slice(0, a) + snippet + value.slice(b);
     area.focus();
     area.selectionStart = area.selectionEnd = a + snippet.length;
-    this.update(area.closest(".format-card"));
   },
 };
 for (const card of $$(".format-card")) {
@@ -941,6 +962,122 @@ for (const card of $$(".format-card")) {
   $(sel).addEventListener("input", () => $$(".format-card").forEach(c => Formats.update(c))));
 $("#formats-save").addEventListener("click", () => Formats.save());
 $("#formats-reset").addEventListener("click", () => Formats.reset());
+
+// ---------- custom format in the Rename tab ("Treat as" → "Custom format…") ----------
+const Custom = {
+  /** Inputs (as text) the file choice was made for. */
+  listed: null,
+  run: 0,
+
+  active() { return $("#rename-kind").value === "custom"; },
+  format() { return $("#custom-format").value; },
+
+  /** The part of a plan request that says how files are named. */
+  request() {
+    return this.active()
+      ? { kind: $("#custom-kind").value, custom_format: this.format() }
+      : { kind: $("#rename-kind").value };
+  },
+
+  /** Changes when a shown preview no longer fits the custom format. */
+  signature() { return this.active() ? JSON.stringify(this.request()) : ""; },
+
+  async toggle() {
+    $("#rename-custom").classList.toggle("hidden", !this.active());
+    if (this.active() && !this.format()) await this.startFrom("series_format");
+    else this.changed();
+  },
+
+  /** Copies a saved format into the box. */
+  async startFrom(key) {
+    try { $("#custom-format").value = (await api("GET", "/api/settings"))[key]; } catch (e) { notify(e.message); }
+    this.changed();
+  },
+
+  changed() {
+    localStorage.setItem("mediasort.customFormat", this.format());
+    localStorage.setItem("mediasort.customKind", $("#custom-kind").value);
+    if (Rename.planId != null && !Rename.applied) Rename.updateSelection();
+    this.update();
+  },
+
+  fillFiles(files) {
+    const select = $("#custom-file");
+    const current = select.value;
+    select.replaceChildren(...files.map(f => h("option", { value: f, title: f }, splitPath(f)[1])));
+    if (files.includes(current)) select.value = current;
+    $(".custom-file").classList.toggle("hidden", !files.length);
+  },
+
+  /** Checks the syntax, then shows the name of a real file (or of the sample without one). */
+  async update() {
+    if (!this.active()) return;
+    const run = ++this.run;
+    const card = $("#rename-custom");
+    const format = this.format();
+    const check = $(".check", card);
+    const path = $(".path", card);
+    const label = $(".preview .label", card);
+    const inputs = Rename.paths();
+    const listing = inputs.join("\n");
+    if (listing !== this.listed) { this.listed = null; this.fillFiles([]); }
+    if (!format.trim()) { Formats.showError(card, format, { error: "Enter a format" }); return; }
+    try {
+      const kind = $("#custom-kind").value;
+      const p = await api("POST", "/api/format/preview", { format, german_audio: true,
+        kind: { movie: "movie", music: "music" }[kind] || "episode",
+        drive: Drives.list.length ? $("#rename-drive").value : null });
+      if (run !== this.run) return;
+      if (!p.check.ok) { Formats.showError(card, format, p.check); return; }
+      $(".caret-line", card).classList.add("hidden");
+      const show = (text, blocks, warning, name) => {
+        check.textContent = warning ? "⚠ " + warning : "✓ valid";
+        check.className = warning ? "check bad" : "check ok";
+        path.textContent = text;
+        label.textContent = name;
+        Formats.showBlocks(card, blocks);
+      };
+      if (!inputs.length) { show(p.path || "(empty)", p.empty_blocks, p.warning, "Sample"); return; }
+      check.textContent = "looking up…";
+      check.className = "check";
+      const source = this.listed === null ? null : $("#custom-file").value;
+      const r = await api("POST", "/api/plan/try", { ...Rename.request(inputs), source });
+      if (run !== this.run) return;
+      if (source === null) { this.listed = listing; this.fillFiles(r.files); }
+      if (!r.item) { show(p.path || "(empty)", p.empty_blocks, p.warning || "no media files in the list", "Sample"); return; }
+      show(r.item.target || `skipped: ${r.item.reason}`, r.item.empty_blocks,
+        p.warning || r.item.warnings.join("; "), "Result");
+    } catch (e) {
+      if (run !== this.run) return;
+      check.textContent = e.message;
+      check.className = "check bad";
+      path.textContent = "–";
+      Formats.showBlocks(card, []);
+    }
+  },
+};
+{
+  $("#custom-format").value = localStorage.getItem("mediasort.customFormat") || "";
+  $("#custom-kind").value = localStorage.getItem("mediasort.customKind") || "auto";
+  const changed = debounce(() => Custom.changed(), 300);
+  $("#rename-kind").addEventListener("change", () => Custom.toggle());
+  $("#custom-format").addEventListener("input", changed);
+  $("#custom-format").addEventListener("keydown", e => { if (e.key === "Enter" && e.ctrlKey) Rename.preview(); });
+  $("#custom-kind").addEventListener("change", () => Custom.changed());
+  $("#custom-file").addEventListener("change", () => Custom.update());
+  $("#custom-from").addEventListener("change", e => {
+    if (e.target.value) Custom.startFrom(e.target.value);
+    e.target.value = "";
+  });
+  for (const id of ["#rename-drive", "#rename-offline"]) $(id).addEventListener("change", () => Custom.update());
+  $("#rename-input").addEventListener("input", debounce(() => Custom.update(), 600));
+  $("#custom-bindings").replaceChildren(...BINDINGS.map(([code, label]) =>
+    h("button", { type: "button", onclick: () => { Formats.insertInto($("#custom-format"), code); Custom.changed(); } },
+      code, h("span", {}, label))));
+  Rename.ready = true;
+  Custom.toggle();
+}
+
 // ---------- post-processing (inside the format cards) ----------
 const Post = {
   cfg: null,

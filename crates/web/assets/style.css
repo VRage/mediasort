@@ -200,7 +200,11 @@ table.plan { width: 100%; border-collapse: collapse; }
 }
 
 /* formats */
-.format-card textarea { font-size: 13px; line-height: 1.5; }
+.format-card textarea, .custom-format textarea { font-size: 13px; line-height: 1.5; }
+.custom-format { border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin: 10px 0; }
+.custom-format .cheatsheet { margin-top: 10px; }
+.custom-format .custom-file { min-width: 0; max-width: 100%; }
+.custom-format .custom-file select { min-width: 0; max-width: 420px; text-overflow: ellipsis; }
 .check { font-size: 12.5px; }
 
 /* History */

@@ -343,7 +343,29 @@ pub struct PlanRequest {
     /// Target drive for `{drive}` (empty: the first of the Formats tab).
     #[serde(default)]
     drive: Option<String>,
+    /// One format for every file of this run instead of the saved ones ("Custom format").
+    #[serde(default)]
+    custom_format: Option<String>,
 }
+
+#[derive(Deserialize)]
+pub struct TryRequest {
+    #[serde(flatten)]
+    plan: PlanRequest,
+    /// The file to name; without it the first media file of the inputs.
+    #[serde(default)]
+    source: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct TryView {
+    /// Media files to choose from (the first [`MAX_TRY_FILES`]); only without `source`.
+    files: Vec<String>,
+    /// The result; `null` when the inputs have no media file.
+    item: Option<ItemView>,
+}
+
+const MAX_TRY_FILES: usize = 200;
 
 #[derive(Deserialize)]
 pub struct MatchPick {
@@ -470,10 +492,20 @@ fn prepare_plan(
         None | Some("") => Kind::Auto,
         Some(k) => k.parse().map_err(ApiError::bad_request)?,
     };
+    let custom = req.custom_format;
+    if custom.as_deref().is_some_and(|f| f.trim().is_empty()) {
+        return Err(ApiError::bad_request("the custom format is empty"));
+    }
+    let pick = |format: Option<String>| {
+        custom
+            .clone()
+            .or_else(|| format.filter(|f| !f.trim().is_empty()))
+    };
     let settings = load_settings(state)?;
     let overrides = Overrides {
-        series_format: req.series_format.filter(|f| !f.trim().is_empty()),
-        movie_format: req.movie_format.filter(|f| !f.trim().is_empty()),
+        series_format: pick(req.series_format),
+        movie_format: pick(req.movie_format),
+        music_format: pick(None),
         offline: req.offline,
         kind,
         cache_dir: Some(mediasort_bootstrap::cache_dir(&state.config_path)),
@@ -575,6 +607,34 @@ pub async fn plan(
     let planned = inputs.clone();
     let items = blocking(move || make_plan(&planned, &setup, &|_| {}, &|| false)).await?;
     Ok(Json(store_plan(&state, items, &inputs, note)))
+}
+
+/// Names a single file with the formats of the request, without keeping a plan: the live result
+/// below a custom format.
+pub async fn plan_try(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TryRequest>,
+) -> ApiResult<TryView> {
+    let (inputs, setup) = prepare_plan(&state, req.plan)?;
+    let source = req.source.filter(|s| !s.is_empty()).map(PathBuf::from);
+    let view = blocking(move || {
+        let (file, files) = match source {
+            Some(file) => (Some(file), Vec::new()),
+            None => {
+                let files = setup.service.collect(&inputs);
+                let names = files.iter().take(MAX_TRY_FILES);
+                let names = names.map(|f| f.display().to_string()).collect();
+                (files.into_iter().next(), names)
+            }
+        };
+        let item = file.and_then(|file| {
+            let items = setup.service.plan(&[file], &setup.formats, &setup.options);
+            items.first().map(item_view)
+        });
+        TryView { files, item }
+    })
+    .await?;
+    Ok(Json(view))
 }
 
 /// A preview being made: the items arrive one by one, the whole plan at the end.

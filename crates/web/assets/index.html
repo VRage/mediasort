@@ -74,6 +74,7 @@
               <option value="series">Series</option>
               <option value="movie">Movie</option>
               <option value="music">Music</option>
+              <option value="custom">Custom format…</option>
             </select>
           </label>
           <label class="inline drive-choice hidden">Drive <select id="rename-drive"></select></label>
@@ -82,7 +83,37 @@
           <button id="rename-preview" class="primary">Preview</button>
           <button id="rename-cancel" class="hidden" title="Stop looking up; files done so far are kept">Stop</button>
         </div>
-        <p class="muted small">Uses the formats from the Formats tab (saved). Nothing is changed until you click Apply. Ctrl+Enter starts the preview.</p>
+        <div id="rename-custom" class="custom-format hidden">
+          <div class="card-head"><h3>Custom format</h3><span class="check"></span></div>
+          <textarea id="custom-format" aria-label="Custom format" spellcheck="false" rows="3"></textarea>
+          <div class="caret-line hidden"></div>
+          <div class="row wrap">
+            <label class="inline">Files are
+              <select id="custom-kind">
+                <option value="auto">Automatic</option>
+                <option value="series">Series</option>
+                <option value="movie">Movies</option>
+                <option value="music">Music</option>
+              </select>
+            </label>
+            <label class="inline">Start from
+              <select id="custom-from">
+                <option value="">saved format…</option>
+                <option value="series_format">Series format</option>
+                <option value="movie_format">Movie format</option>
+                <option value="music_format">Music format</option>
+              </select>
+            </label>
+            <label class="inline custom-file">Result for <select id="custom-file"></select></label>
+          </div>
+          <div class="preview"><span class="label">Result</span><code class="path"></code></div>
+          <ul class="empty-blocks"></ul>
+          <details class="cheatsheet">
+            <summary>Bindings (click to insert)</summary>
+            <div id="custom-bindings" class="chips"></div>
+          </details>
+        </div>
+        <p class="muted small">Uses the formats from the Formats tab (saved), or the custom format for this run only. Nothing is changed until you click Apply. Ctrl+Enter starts the preview.</p>
         <div class="drop-overlay">Drop to add</div>
       </div>
       <div id="rename-result" class="card hidden">

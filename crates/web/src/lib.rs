@@ -199,6 +199,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/format/preview", post(api::preview))
         .route("/api/plan", post(api::plan))
         .route("/api/plan/start", post(api::plan_start))
+        .route("/api/plan/try", post(api::plan_try))
         .route("/api/plan/{job}", get(api::plan_progress))
         .route("/api/plan/{job}/cancel", post(api::plan_cancel))
         .route("/api/candidates", get(api::candidates))
@@ -552,6 +553,47 @@ mod tests {
         assert_eq!(plan["nested"], json!([]), "no archives inside archives");
         let (code, _) = call(&f.app, Method::GET, "/api/plan/999", None).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_custom_format_names_every_kind_of_file() {
+        let f = fixture();
+        let input = f.dir.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        fs::write(input.join("Arrival.2016.mkv"), b"x").unwrap();
+        fs::write(input.join("Dark.S01E01.mkv"), b"x").unwrap();
+        let req = |format: &str, kind: &str, source: Option<String>| {
+            json!({ "inputs": [input.display().to_string()], "custom_format": format,
+                "kind": kind, "offline": true, "source": source })
+        };
+        let target = |item: &Value| item["target"].as_str().unwrap().replace('\\', "/");
+
+        let body = Some(req("/own/{n}", "auto", None));
+        let (code, plan) = call(&f.app, Method::POST, "/api/plan", body).await;
+        assert_eq!(code, StatusCode::OK, "{plan}");
+        assert!(target(&plan["items"][0]).ends_with("/own/Arrival.mkv"));
+        assert!(target(&plan["items"][1]).ends_with("/own/Dark.mkv"));
+
+        // Live result: the first file, with the files to choose from.
+        let body = Some(req("/own/{n}", "auto", None));
+        let (code, tried) = call(&f.app, Method::POST, "/api/plan/try", body).await;
+        assert_eq!(code, StatusCode::OK, "{tried}");
+        assert_eq!(tried["files"].as_array().unwrap().len(), 2);
+        assert!(target(&tried["item"]).ends_with("/own/Arrival.mkv"));
+
+        let dark = tried["files"][1].as_str().unwrap().to_string();
+        let body = Some(req("/own/{n} {s00e00}", "auto", Some(dark.clone())));
+        let (_, tried) = call(&f.app, Method::POST, "/api/plan/try", body).await;
+        assert!(target(&tried["item"]).ends_with("/own/Dark S01E01.mkv"));
+        let body = Some(req("/own/{n}", "movie", Some(dark)));
+        let (_, tried) = call(&f.app, Method::POST, "/api/plan/try", body).await;
+        assert_eq!(tried["item"]["status"], "skip", "the type still counts");
+
+        for bad in [" ", "{n"] {
+            let body = Some(req(bad, "auto", None));
+            let (code, _) = call(&f.app, Method::POST, "/api/plan/try", body).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+        }
     }
 
     #[tokio::test]

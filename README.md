@@ -47,6 +47,10 @@ Then open <http://127.0.0.1:8080>. Tabs:
   Ticked other files move unchanged into the folder most media files of their folder go to. While applying, every
   row shows a progress bar (bytes copied when copying or moving to another drive or share). After a
   move, folders and files whose media files were all moved are removed from the input list.
+  *Treat as* → *Custom format…* opens a format box for this run only: it starts with a saved format,
+  bindings are inserted by a click, and the result for a file of the list (selectable; a sample
+  while the list is empty) is shown while typing. *Files are* says whether they are series, movies
+  or music. After changing the format, *Preview* has to be clicked again before *Apply*.
   *Stop* next to *Preview* ends the lookup: files looked up so far keep their result and can be
   applied, the others are skipped as "not looked up"
 - **Formats**: edit the series, movie and music format with syntax check and live preview on sample
