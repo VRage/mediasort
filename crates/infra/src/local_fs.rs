@@ -118,6 +118,26 @@ impl FileSystem for LocalFileSystem {
     }
 }
 
+/// `R:\x` → `\\NAS\Music\x` when drive `R:` is mapped to `\\NAS\Music`: a move between a mapped
+/// drive and the same share by name is then a rename on the server. Windows sees two different
+/// drives otherwise and copies + deletes (the deleted file ends up in the NAS's recycle bin).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn network_path(path: &Path, remote: impl Fn(char) -> Option<String>) -> PathBuf {
+    let text = path.to_string_lossy();
+    let mut chars = text.chars();
+    let (Some(letter), Some(':')) = (chars.next(), chars.next()) else {
+        return path.to_path_buf();
+    };
+    let rest = chars.as_str();
+    if !letter.is_ascii_alphabetic() || !(rest.is_empty() || rest.starts_with(['\\', '/'])) {
+        return path.to_path_buf();
+    }
+    match remote(letter.to_ascii_uppercase()) {
+        Some(share) => PathBuf::from(format!("{}{rest}", share.trim_end_matches(['\\', '/']))),
+        None => path.to_path_buf(),
+    }
+}
+
 /// Copying with progress. Windows: `CopyFileExW` / `MoveFileWithProgressW` (as fast as Explorer,
 /// server-side copies on SMB shares); elsewhere a buffered copy that keeps the modification time.
 /// Never overwrites an existing target.
@@ -129,7 +149,8 @@ mod copy {
     use std::path::Path;
 
     use mediasort_application::ports::ProgressFn;
-    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
     use windows_sys::Win32::Storage::FileSystem::{
         COPY_FILE_FAIL_IF_EXISTS, CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
         MOVEFILE_COPY_ALLOWED, MoveFileWithProgressW, PROGRESS_CANCEL, PROGRESS_CONTINUE,
@@ -201,8 +222,24 @@ mod copy {
         })
     }
 
+    /// The share a drive letter is mapped to (`R` → `\\NAS\Music`), `None` for local drives.
+    fn mapped_share(letter: char) -> Option<String> {
+        let name: Vec<u16> = format!("{letter}:").encode_utf16().chain([0]).collect();
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: NUL-terminated name; `buf` holds `len` u16s.
+        let status = unsafe { WNetGetConnectionW(name.as_ptr(), buf.as_mut_ptr(), &mut len) };
+        if status != NO_ERROR {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+
     pub fn move_file(from: &Path, to: &Path, mut progress: ProgressFn<'_>) -> io::Result<()> {
-        let (from, to) = (wide(from), wide(to));
+        let from = super::network_path(from, mapped_share);
+        let to = super::network_path(to, mapped_share);
+        let (from, to) = (wide(&from), wide(&to));
         let data = &mut progress as *mut ProgressFn<'_> as *const c_void;
         // SAFETY: as in `copy_file`.
         check(unsafe {
@@ -292,6 +329,32 @@ impl Clock for SystemClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_drives_become_their_share() {
+        let remote = |letter| (letter == 'R').then(|| r"\\NAS\Music\Musik".to_string());
+        let p = |s: &str| network_path(Path::new(s), remote);
+        assert_eq!(
+            p(r"R:\Linkin Park\a.flac"),
+            PathBuf::from(r"\\NAS\Music\Musik\Linkin Park\a.flac")
+        );
+        assert_eq!(p(r"r:/x.flac"), PathBuf::from(r"\\NAS\Music\Musik/x.flac"));
+        assert_eq!(p(r"C:\x.mkv"), PathBuf::from(r"C:\x.mkv"), "not mapped");
+        assert_eq!(
+            p(r"\\NAS\Movies\x.mkv"),
+            PathBuf::from(r"\\NAS\Movies\x.mkv")
+        );
+        assert_eq!(
+            p("R:x"),
+            PathBuf::from("R:x"),
+            "relative to the drive: left alone"
+        );
+        let trailing = |_| Some(r"\\NAS\Movies\".to_string());
+        assert_eq!(
+            network_path(Path::new(r"Z:\a"), trailing),
+            PathBuf::from(r"\\NAS\Movies\a")
+        );
+    }
 
     #[test]
     fn copy_reports_progress_and_never_overwrites() {
