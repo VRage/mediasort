@@ -150,7 +150,7 @@ impl Config {
             cache_dir: config.map(mediasort_bootstrap::cache_dir),
             ..Default::default()
         }
-        .for_watch_folder(folder)?;
+        .for_watch_folder(folder, settings)?;
         Ok(Self {
             action,
             interval: Duration::from_secs(folder.interval.max(1)),

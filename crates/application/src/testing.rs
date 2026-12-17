@@ -29,6 +29,8 @@ pub struct InMemoryFileSystem {
     pub modes: Mutex<HashMap<PathBuf, u32>>,
     /// Paths whose move/copy/link fails.
     pub failing: Mutex<BTreeSet<PathBuf>>,
+    /// Free bytes of a drive (a folder and everything below it).
+    pub free: Mutex<HashMap<PathBuf, u64>>,
 }
 
 impl InMemoryFileSystem {
@@ -49,6 +51,15 @@ impl InMemoryFileSystem {
     pub fn set_size(&self, path: &str, size: u64) {
         self.files.lock().unwrap().insert(PathBuf::from(path));
         self.sizes.lock().unwrap().insert(PathBuf::from(path), size);
+    }
+
+    /// A drive (folder) with this many free bytes.
+    pub fn set_free(&self, drive: &str, bytes: u64) {
+        self.dirs.lock().unwrap().insert(PathBuf::from(drive));
+        self.free
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(drive), bytes);
     }
 
     pub fn remove(&self, path: &str) {
@@ -87,6 +98,15 @@ impl InMemoryFileSystem {
 }
 
 impl FileSystem for InMemoryFileSystem {
+    fn free_space(&self, path: &Path) -> io::Result<Option<u64>> {
+        let free = self.free.lock().unwrap();
+        Ok(free
+            .iter()
+            .filter(|(drive, _)| path.starts_with(drive))
+            .max_by_key(|(drive, _)| drive.as_os_str().len())
+            .map(|(_, bytes)| *bytes))
+    }
+
     fn is_dir(&self, path: &Path) -> bool {
         self.dirs.lock().unwrap().contains(path)
             || self

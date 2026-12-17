@@ -86,6 +86,8 @@ pub enum SkipReason {
     Cancelled,
     /// The format uses `{drive}` but no drive is set.
     NoDrive,
+    /// No drive for `{drive}` can be reached or has room for the file (why, per drive).
+    NoDriveAvailable(String),
 }
 
 impl fmt::Display for SkipReason {
@@ -126,6 +128,9 @@ impl fmt::Display for SkipReason {
             SkipReason::Cancelled => f.write_str("not looked up: the preview was stopped"),
             SkipReason::NoDrive => {
                 f.write_str("the format uses {drive}, but no drive is set (Formats tab → Drives)")
+            }
+            SkipReason::NoDriveAvailable(why) => {
+                write!(f, "no drive for {{drive}} available: {why}")
             }
         }
     }
@@ -321,8 +326,28 @@ pub struct RenameService {
     /// Matches picked by the user: (category, title key) → database id.
     matches: HashMap<(Category, String), u64>,
     conflict: Conflict,
-    /// The target drive for `{drive}`.
-    drive: Option<String>,
+    /// Drives for `{drive}`: the chosen one first, then the ones to fall back to.
+    drives: Vec<String>,
+    /// Bytes a drive must keep free after a file was put on it.
+    min_free: u64,
+    /// Per plan: what is known about each drive (index in `drives`).
+    drive_state: std::sync::Mutex<HashMap<usize, DriveState>>,
+}
+
+/// A drive for `{drive}` during one plan.
+#[derive(Debug, Clone, Copy)]
+enum DriveState {
+    Unreachable,
+    /// Free bytes (`None`: unknown) and the bytes of files of this plan put on it.
+    Reachable {
+        free: Option<u64>,
+        planned: u64,
+    },
+}
+
+/// `1.5 GB`
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
 impl RenameService {
@@ -342,15 +367,75 @@ impl RenameService {
             audio_identifier: None,
             matches: HashMap::new(),
             conflict: Conflict::Skip,
-            drive: None,
+            drives: Vec::new(),
+            min_free: 0,
+            drive_state: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
     /// The target drive formats use as `{drive}` (e.g. `\\NAS\Movies`); a format with
     /// `{drive}` skips its files while none is set.
     pub fn with_drive(mut self, drive: Option<String>) -> Self {
-        self.drive = drive.filter(|d| !d.trim().is_empty());
+        self.drives = drive.filter(|d| !d.trim().is_empty()).into_iter().collect();
         self
+    }
+
+    /// Like [`Self::with_drive`], with drives to fall back to: a file goes to the first drive
+    /// (`chosen`, else the first of `all`) that can be reached and keeps `min_free` bytes free
+    /// after the file.
+    pub fn with_drives(mut self, chosen: Option<String>, all: &[String], min_free: u64) -> Self {
+        let mut drives: Vec<String> = chosen
+            .filter(|d| !d.trim().is_empty())
+            .into_iter()
+            .collect();
+        for d in all.iter().filter(|d| !d.trim().is_empty()) {
+            if !drives.iter().any(|known| known.eq_ignore_ascii_case(d)) {
+                drives.push(d.clone());
+            }
+        }
+        self.drives = drives;
+        self.min_free = min_free;
+        self
+    }
+
+    /// The drive for a file of `size` bytes and a note when it is not the chosen one.
+    fn pick_drive(&self, size: u64) -> Result<(String, Option<String>), SkipReason> {
+        let mut state = self.drive_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut why = Vec::new();
+        for (i, drive) in self.drives.iter().enumerate() {
+            let known = *state.entry(i).or_insert_with(|| {
+                if self.fs.is_dir(Path::new(drive)) {
+                    let free = self.fs.free_space(Path::new(drive)).ok().flatten();
+                    DriveState::Reachable { free, planned: 0 }
+                } else {
+                    DriveState::Unreachable
+                }
+            });
+            match known {
+                DriveState::Unreachable => why.push(format!("{drive} cannot be reached")),
+                DriveState::Reachable {
+                    free: Some(free),
+                    planned,
+                } if free.saturating_sub(planned) < size.saturating_add(self.min_free) => {
+                    why.push(format!(
+                        "{drive} has {} free",
+                        gigabytes(free.saturating_sub(planned))
+                    ));
+                }
+                DriveState::Reachable { free, planned } => {
+                    state.insert(
+                        i,
+                        DriveState::Reachable {
+                            free,
+                            planned: planned + size,
+                        },
+                    );
+                    let note = (i > 0).then(|| format!("{}, so {drive} is used", why.join(", ")));
+                    return Ok((drive.clone(), note));
+                }
+            }
+        }
+        Err(SkipReason::NoDriveAvailable(why.join(", ")))
     }
 
     /// What to do with targets that already exist.
@@ -445,6 +530,11 @@ impl RenameService {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<PlanItem> {
         let files = self.collect(inputs);
+        // Drives are checked again for every plan (a NAS may be back, a disk fuller).
+        self.drive_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         progress(PlanProgress::Files(&files));
         let music = if cancelled() {
             MusicTags::default()
@@ -708,9 +798,21 @@ impl RenameService {
                 return PlanOutcome::Skip(reason);
             }
         };
-        if self.drive.is_none() && format.binding_names().contains("drive") {
-            return PlanOutcome::Skip(SkipReason::NoDrive);
-        }
+        let drive = if format.binding_names().contains("drive") {
+            if self.drives.is_empty() {
+                return PlanOutcome::Skip(SkipReason::NoDrive);
+            }
+            let size = self.fs.stat(path).map(|s| s.size).unwrap_or(0);
+            match self.pick_drive(size) {
+                Ok((drive, note)) => {
+                    warnings.extend(note);
+                    Some(drive)
+                }
+                Err(reason) => return PlanOutcome::Skip(reason),
+            }
+        } else {
+            None
+        };
         *category = Some(match identified {
             Identified::Episode(_) => Category::Series,
             Identified::Movie(_) => Category::Movie,
@@ -766,7 +868,7 @@ impl RenameService {
             },
             original_name: path.file_stem().map(|s| s.to_string_lossy().into_owned()),
             extension: Some(ext.clone()),
-            drive: self.drive.clone(),
+            drive,
         };
         let bindings = match identified {
             Identified::Episode(episode) => episode_bindings(episode, media, file),
@@ -1482,7 +1584,9 @@ mod tests {
         let format = format("{drive}/Serien/{n} {s00e00}");
         let without = service(fs(&["/in/Dark.S01E01.mkv"])).plan(&input, &format, &SLASH);
         assert_eq!(without[0].outcome, PlanOutcome::Skip(SkipReason::NoDrive));
-        let with = service(fs(&["/in/Dark.S01E01.mkv"]))
+        let reachable = fs(&["/in/Dark.S01E01.mkv"]);
+        reachable.set_free("//NAS/Movies", u64::MAX);
+        let with = service(reachable)
             .with_drive(Some("//NAS/Movies".into()))
             .plan(&input, &format, &SLASH);
         assert!(
@@ -1496,6 +1600,65 @@ mod tests {
             empty.plan(&input, &format, &SLASH)[0].outcome,
             PlanOutcome::Skip(SkipReason::NoDrive)
         );
+    }
+
+    #[test]
+    fn a_full_or_unreachable_drive_falls_back_to_the_next() {
+        let input = [PathBuf::from("/in")];
+        let format = format("{drive}/{n} {s00e00}");
+        let files = fs(&["/in/Dark.S01E01.mkv", "/in/Dark.S01E02.mkv"]);
+        files.set_size("/in/Dark.S01E01.mkv", 4_000);
+        files.set_size("/in/Dark.S01E02.mkv", 4_000);
+        files.set_free("/nas", 5_500);
+        files.set_free("/ext", 100_000);
+        let drives = ["/nas".to_string(), "/ext".to_string()];
+        let full = service(files).with_drives(Some("/nas".into()), &drives, 1_000);
+        let plan = full.plan(&input, &format, &SLASH);
+        let targets: Vec<_> = plan
+            .iter()
+            .map(|i| match &i.outcome {
+                PlanOutcome::Rename { target, .. } => target.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            targets.iter().filter(|t| t.starts_with("/nas")).count(),
+            1,
+            "one file fits on /nas with 1000 bytes to spare: {targets:?}"
+        );
+        assert_eq!(targets.iter().filter(|t| t.starts_with("/ext")).count(), 1);
+        let moved = plan
+            .iter()
+            .find(|i| {
+                matches!(&i.outcome,
+            PlanOutcome::Rename { target, .. } if target.starts_with("/ext"))
+            })
+            .unwrap();
+        assert_eq!(
+            moved.warnings,
+            vec!["/nas has 0.0 GB free, so /ext is used"]
+        );
+        assert_eq!(
+            full.plan(&input, &format, &SLASH)
+                .iter()
+                .map(|i| i.warnings.len())
+                .sum::<usize>(),
+            1,
+            "every plan starts with the free space of the drives"
+        );
+
+        let offline = fs(&["/in/Dark.S01E01.mkv"]);
+        offline.set_free("/ext", 100_000);
+        let only_nas = service(offline).with_drives(Some("/nas".into()), &["/nas".into()], 0);
+        assert_eq!(
+            only_nas.plan(&input, &format, &SLASH)[0].outcome,
+            PlanOutcome::Skip(SkipReason::NoDriveAvailable(
+                "/nas cannot be reached".into()
+            ))
+        );
+        let fallback = only_nas.with_drives(None, &drives, 0);
+        assert!(matches!(&fallback.plan(&input, &format, &SLASH)[0].outcome,
+            PlanOutcome::Rename { target, .. } if target.starts_with("/ext")));
     }
 
     #[test]

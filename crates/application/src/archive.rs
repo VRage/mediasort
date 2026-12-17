@@ -521,6 +521,10 @@ impl FileSystem for ArchiveFileSystem {
         self.inner.remove_dir(path)
     }
 
+    fn free_space(&self, path: &Path) -> io::Result<Option<u64>> {
+        self.inner.free_space(path)
+    }
+
     /// Moving a file out of an archive unpacks it; the archive stays as it is.
     fn move_file_with_progress(
         &self,

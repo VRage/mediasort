@@ -126,6 +126,7 @@ const Watch = {
       actions[f.action] || f.action,
       kinds[f.kind] || f.kind,
       `every ${f.interval} s, after ${f.settle} s unchanged`,
+      f.preset ? `preset ${f.preset}` : null,
       own ? `${own} own format(s)` : null,
       Drives.list.length ? `drive ${f.drive || Drives.list[0]}` : null,
       f.pending ? `${f.pending} file(s) waiting` : null,
@@ -173,10 +174,12 @@ const Watch = {
         h("label", {}, "Check every (s)", h("input", { name: "interval", type: "number", min: 1, value: f.interval })),
         h("label", {}, "Wait unchanged (s)", h("input", { name: "settle", type: "number", min: 0, value: f.settle }))),
       h("label", {}, "Drive ", h("code", {}, "{drive}"), Drives.select(f.drive || "")),
+      h("label", {}, "Format preset", Presets.select(f.preset || "")),
       format("series", "Series"),
       format("movie", "Movie"),
       format("music", "Music"),
-      h("p", { class: "muted small" }, "Formats use the same bindings as the Formats tab. Changes apply from the next check on."),
+      h("p", { class: "muted small" }, "A preset (saved in the Rename tab under Custom format) is used for every kind of file; "
+        + "an own format below wins for its kind. Formats use the same bindings as the Formats tab. Changes apply from the next check on."),
       h("div", { class: "row end" },
         h("button", { type: "button", onclick: () => { this.open = null; this.last = null; this.refresh(); } }, "Cancel"),
         h("button", { type: "submit", class: "primary" }, "Save")));
@@ -198,6 +201,7 @@ const Watch = {
         movie_format: form.elements.movie_format.value.trim(),
         music_format: form.elements.music_format.value.trim(),
         drive: form.elements.drive.value,
+        preset: form.elements.preset.value,
       };
       if (await this.update(changed)) {
         this.open = null;
@@ -810,7 +814,11 @@ const Drives = {
   list: [],
 
   async load() {
-    try { this.set((await api("GET", "/api/settings")).drives || []); } catch (e) { /* keep */ }
+    try {
+      const s = await api("GET", "/api/settings");
+      this.set(s.drives || []);
+      Presets.set(s.presets || []);
+    } catch (e) { /* keep */ }
   },
 
   set(list) {
@@ -834,6 +842,35 @@ const Drives = {
 };
 $("#rename-drive").addEventListener("change", e => localStorage.setItem("mediasort.drive", e.target.value));
 
+// ---------- format presets ----------
+const Presets = {
+  list: [],
+
+  set(list) {
+    this.list = list;
+    const from = $("#custom-from");
+    from.replaceChildren(
+      h("option", { value: "" }, "saved format…"),
+      h("optgroup", { label: "Formats tab" },
+        h("option", { value: "setting:series_format" }, "Series format"),
+        h("option", { value: "setting:movie_format" }, "Movie format"),
+        h("option", { value: "setting:music_format" }, "Music format")),
+      list.length ? h("optgroup", { label: "Presets" },
+        ...list.map(p => h("option", { value: "preset:" + p.name }, p.name))) : null);
+    Custom.showPreset();
+  },
+
+  find(name) { return this.list.find(p => p.name.toLowerCase() === (name || "").toLowerCase()); },
+
+  /** Choice for a watched folder: "" = no preset. */
+  select(current) {
+    return h("select", { name: "preset" },
+      h("option", { value: "", selected: !current }, "None (Formats tab or the formats below)"),
+      ...this.list.map(p => h("option", { value: p.name, selected: current.toLowerCase() === p.name.toLowerCase() }, p.name)),
+      current && !this.find(current) ? h("option", { value: current, selected: true }, `${current} (missing)`) : null);
+  },
+};
+
 const BINDINGS = [
   ["drive", "target drive (Drives)"], ["n", "name"], ["y", "year"], ["ny", "name (year)"], ["t", "episode title"], ["s00e00", "S01E02"],
   ["sxe", "1x02"], ["s", "season"], ["s00", "season 01"], ["e", "episode"], ["absolute", "absolute no."], ["airdate", "air date 2017-12-01"],
@@ -855,15 +892,22 @@ const Formats = {
     if (this.saved) return;
     try {
       const s = await api("GET", "/api/settings");
-      this.saved = { "formats.series": s.series_format, "formats.movie": s.movie_format, "formats.music": s.music_format,
-        "drives.paths": s.drives.join("\n") };
+      this.saved = this.savedFrom(s);
       Drives.set(s.drives);
       this.reset();
     } catch (e) { notify(e.message); }
   },
 
+  savedFrom(s) {
+    return { "formats.series": s.series_format, "formats.movie": s.movie_format, "formats.music": s.music_format,
+      "drives.paths": s.drives.join("\n"), "drives.fallback": String(s.drives_fallback),
+      "drives.min_free_gb": String(s.drives_min_free_gb) };
+  },
+
   reset() {
     $("#drives").value = this.saved["drives.paths"];
+    $("#drives-fallback").checked = this.saved["drives.fallback"] === "true";
+    $("#drives-min-free").value = this.saved["drives.min_free_gb"];
     for (const card of $$(".format-card")) {
       $("textarea", card).value = this.saved[card.dataset.key];
       this.update(card);
@@ -924,13 +968,17 @@ const Formats = {
     }
     const drives = $("#drives").value.split(/\r?\n/).map(d => d.trim()).filter(Boolean).join("\n");
     if (drives !== this.saved["drives.paths"]) changes["drives.paths"] = drives;
+    const fallback = String($("#drives-fallback").checked);
+    if (fallback !== this.saved["drives.fallback"]) changes["drives.fallback"] = fallback;
+    const minFree = String(Math.max(0, parseInt($("#drives-min-free").value, 10) || 0));
+    if (minFree !== this.saved["drives.min_free_gb"]) changes["drives.min_free_gb"] = minFree;
     if (!Object.keys(changes).length) { notify("Nothing changed.", "ok"); return; }
     try {
       const s = await api("PUT", "/api/settings", changes);
-      this.saved = { "formats.series": s.series_format, "formats.movie": s.movie_format, "formats.music": s.music_format,
-        "drives.paths": s.drives.join("\n") };
+      this.saved = this.savedFrom(s);
       Drives.set(s.drives);
       $("#drives").value = this.saved["drives.paths"];
+      $("#drives-min-free").value = this.saved["drives.min_free_gb"];
       Watch.last = null;
       $$(".format-card").forEach(c => this.update(c));
       notify("Formats saved.", "ok");
@@ -984,14 +1032,59 @@ const Custom = {
 
   async toggle() {
     $("#rename-custom").classList.toggle("hidden", !this.active());
-    if (this.active() && !this.format()) await this.startFrom("series_format");
+    if (this.active() && !this.format()) await this.startFrom("setting:series_format");
     else this.changed();
   },
 
-  /** Copies a saved format into the box. */
-  async startFrom(key) {
-    try { $("#custom-format").value = (await api("GET", "/api/settings"))[key]; } catch (e) { notify(e.message); }
+  /** Copies a saved format ("setting:series_format") or a preset ("preset:Kids") into the box. */
+  async startFrom(choice) {
+    const [type, name] = choice.split(/:(.*)/s);
+    if (type === "preset") {
+      const preset = Presets.find(name);
+      if (preset) { $("#custom-format").value = preset.format; this.setPreset(preset.name); }
+    } else {
+      try { $("#custom-format").value = (await api("GET", "/api/settings"))[name]; } catch (e) { notify(e.message); }
+      this.setPreset("");
+    }
     this.changed();
+  },
+
+  /** The preset the box was loaded from (offered when saving, can be deleted). */
+  setPreset(name) {
+    localStorage.setItem("mediasort.customPreset", name);
+    this.showPreset();
+  },
+
+  showPreset() {
+    const name = localStorage.getItem("mediasort.customPreset") || "";
+    const known = Presets.find(name);
+    const del = $("#custom-delete");
+    del.classList.toggle("hidden", !known);
+    del.textContent = known ? `Delete “${known.name}”` : "Delete preset";
+  },
+
+  async savePreset() {
+    const format = this.format();
+    if (!format.trim()) { notify("Enter a format first."); return; }
+    const current = localStorage.getItem("mediasort.customPreset") || "";
+    const name = (prompt("Name of the preset (an existing preset with this name is replaced):", current) || "").trim();
+    if (!name) return;
+    try {
+      Presets.set(await api("POST", "/api/presets", { name, format }));
+      this.setPreset(name);
+      Watch.last = null;
+      notify(`Preset “${name}” saved.`, "ok");
+    } catch (e) { notify(e.message); }
+  },
+
+  async deletePreset() {
+    const preset = Presets.find(localStorage.getItem("mediasort.customPreset"));
+    if (!preset || !confirm(`Delete the preset “${preset.name}”? The format box keeps its text.`)) return;
+    try {
+      Presets.set(await api("POST", "/api/presets/remove", { name: preset.name }));
+      this.setPreset("");
+      notify(`Preset “${preset.name}” deleted.`, "ok");
+    } catch (e) { notify(e.message); }
   },
 
   changed() {
@@ -1065,6 +1158,8 @@ const Custom = {
   $("#custom-format").addEventListener("keydown", e => { if (e.key === "Enter" && e.ctrlKey) Rename.preview(); });
   $("#custom-kind").addEventListener("change", () => Custom.changed());
   $("#custom-file").addEventListener("change", () => Custom.update());
+  $("#custom-save").addEventListener("click", () => Custom.savePreset());
+  $("#custom-delete").addEventListener("click", () => Custom.deletePreset());
   $("#custom-from").addEventListener("change", e => {
     if (e.target.value) Custom.startFrom(e.target.value);
     e.target.value = "";

@@ -179,7 +179,7 @@ pub(crate) fn run_loop(
         let mut o = overrides(&args.process, Kind::Auto)?;
         if let Some(folder) = &config.options {
             o = o
-                .for_watch_folder(folder)
+                .for_watch_folder(folder, settings)
                 .map_err(|e| anyhow!("{}: {e}", folder.folder))?;
         }
         let setup = compose_with(settings, &o)?;

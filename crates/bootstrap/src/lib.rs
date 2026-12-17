@@ -88,12 +88,28 @@ pub struct Overrides {
 impl Overrides {
     /// These overrides for one watched folder: its kind, and its formats where these
     /// overrides have none (empty formats of the folder = from the settings).
-    pub fn for_watch_folder(mut self, folder: &WatchFolder) -> Result<Self, String> {
+    /// A format preset of the folder applies to every kind it has no own format for.
+    pub fn for_watch_folder(
+        mut self,
+        folder: &WatchFolder,
+        settings: &Settings,
+    ) -> Result<Self, String> {
         self.kind = folder.kind.parse()?;
-        let pick = |f: &String| (!f.trim().is_empty()).then(|| f.clone());
+        let preset = match folder.preset.trim() {
+            "" => None,
+            name => Some(
+                settings
+                    .preset(name)
+                    .ok_or_else(|| format!("there is no format preset '{name}'"))?
+                    .format
+                    .clone(),
+            ),
+        };
+        let pick = |f: &String| (!f.trim().is_empty()).then(|| f.clone()).or(preset.clone());
         self.series_format = self.series_format.or_else(|| pick(&folder.series_format));
         self.movie_format = self.movie_format.or_else(|| pick(&folder.movie_format));
         self.music_format = self.music_format.or_else(|| pick(&folder.music_format));
+        let pick = |f: &String| (!f.trim().is_empty()).then(|| f.clone());
         self.drive = self.drive.or_else(|| pick(&folder.drive));
         Ok(self)
     }
@@ -292,12 +308,14 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
                 .parse()
                 .unwrap_or_default(),
         )
-        .with_drive(
+        .with_drives(
             overrides
                 .drive
                 .clone()
                 .filter(|d| !d.trim().is_empty())
-                .or_else(|| settings.drives.paths.first().cloned()),
+                .or_else(|| settings.drives.default_drive()),
+            settings.drives.fallbacks().0,
+            settings.drives.fallbacks().1,
         );
     if settings.musicbrainz.enabled && !overrides.offline {
         let mut musicbrainz = MusicBrainzResolver::new(Arc::new(UreqHttpClient::new()));
@@ -422,7 +440,7 @@ mod tests {
             movie_format: Some("given".into()),
             ..Default::default()
         }
-        .for_watch_folder(&folder)
+        .for_watch_folder(&folder, &Settings::default())
         .unwrap();
         assert_eq!(o.kind, Kind::Series);
         assert_eq!(o.series_format.as_deref(), Some("{n}"));
@@ -432,7 +450,39 @@ mod tests {
             kind: "anime".into(),
             ..WatchFolder::new("D:/in")
         };
-        assert!(Overrides::default().for_watch_folder(&bad).is_err());
+        assert!(
+            Overrides::default()
+                .for_watch_folder(&bad, &Settings::default())
+                .is_err()
+        );
+        let mut settings = Settings::default();
+        settings.presets.push(mediasort_infra::settings::Preset {
+            name: "Kids".into(),
+            format: "/kids/{n}".into(),
+        });
+        let with_preset = WatchFolder {
+            preset: "kids".into(),
+            movie_format: "/own/{n}".into(),
+            ..WatchFolder::new("D:/in")
+        };
+        let o = Overrides::default()
+            .for_watch_folder(&with_preset, &settings)
+            .unwrap();
+        assert_eq!(o.series_format.as_deref(), Some("/kids/{n}"));
+        assert_eq!(
+            o.movie_format.as_deref(),
+            Some("/own/{n}"),
+            "own formats win"
+        );
+        assert_eq!(o.music_format.as_deref(), Some("/kids/{n}"));
+        let missing = WatchFolder {
+            preset: "Gone".into(),
+            ..WatchFolder::new("D:/in")
+        };
+        let error = Overrides::default()
+            .for_watch_folder(&missing, &settings)
+            .unwrap_err();
+        assert!(error.contains("Gone"), "{error}");
     }
 
     #[test]

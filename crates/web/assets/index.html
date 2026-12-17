@@ -97,13 +97,10 @@
               </select>
             </label>
             <label class="inline">Start from
-              <select id="custom-from">
-                <option value="">saved format…</option>
-                <option value="series_format">Series format</option>
-                <option value="movie_format">Movie format</option>
-                <option value="music_format">Music format</option>
-              </select>
+              <select id="custom-from"></select>
             </label>
+            <button type="button" id="custom-save">Save as preset…</button>
+            <button type="button" id="custom-delete" class="danger hidden">Delete preset</button>
             <label class="inline custom-file">Result for <select id="custom-file"></select></label>
           </div>
           <div class="preview"><span class="label">Result</span><code class="path"></code></div>
@@ -157,9 +154,15 @@
       <div class="card">
         <div class="card-head"><h3>Drives <code>{drive}</code></h3><span class="muted small">one per line</span></div>
         <textarea id="drives" rows="3" spellcheck="false" placeholder="\\NAS\Movies&#10;\\ExternDrive\Movies"></textarea>
+        <div class="row wrap">
+          <label class="inline"><input type="checkbox" id="drives-fallback"> Use the next drive when one cannot be reached or is full</label>
+          <label class="inline">keep <input type="number" id="drives-min-free" min="0" class="narrow"> GB free</label>
+        </div>
         <p class="muted small">Use <code>{drive}</code> at the start of a format, e.g. <code>{drive}\Serien\{n}\…</code>.
           Which drive is used is chosen per watched folder (Watcher tab → Options) and in the Rename tab;
-          the first one is the default. Saved with <em>Save formats</em>.</p>
+          the first one is the default. With the fallback on, a file goes to the next drive of the list
+          when the chosen one is offline or would keep less free space; the watcher keeps files waiting
+          while no drive is available. Saved with <em>Save formats</em>.</p>
       </div>
 
       <div class="card format-card" data-kind="episode" data-key="formats.series">

@@ -200,6 +200,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/plan", post(api::plan))
         .route("/api/plan/start", post(api::plan_start))
         .route("/api/plan/try", post(api::plan_try))
+        .route("/api/presets", post(api::save_preset))
+        .route("/api/presets/remove", post(api::remove_preset))
         .route("/api/plan/{job}", get(api::plan_progress))
         .route("/api/plan/{job}/cancel", post(api::plan_cancel))
         .route("/api/candidates", get(api::candidates))
@@ -594,6 +596,50 @@ mod tests {
             let (code, _) = call(&f.app, Method::POST, "/api/plan/try", body).await;
             assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn presets_are_saved_used_by_watched_folders_and_removed() {
+        let f = fixture();
+        let save = |name: &str, format: &str| Some(json!({ "name": name, "format": format }));
+        let (code, list) = call(
+            &f.app,
+            Method::POST,
+            "/api/presets",
+            save("Kids", "/kids/{n}"),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{list}");
+        assert_eq!(list, json!([{ "name": "Kids", "format": "/kids/{n}" }]));
+        let (code, _) = call(&f.app, Method::POST, "/api/presets", save("Bad", "{n")).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (_, s) = call(&f.app, Method::GET, "/api/settings", None).await;
+        assert_eq!(s["presets"][0]["name"], "Kids");
+        assert_eq!(s["drives_fallback"], true);
+
+        let folder = f.dir.path().join("in").display().to_string();
+        let body = Some(json!({ "path": folder }));
+        call(&f.app, Method::POST, "/api/watch/folders", body).await;
+        let options = |preset: &str| {
+            Some(
+                json!({ "folder": folder, "enabled": false, "action": "test", "interval": 30,
+                "settle": 0, "kind": "auto", "series_format": "", "movie_format": "",
+                "music_format": "", "drive": "", "preset": preset }),
+            )
+        };
+        let (code, _) = call(&f.app, Method::PUT, "/api/watch/folders", options("Nope")).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "unknown preset");
+        let (code, _) = call(&f.app, Method::PUT, "/api/watch/folders", options("Kids")).await;
+        assert_eq!(code, StatusCode::OK);
+        let remove = Some(json!({ "name": "kids" }));
+        let (code, error) = call(&f.app, Method::POST, "/api/presets/remove", remove.clone()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "in use: {error}");
+        call(&f.app, Method::PUT, "/api/watch/folders", options("")).await;
+        let (code, list) = call(&f.app, Method::POST, "/api/presets/remove", remove.clone()).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(list, json!([]));
+        let (code, _) = call(&f.app, Method::POST, "/api/presets/remove", remove).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

@@ -95,6 +95,10 @@ impl FileSystem for LocalFileSystem {
         fs::remove_dir(path)
     }
 
+    fn free_space(&self, path: &Path) -> io::Result<Option<u64>> {
+        copy::free_space(path).map(Some)
+    }
+
     fn touch(&self, path: &Path) -> io::Result<()> {
         self.set_modified(path, std::time::SystemTime::now())
     }
@@ -152,8 +156,9 @@ mod copy {
     use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
     use windows_sys::Win32::Storage::FileSystem::{
-        COPY_FILE_FAIL_IF_EXISTS, CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
-        MOVEFILE_COPY_ALLOWED, MoveFileWithProgressW, PROGRESS_CANCEL, PROGRESS_CONTINUE,
+        COPY_FILE_FAIL_IF_EXISTS, CopyFileExW, GetDiskFreeSpaceExW,
+        LPPROGRESS_ROUTINE_CALLBACK_REASON, MOVEFILE_COPY_ALLOWED, MoveFileWithProgressW,
+        PROGRESS_CANCEL, PROGRESS_CONTINUE,
     };
 
     /// Wide, NUL-terminated path; long paths get the `\\?\` prefix.
@@ -220,6 +225,26 @@ mod copy {
                 COPY_FILE_FAIL_IF_EXISTS,
             )
         })
+    }
+
+    /// Bytes free for the user on the drive or share of `path` (also `\\NAS\share\…`).
+    pub fn free_space(path: &Path) -> io::Result<u64> {
+        let mut dir = path.to_string_lossy().replace('/', "\\");
+        if !dir.ends_with('\\') {
+            dir.push('\\');
+        }
+        let name: Vec<u16> = dir.encode_utf16().chain([0]).collect();
+        let mut free = 0u64;
+        // SAFETY: NUL-terminated path; the other outputs may be null.
+        check(unsafe {
+            GetDiskFreeSpaceExW(
+                name.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        })?;
+        Ok(free)
     }
 
     /// The share a drive letter is mapped to (`R` → `\\NAS\Music`), `None` for local drives.
@@ -296,6 +321,27 @@ mod copy {
         result
     }
 
+    #[cfg(unix)]
+    pub fn free_space(path: &Path) -> io::Result<u64> {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: NUL-terminated path, `stat` is a valid out parameter.
+        if unsafe { libc::statvfs(name.as_ptr(), &mut stat) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(stat.f_bavail as u64 * stat.f_frsize as u64)
+    }
+
+    #[cfg(not(unix))]
+    pub fn free_space(_path: &Path) -> io::Result<u64> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "free space unknown",
+        ))
+    }
+
     pub fn move_file(from: &Path, to: &Path, progress: ProgressFn<'_>) -> io::Result<()> {
         if to.exists() {
             return Err(io::Error::new(
@@ -329,6 +375,18 @@ impl Clock for SystemClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_space_of_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = LocalFileSystem.free_space(dir.path()).unwrap().unwrap();
+        assert!(free > 0);
+        assert!(
+            LocalFileSystem
+                .free_space(&dir.path().join("missing"))
+                .is_err()
+        );
+    }
 
     #[test]
     fn mapped_drives_become_their_share() {

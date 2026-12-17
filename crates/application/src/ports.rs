@@ -51,6 +51,12 @@ pub trait FileSystem: Send + Sync {
     /// Removes a folder only when it is empty.
     fn remove_dir(&self, path: &Path) -> io::Result<()>;
 
+    /// Bytes free for new files on the drive or share holding `path`; `None` when unknown.
+    fn free_space(&self, path: &Path) -> io::Result<Option<u64>> {
+        let _ = path;
+        Ok(None)
+    }
+
     /// Like [`FileSystem::move_file`], reporting progress while data is copied
     /// (to another drive or share; a plain rename may report nothing).
     fn move_file_with_progress(

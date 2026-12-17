@@ -16,7 +16,9 @@ use crate::history::HistoryService;
 use crate::media_files::{MediaKind, companion_video, media_kind};
 use crate::ports::{Clock, FileStat, FileSystem};
 use crate::postprocess::{PostProcessor, PostReport, created_files};
-use crate::rename::{ExecResult, Formats, PlanItem, RenameAction, RenameService};
+use crate::rename::{
+    ExecResult, Formats, PlanItem, PlanOutcome, RenameAction, RenameService, SkipReason,
+};
 
 /// What one check of the folders did.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +57,8 @@ pub struct WatchService {
     nested_pending: HashMap<PathBuf, Pending>,
     nested_done: HashMap<PathBuf, FileStat>,
     notes: Vec<WatchNote>,
+    /// Files that found no drive to go to at the last check.
+    waiting_drive: HashSet<PathBuf>,
 }
 
 impl WatchService {
@@ -78,6 +82,7 @@ impl WatchService {
             nested_pending: HashMap::new(),
             nested_done: HashMap::new(),
             notes: Vec::new(),
+            waiting_drive: HashSet::new(),
         }
     }
 
@@ -263,13 +268,34 @@ impl WatchService {
             }
             self.post_reports.extend(reports);
         }
+        // Files with no drive to go to wait for one (a NAS that is off, a full disk): they are
+        // planned again after the next settle time, reported only the first time.
+        let waiting: HashSet<PathBuf> = plan
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.outcome,
+                    PlanOutcome::Skip(SkipReason::NoDriveAvailable(_))
+                )
+            })
+            .map(|i| i.source.clone())
+            .collect();
         for file in &ready {
-            if let Some(p) = self.pending.remove(file) {
+            if waiting.contains(file) {
+                if let Some(p) = self.pending.get_mut(file) {
+                    p.since = now;
+                }
+            } else if let Some(p) = self.pending.remove(file) {
                 self.handled.insert(file.clone(), p.stat);
             }
         }
+        let reported = std::mem::take(&mut self.waiting_drive);
+        self.waiting_drive = waiting.clone();
         plan.into_iter()
             .zip(results)
+            .filter(|(item, _)| {
+                !(waiting.contains(&item.source) && reported.contains(&item.source))
+            })
             .map(|(item, result)| WatchEvent { item, result })
             .collect()
     }
@@ -381,6 +407,42 @@ mod tests {
                 ExecResult::Failed { error, .. } => format!("FAIL {error}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn files_wait_while_no_drive_is_available() {
+        let mut s = setup(0);
+        let parser = StubParser::default().with("Dark.S01E01.mkv", episode_release("Dark", 1, 1));
+        s.watch.rename =
+            RenameService::new(s.fs.clone(), Arc::new(parser), Arc::new(ParsedNameResolver))
+                .with_drive(Some("/nas".into()));
+        s.fs.set_size("/in/Dark.S01E01.mkv", 10);
+        let formats = Formats::new(Some(Format::parse("{drive}/{n} {s00e00}").unwrap()), None);
+        let tick = |s: &mut Setup| {
+            s.clock.advance(1);
+            s.watch
+                .tick(
+                    &[PathBuf::from("/in")],
+                    &formats,
+                    &SLASH,
+                    RenameAction::Move,
+                )
+                .into_iter()
+                .map(|e| match e.result {
+                    ExecResult::Done { target, .. } => {
+                        target.display().to_string().replace('\\', "/")
+                    }
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = tick(&mut s);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("/nas cannot be reached"), "{first:?}");
+        assert!(tick(&mut s).is_empty(), "reported once");
+        assert_eq!(s.watch.pending(), 1, "still waiting");
+        s.fs.set_free("/nas", u64::MAX);
+        assert_eq!(tick(&mut s), ["/nas/Dark S01E01.mkv"]);
     }
 
     #[test]

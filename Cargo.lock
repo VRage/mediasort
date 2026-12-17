@@ -1841,6 +1841,7 @@ dependencies = [
  "base64 0.22.1",
  "bzip2",
  "flate2",
+ "libc",
  "lofty",
  "lzma-rust2 0.16.5",
  "mediasort-application",

@@ -40,14 +40,51 @@ pub struct Settings {
     pub chmod: Chmod,
     pub archives: Archives,
     pub drives: Drives,
+    /// Named formats for single runs (Rename tab) and watched folders (`[[presets]]`).
+    pub presets: Vec<Preset>,
+}
+
+/// A named format that applies to series, movies and music alike.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Preset {
+    pub name: String,
+    pub format: String,
 }
 
 /// Target drives for `{drive}`: one is chosen per watched folder and in the Rename tab.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Drives {
     /// E.g. `\\NAS\Movies` and `\\ExternDrive\Movies`; the first is the default.
     pub paths: Vec<String>,
+    /// Use the next drive of the list when the chosen one cannot be reached or is full.
+    pub fallback: bool,
+    /// GB a drive keeps free: a file that would leave less goes to the next drive.
+    pub min_free_gb: u64,
+}
+
+impl Default for Drives {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            fallback: true,
+            min_free_gb: 5,
+        }
+    }
+}
+
+impl Drives {
+    /// Drives to fall back to (none when `fallback` is off) and the bytes to keep free.
+    pub fn fallbacks(&self) -> (&[String], u64) {
+        let all: &[String] = if self.fallback { &self.paths } else { &[] };
+        (all, self.min_free_gb.saturating_mul(1_000_000_000))
+    }
+
+    /// The drive used when none is chosen.
+    pub fn default_drive(&self) -> Option<String> {
+        self.paths.first().cloned()
+    }
 }
 
 /// Media servers the `refresh` step asks to scan their libraries; empty URL = not used.
@@ -335,6 +372,8 @@ pub struct WatchFolder {
     pub music_format: String,
     /// Target drive for `{drive}`; empty = the first of `[drives]`.
     pub drive: String,
+    /// Name of a format preset used for every kind of file (own formats above still win).
+    pub preset: String,
 }
 
 impl Default for WatchFolder {
@@ -350,6 +389,7 @@ impl Default for WatchFolder {
             movie_format: String::new(),
             music_format: String::new(),
             drive: String::new(),
+            preset: String::new(),
         }
     }
 }
@@ -528,6 +568,10 @@ conflict = "skip"
 # Target drives for {drive} in the formats, e.g. ['\\NAS\Movies', '\\ExternDrive\Movies'].
 # The first is used unless a watched folder or the Rename tab chooses another one.
 paths = []
+# Use the next drive of the list when the chosen one cannot be reached (NAS off) or would keep
+# less than min_free_gb free; the watcher keeps files waiting while no drive is available.
+fallback = true
+min_free_gb = 5
 
 [archives]
 # Look into RAR (also split into volumes), ZIP and 7z archives: their media files are planned like
@@ -700,6 +744,8 @@ pub const KEYS: &[&str] = &[
     "anime.title",
     "ffprobe.path",
     "drives.paths",
+    "drives.fallback",
+    "drives.min_free_gb",
     "web.listen",
     "web.password",
     "refresh.jellyfin_url",
@@ -776,7 +822,13 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
             }
             value(wanted)
         }
-        "musicbrainz.enabled" | "archives.enabled" | "archives.delete" => {
+        "drives.min_free_gb" => {
+            let gb: u64 = new_value.trim().parse().map_err(|_| {
+                SettingsError(format!("{key} must be a number of GB, got '{new_value}'"))
+            })?;
+            value(gb as i64)
+        }
+        "musicbrainz.enabled" | "archives.enabled" | "archives.delete" | "drives.fallback" => {
             match new_value.trim().to_ascii_lowercase().as_str() {
                 "true" | "yes" | "on" | "1" => value(true),
                 "false" | "no" | "off" | "0" => value(false),
@@ -898,6 +950,7 @@ fn write_watchers(path: &Path, watchers: &[WatchFolder]) -> Result<(), SettingsE
             ("movie_format", &w.movie_format),
             ("music_format", &w.music_format),
             ("drive", &w.drive),
+            ("preset", &w.preset),
         ] {
             if !format.trim().is_empty() {
                 t[key] = value(format.as_str());
@@ -911,6 +964,87 @@ fn write_watchers(path: &Path, watchers: &[WatchFolder]) -> Result<(), SettingsE
         doc["watchers"] = Item::ArrayOfTables(tables);
     }
     write(path, &doc.to_string())
+}
+
+/// Parses the settings file (the template when there is none), changes it and writes it back.
+fn edit_doc(path: &Path, change: impl FnOnce(&mut DocumentMut)) -> Result<(), SettingsError> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TEMPLATE.to_string(),
+        Err(e) => {
+            return Err(SettingsError(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e| SettingsError(format!("invalid settings in {}: {e}", path.display())))?;
+    change(&mut doc);
+    write(path, &doc.to_string())
+}
+
+fn write_presets(path: &Path, presets: &[Preset]) -> Result<(), SettingsError> {
+    edit_doc(path, |doc| {
+        let mut tables = ArrayOfTables::new();
+        for p in presets {
+            let mut t = Table::new();
+            t["name"] = value(p.name.as_str());
+            t["format"] = value(p.format.as_str());
+            tables.push(t);
+        }
+        if tables.is_empty() {
+            doc.remove("presets");
+        } else {
+            doc["presets"] = Item::ArrayOfTables(tables);
+        }
+    })
+}
+
+/// Adds a format preset or replaces the one with the same name (case ignored).
+pub fn save_preset(path: &Path, name: &str, format: &str) -> Result<(), SettingsError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(SettingsError("a preset needs a name".into()));
+    }
+    if format.trim().is_empty() {
+        return Err(SettingsError("the format is empty".into()));
+    }
+    let mut presets = load(path)?.presets;
+    let new = Preset {
+        name: name.to_string(),
+        format: format.to_string(),
+    };
+    match presets
+        .iter_mut()
+        .find(|p| p.name.eq_ignore_ascii_case(name))
+    {
+        Some(existing) => *existing = new,
+        None => presets.push(new),
+    }
+    write_presets(path, &presets)
+}
+
+/// Removes a format preset; `false` when there is none with this name.
+pub fn remove_preset(path: &Path, name: &str) -> Result<bool, SettingsError> {
+    let mut presets = load(path)?.presets;
+    let before = presets.len();
+    presets.retain(|p| !p.name.eq_ignore_ascii_case(name.trim()));
+    if presets.len() == before {
+        return Ok(false);
+    }
+    write_presets(path, &presets)?;
+    Ok(true)
+}
+
+impl Settings {
+    /// The preset with this name (case ignored).
+    pub fn preset(&self, name: &str) -> Option<&Preset> {
+        self.presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
+    }
 }
 
 /// Adds a watched folder with the default options unless it is already watched.
@@ -1250,6 +1384,46 @@ mod tests {
         assert!(!add_watch_folder(&path, r"D:\Downloads").unwrap());
         assert!(add_watch_folder(&path, " ").is_err());
         assert_eq!(load(&path).unwrap().watchers.len(), 1);
+    }
+
+    #[test]
+    fn presets_are_saved_replaced_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        init(&path, false).unwrap();
+        assert!(load(&path).unwrap().presets.is_empty());
+        save_preset(&path, "Kids", "{drive}/Kinder/{n}").unwrap();
+        save_preset(&path, " Docs ", "/docs/{n}").unwrap();
+        save_preset(&path, "kids", "/kids/{n}").unwrap();
+        let s = load(&path).unwrap();
+        assert_eq!(s.presets.len(), 2);
+        assert_eq!(s.preset("KIDS").unwrap().format, "/kids/{n}");
+        assert_eq!(s.preset("Docs").unwrap().name, "Docs");
+        assert!(save_preset(&path, " ", "{n}").is_err());
+        assert!(save_preset(&path, "x", " ").is_err());
+        assert!(remove_preset(&path, "docs").unwrap());
+        assert!(!remove_preset(&path, "docs").unwrap());
+        assert_eq!(load(&path).unwrap().presets.len(), 1);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[drives]"), "the rest of the file stays");
+    }
+
+    #[test]
+    fn drives_fall_back_unless_switched_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        init(&path, false).unwrap();
+        set(&path, "drives.paths", "D:/a\nE:/b").unwrap();
+        let s = load(&path).unwrap();
+        assert_eq!(s.drives.fallbacks().0.len(), 2);
+        assert_eq!(s.drives.fallbacks().1, 5_000_000_000);
+        set(&path, "drives.fallback", "off").unwrap();
+        set(&path, "drives.min_free_gb", "20").unwrap();
+        let s = load(&path).unwrap();
+        assert!(s.drives.fallbacks().0.is_empty());
+        assert_eq!(s.drives.min_free_gb, 20);
+        assert!(set(&path, "drives.min_free_gb", "lots").is_err());
+        assert_eq!(Settings::default().drives, Drives::default());
     }
 
     #[test]

@@ -120,6 +120,9 @@ pub struct SettingsView {
     chmod: String,
     /// Target drives for `{drive}`; the first is the default.
     drives: Vec<String>,
+    drives_fallback: bool,
+    drives_min_free_gb: u64,
+    presets: Vec<settings::Preset>,
 }
 
 fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
@@ -155,7 +158,56 @@ fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
         has_kodi_password: !s.refresh.kodi_password.is_empty(),
         chmod: s.chmod.mode.clone(),
         drives: s.drives.paths.clone(),
+        drives_fallback: s.drives.fallback,
+        drives_min_free_gb: s.drives.min_free_gb,
+        presets: s.presets.clone(),
     }
+}
+
+#[derive(Deserialize)]
+pub struct PresetRequest {
+    name: String,
+    #[serde(default)]
+    format: String,
+}
+
+/// Saves a format preset (a preset with the same name is replaced); answers all presets.
+pub async fn save_preset(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PresetRequest>,
+) -> ApiResult<Vec<settings::Preset>> {
+    check_format(&req.format).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    settings::save_preset(&state.config_path, &req.name, &req.format)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(load_settings(&state)?.presets))
+}
+
+/// Removes a format preset unless a watched folder uses it.
+pub async fn remove_preset(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PresetRequest>,
+) -> ApiResult<Vec<settings::Preset>> {
+    let s = load_settings(&state)?;
+    if let Some(w) = s
+        .watch_folders()
+        .iter()
+        .find(|w| w.preset.trim().eq_ignore_ascii_case(req.name.trim()))
+    {
+        return Err(ApiError::bad_request(format!(
+            "{} uses the preset '{}': choose another format there first",
+            w.folder,
+            req.name.trim()
+        )));
+    }
+    if !settings::remove_preset(&state.config_path, &req.name)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
+    {
+        return Err(ApiError::bad_request(format!(
+            "there is no preset '{}'",
+            req.name.trim()
+        )));
+    }
+    Ok(Json(load_settings(&state)?.presets))
 }
 
 pub async fn get_settings(State(state): State<Arc<AppState>>) -> ApiResult<SettingsView> {
@@ -1306,6 +1358,12 @@ pub async fn watch_update_folder(
             check_format(format)
                 .map_err(|e| ApiError::bad_request(format!("{kind} format: {e}")))?;
         }
+    }
+    let preset = folder.preset.trim();
+    if !preset.is_empty() && load_settings(&state)?.preset(preset).is_none() {
+        return Err(ApiError::bad_request(format!(
+            "there is no format preset '{preset}'"
+        )));
     }
     let s = state.clone();
     blocking(move || {
