@@ -368,6 +368,19 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
     if let Some(metadata) = metadata {
         post = post.with_metadata(metadata);
     }
+    let subs = &settings.subtitles;
+    if !subs.api_key.trim().is_empty() {
+        let provider = mediasort_providers::opensubtitles::OpenSubtitles::new(
+            Arc::new(UreqHttpClient::new()),
+            &subs.api_key,
+            Some((subs.username.clone(), subs.password.clone())),
+        );
+        post = post.with_subtitles(
+            Arc::new(provider),
+            subs.languages.clone(),
+            subs.hearing_impaired,
+        );
+    }
     Ok(Setup {
         service,
         formats,

@@ -256,6 +256,8 @@ pub struct Match {
     /// Title and year taken from the file name (the key for [`RenameService::with_matches`]).
     pub query: String,
     pub query_year: Option<i32>,
+    /// Season and episode, for an episode.
+    pub episode: Option<(u32, u32)>,
 }
 
 /// Normalized lookup key of a title, as used by [`RenameService::with_matches`].
@@ -793,6 +795,7 @@ impl RenameService {
                         id: None,
                         query: release.title.trim().to_string(),
                         query_year: release.year,
+                        episode: None,
                     });
                 }
                 return PlanOutcome::Skip(reason);
@@ -825,6 +828,7 @@ impl RenameService {
             id,
             query: release.title.trim().to_string(),
             query_year: release.year,
+            episode: None,
         };
         *matched = match &identified {
             Identified::Episode(e) => Some(found(
@@ -836,6 +840,9 @@ impl RenameService {
             Identified::Movie(m) => Some(found(Category::Movie, &m.name, m.year, m.ids.tmdb)),
             Identified::Track(_) => None,
         };
+        if let (Some(m), Identified::Episode(e)) = (matched.as_mut(), &identified) {
+            m.episode = e.season.zip(e.episode);
+        }
         *released = match &identified {
             Identified::Episode(e) => e.airdate.clone(),
             Identified::Movie(m) => m.released.clone(),

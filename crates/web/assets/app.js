@@ -1393,10 +1393,14 @@ const Settings = {
       f["archives.enabled"].checked = s.archives;
       f["archives.delete"].checked = s.delete_archives;
       for (const [name, set] of [["acoustid.api_key", s.has_acoustid_key], ["tvdb.api_key", s.has_tvdb_key],
-        ["tvdb.pin", s.has_tvdb_pin], ["omdb.api_key", s.has_omdb_key]]) {
+        ["tvdb.pin", s.has_tvdb_pin], ["omdb.api_key", s.has_omdb_key], ["subtitles.api_key", s.has_subtitles_key],
+        ["subtitles.password", s.has_subtitles_password]]) {
         f[name].value = "";
         f[name].placeholder = set ? "set – leave empty to keep" : "not set";
       }
+      f["subtitles.username"].value = s.subtitles_user;
+      f["subtitles.languages"].value = s.subtitles_languages.join(", ");
+      f["subtitles.hearing_impaired"].checked = s.subtitles_hearing_impaired;
       f["rename.conflict"].value = s.conflict;
       f["anime.source"].value = s.anime_source;
       f["anime.title"].value = s.anime_title;
@@ -1429,6 +1433,9 @@ const Settings = {
       "archives.enabled": [String(f["archives.enabled"].checked), String(s.archives)],
       "archives.delete": [String(f["archives.delete"].checked), String(s.delete_archives)],
       "rename.conflict": [f["rename.conflict"].value, s.conflict],
+      "subtitles.username": [f["subtitles.username"].value.trim(), s.subtitles_user],
+      "subtitles.languages": [f["subtitles.languages"].value.trim(), s.subtitles_languages.join(", ")],
+      "subtitles.hearing_impaired": [String(f["subtitles.hearing_impaired"].checked), String(s.subtitles_hearing_impaired)],
       "anime.source": [f["anime.source"].value, s.anime_source],
       "anime.title": [f["anime.title"].value, s.anime_title],
       "web.listen": [f["web.listen"].value.trim(), s.listen],
@@ -1442,7 +1449,7 @@ const Settings = {
     for (const [key, [value, old]] of Object.entries(wanted)) if (value !== old) changes[key] = value;
     if (f["tmdb.api_key"].value.trim()) changes["tmdb.api_key"] = f["tmdb.api_key"].value.trim();
     if (f["web.password"].value) changes["web.password"] = f["web.password"].value;
-    for (const name of ["acoustid.api_key", "tvdb.api_key", "tvdb.pin", "omdb.api_key", "refresh.jellyfin_key", "refresh.plex_token", "refresh.kodi_password"]) {
+    for (const name of ["acoustid.api_key", "tvdb.api_key", "tvdb.pin", "omdb.api_key", "subtitles.api_key", "subtitles.password", "refresh.jellyfin_key", "refresh.plex_token", "refresh.kodi_password"]) {
       if (f[name].value) changes[name] = f[name].value;
     }
     if (!Object.keys(changes).length) { notify("Nothing changed.", "ok"); return; }

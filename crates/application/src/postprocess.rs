@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::media_files::{MediaKind, extension, media_kind};
-use crate::ports::{FileSystem, MediaDetails, MediaServer, MetadataProvider, ScriptRunner};
+use crate::ports::{
+    FileSystem, MediaDetails, MediaServer, MetadataProvider, ScriptRunner, SubtitleCandidate,
+    SubtitleProvider, SubtitleQuery,
+};
 use crate::rename::{Category, ExecResult, Match, PlanItem, RenameAction};
 
 /// A step that comes with mediasort.
@@ -44,6 +47,14 @@ pub const BUILTINS: &[Builtin] = &[
         description: "Series and movies: tvshow.nfo in the series folder, <video name>.nfo next to \
                       a movie – title, plot, genres and ids for Kodi, Jellyfin, Emby and Plex \
                       add-ons. Existing NFO files are kept.",
+    },
+    Builtin {
+        id: "subtitles",
+        label: "Download subtitles",
+        description: "Series and movies: subtitles in the languages of Settings → Subtitles from \
+                      OpenSubtitles, saved as <video name>.<language>.srt. Ones made for exactly \
+                      this release are preferred; languages that already have a subtitle are \
+                      skipped. Needs an OpenSubtitles API key.",
     },
     Builtin {
         id: "url",
@@ -181,9 +192,67 @@ pub struct PostProcessor {
     runner: Option<Arc<dyn ScriptRunner>>,
     metadata: Option<Arc<dyn MetadataProvider>>,
     servers: Vec<Arc<dyn MediaServer>>,
+    subtitles: Option<Subtitles>,
     file_mode: u32,
     delete_archives: bool,
     config: PostConfig,
+}
+
+/// The `subtitles` step's source and wishes.
+struct Subtitles {
+    provider: Arc<dyn SubtitleProvider>,
+    /// ISO 639-1 codes, in the order they are fetched.
+    languages: Vec<String>,
+    /// Prefer subtitles for the hearing impaired.
+    hearing_impaired: bool,
+}
+
+/// `Film.mkv` → `Film.de.srt`
+fn subtitle_path(video: &Path, language: &str) -> PathBuf {
+    let stem = video
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    video.with_file_name(format!("{stem}.{language}.srt"))
+}
+
+/// A subtitle file in `language` next to `video`: `Film.de.srt`, `Film.ger.srt`,
+/// `Film.deu.forced.srt` … (ISO 639-1 or -2 after the video's name).
+fn has_subtitle(fs: &dyn FileSystem, video: &Path, language: &str) -> bool {
+    let (Some(dir), Some(stem)) = (video.parent(), video.file_stem()) else {
+        return false;
+    };
+    let stem = format!("{}.", stem.to_string_lossy().to_lowercase());
+    let codes: Vec<String> = match mediasort_domain::Language::find(language) {
+        Some(l) => [l.iso2(), l.iso3(), l.iso3b(), l.name()]
+            .iter()
+            .map(|c| c.to_lowercase())
+            .collect(),
+        None => vec![language.to_lowercase()],
+    };
+    fs.list_files(dir, false)
+        .unwrap_or_default()
+        .iter()
+        .filter(|f| media_kind(f) == Some(MediaKind::Subtitle))
+        .filter_map(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .filter_map(|n| n.strip_prefix(&stem).map(str::to_string))
+        .any(|rest| rest.split('.').any(|part| codes.iter().any(|c| c == part)))
+}
+
+/// Made for this file first, then (not) for the hearing impaired as wished, then the most
+/// downloaded; machine translations only when there is nothing else.
+fn best_subtitle(
+    found: &[SubtitleCandidate],
+    hearing_impaired: bool,
+) -> Option<&SubtitleCandidate> {
+    found.iter().max_by_key(|c| {
+        (
+            !c.machine_translated,
+            c.hash_match,
+            c.hearing_impaired == hearing_impaired,
+            c.downloads,
+        )
+    })
 }
 
 /// The folders the user gave a run (input or watch folders): `prune` and `clean` never remove
@@ -217,6 +286,7 @@ impl PostProcessor {
             runner: None,
             metadata: None,
             servers: Vec::new(),
+            subtitles: None,
             file_mode: DEFAULT_FILE_MODE,
             delete_archives: false,
             config,
@@ -224,6 +294,21 @@ impl PostProcessor {
     }
 
     /// Media servers for the `refresh` step.
+    /// Where the `subtitles` step gets subtitles and in which languages (ISO 639-1).
+    pub fn with_subtitles(
+        mut self,
+        provider: Arc<dyn SubtitleProvider>,
+        languages: Vec<String>,
+        hearing_impaired: bool,
+    ) -> Self {
+        self.subtitles = Some(Subtitles {
+            provider,
+            languages,
+            hearing_impaired,
+        });
+        self
+    }
+
     pub fn with_servers(mut self, servers: Vec<Arc<dyn MediaServer>>) -> Self {
         self.servers = servers;
         self
@@ -278,6 +363,7 @@ impl PostProcessor {
         let mut matched: BTreeMap<Category, Vec<(PathBuf, &Match)>> = BTreeMap::new();
         let mut dated: BTreeMap<Category, Vec<(PathBuf, Option<&str>)>> = BTreeMap::new();
         let mut sources: BTreeMap<Category, Vec<PathBuf>> = BTreeMap::new();
+        let mut videos: BTreeMap<Category, Vec<(PathBuf, Option<&Match>)>> = BTreeMap::new();
         let mut targets = Vec::new();
         for &(item, result) in &executed {
             let ExecResult::Done { source, target, .. } = result else {
@@ -288,6 +374,12 @@ impl PostProcessor {
                 continue;
             };
             done.entry(category).or_default().push(target.clone());
+            if media_kind(target) == Some(MediaKind::Video) {
+                videos
+                    .entry(category)
+                    .or_default()
+                    .push((target.clone(), item.matched.as_ref()));
+            }
             // A file from an archive leaves the archive's folder.
             sources
                 .entry(category)
@@ -324,6 +416,10 @@ impl PostProcessor {
                         self.urls(category, entries, &mut created)
                     }
                     "chmod" => self.chmod(files.iter().chain(&all_created)),
+                    "subtitles" => {
+                        let entries = videos.get(&category).map(Vec::as_slice).unwrap_or(&[]);
+                        self.subtitles(category, entries, &mut created)
+                    }
                     "prune" => self.prune(action, sources, &folders),
                     "clean" => self.clean(action, sources, &folders),
                     "refresh" => self.refresh(category, &mut refreshed),
@@ -353,6 +449,93 @@ impl PostProcessor {
             }
         }
         reports
+    }
+
+    /// `<video>.<language>.srt` for every renamed video and wanted language without one.
+    fn subtitles(
+        &self,
+        category: Category,
+        videos: &[(PathBuf, Option<&Match>)],
+        created: &mut Vec<PathBuf>,
+    ) -> Result<String, String> {
+        if category == Category::Music {
+            return Ok("only for series and movies".into());
+        }
+        let Some(subs) = &self.subtitles else {
+            return Err("no OpenSubtitles API key (Settings → Subtitles)".into());
+        };
+        if subs.languages.is_empty() {
+            return Err("no subtitle languages chosen (Settings → Subtitles)".into());
+        }
+        let mut saved = Vec::new();
+        let mut missing = Vec::new();
+        let mut errors = Vec::new();
+        'videos: for (video, matched) in videos {
+            let name = video
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            for language in &subs.languages {
+                if has_subtitle(self.fs.as_ref(), video, language) {
+                    continue;
+                }
+                let query = SubtitleQuery {
+                    video: video.clone(),
+                    tmdb_id: matched.and_then(|m| m.id),
+                    episode: matched.and_then(|m| m.episode),
+                    language: language.clone(),
+                };
+                let found = match subs.provider.search(&query) {
+                    Ok(found) => found,
+                    Err(e) => {
+                        errors.push(format!("{name}: {e}"));
+                        break 'videos;
+                    }
+                };
+                let Some(best) = best_subtitle(&found, subs.hearing_impaired) else {
+                    missing.push(format!("{name} ({language})"));
+                    continue;
+                };
+                let bytes = match subs.provider.download(best.file_id) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        // Mostly the daily download limit: the next videos would fail too.
+                        errors.push(format!("{name}: {e}"));
+                        break 'videos;
+                    }
+                };
+                let path = subtitle_path(video, language);
+                match self.fs.write_file(&path, &bytes) {
+                    Ok(()) => {
+                        created.push(path.clone());
+                        let exact = if best.hash_match {
+                            ", made for this file"
+                        } else {
+                            ""
+                        };
+                        saved.push(format!("{} ({}{exact})", path.display(), best.release));
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", path.display())),
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        if !saved.is_empty() {
+            parts.push(format!("saved {}", saved.join("; ")));
+        }
+        if !missing.is_empty() {
+            parts.push(format!("none found for {}", missing.join(", ")));
+        }
+        if errors.is_empty() {
+            Ok(if parts.is_empty() {
+                "every video has its subtitles".into()
+            } else {
+                parts.join("; ")
+            })
+        } else {
+            parts.extend(errors);
+            Err(parts.join("; "))
+        }
     }
 
     /// One `<folder>.m3u` per target folder with all audio (music) or video files in it.
@@ -1135,6 +1318,7 @@ mod tests {
     use crate::ports::PortError;
     use crate::rename::PlanOutcome;
     use crate::testing::{InMemoryFileSystem, RecordingRunner};
+    use std::sync::Mutex;
 
     fn item(source: &str, target: &str, category: Option<Category>) -> (PlanItem, ExecResult) {
         (
@@ -1301,8 +1485,158 @@ mod tests {
             id,
             query: "x".into(),
             query_year: None,
+            episode: None,
         });
         entry
+    }
+
+    struct FakeSubtitles {
+        found: Vec<SubtitleCandidate>,
+        searched: Mutex<Vec<SubtitleQuery>>,
+        fail_download: bool,
+    }
+
+    impl SubtitleProvider for FakeSubtitles {
+        fn search(&self, query: &SubtitleQuery) -> Result<Vec<SubtitleCandidate>, PortError> {
+            self.searched.lock().unwrap().push(query.clone());
+            Ok(if query.language == "de" {
+                self.found.clone()
+            } else {
+                vec![]
+            })
+        }
+        fn download(&self, file_id: u64) -> Result<Vec<u8>, PortError> {
+            if self.fail_download {
+                return Err(PortError("download limit reached".into()));
+            }
+            Ok(format!("1\nsubtitle {file_id}\n").into_bytes())
+        }
+    }
+
+    fn candidate(file_id: u64, hash_match: bool, downloads: u64) -> SubtitleCandidate {
+        SubtitleCandidate {
+            file_id,
+            release: format!("release {file_id}"),
+            hash_match,
+            downloads,
+            hearing_impaired: false,
+            machine_translated: false,
+        }
+    }
+
+    #[test]
+    fn subtitles_are_saved_next_to_the_video_unless_there_is_one() {
+        let fs = Arc::new(InMemoryFileSystem::with_files(&[
+            "/in/Dark.S01E01.mkv",
+            "/in/Dark.S01E02.mkv",
+            "/tv/Dark/Dark S01E02.ger.srt",
+        ]));
+        let provider = Arc::new(FakeSubtitles {
+            found: vec![
+                candidate(1, false, 900),
+                candidate(2, true, 10),
+                SubtitleCandidate {
+                    machine_translated: true,
+                    ..candidate(3, true, 5000)
+                },
+            ],
+            searched: Mutex::new(vec![]),
+            fail_download: false,
+        });
+        let config = PostConfig {
+            series: vec!["subtitles".into()],
+            ..Default::default()
+        };
+        let post = PostProcessor::new(fs.clone(), config).with_subtitles(
+            provider.clone(),
+            vec!["de".into(), "en".into()],
+            false,
+        );
+        let matched = |episode| Match {
+            category: Category::Series,
+            title: "Dark".into(),
+            year: None,
+            id: Some(70523),
+            query: "Dark".into(),
+            query_year: None,
+            episode: Some((1, episode)),
+        };
+        let items: Vec<(PlanItem, ExecResult)> = [1, 2]
+            .into_iter()
+            .map(|e| {
+                let source = PathBuf::from(format!("/in/Dark.S01E0{e}.mkv"));
+                let target = PathBuf::from(format!("/tv/Dark/Dark S01E0{e}.mkv"));
+                fs.set_size(target.to_str().unwrap(), 1);
+                let mut item = item(
+                    source.to_str().unwrap(),
+                    target.to_str().unwrap(),
+                    Some(Category::Series),
+                );
+                item.0.matched = Some(matched(e));
+                item
+            })
+            .collect();
+        let reports = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move, &[]);
+        assert!(reports[0].ok, "{reports:?}");
+        let saved = fs
+            .contents
+            .lock()
+            .unwrap()
+            .get(Path::new("/tv/Dark/Dark S01E01.de.srt"))
+            .cloned();
+        assert_eq!(
+            saved,
+            Some(b"1\nsubtitle 2\n".to_vec()),
+            "made for this file beats more downloads"
+        );
+        assert_eq!(
+            reports[0].created,
+            [PathBuf::from("/tv/Dark/Dark S01E01.de.srt")]
+        );
+        assert!(
+            reports[0].message.contains("made for this file"),
+            "{}",
+            reports[0].message
+        );
+        assert!(
+            reports[0]
+                .message
+                .contains("none found for Dark S01E01.mkv (en), Dark S01E02.mkv (en)"),
+            "{}",
+            reports[0].message
+        );
+        let searched = provider.searched.lock().unwrap();
+        assert_eq!(searched.len(), 3, "S01E02 already has German subtitles");
+        assert_eq!(searched[0].tmdb_id, Some(70523));
+        assert_eq!(searched[0].episode, Some((1, 1)));
+
+        let failing = Arc::new(FakeSubtitles {
+            found: vec![candidate(1, false, 1)],
+            searched: Mutex::new(vec![]),
+            fail_download: true,
+        });
+        let config = PostConfig {
+            series: vec!["subtitles".into()],
+            ..Default::default()
+        };
+        let post = PostProcessor::new(fs.clone(), config.clone()).with_subtitles(
+            failing.clone(),
+            vec!["de".into()],
+            false,
+        );
+        fs.remove("/tv/Dark/Dark S01E01.de.srt");
+        let reports = post.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move, &[]);
+        assert!(!reports[0].ok);
+        assert!(reports[0].message.contains("download limit reached"));
+        assert_eq!(
+            failing.searched.lock().unwrap().len(),
+            1,
+            "stops after the first failure"
+        );
+
+        let without = PostProcessor::new(fs.clone(), config);
+        let reports = without.run(items.iter().map(|(i, r)| (i, r)), RenameAction::Move, &[]);
+        assert!(!reports[0].ok && reports[0].message.contains("API key"));
     }
 
     #[test]

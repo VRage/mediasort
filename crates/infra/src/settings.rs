@@ -42,6 +42,33 @@ pub struct Settings {
     pub drives: Drives,
     /// Named formats for single runs (Rename tab) and watched folders (`[[presets]]`).
     pub presets: Vec<Preset>,
+    pub subtitles: SubtitleSettings,
+}
+
+/// OpenSubtitles for the `subtitles` post-processing step; empty key = off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleSettings {
+    pub api_key: String,
+    /// Account for its download quota (without: a few downloads a day).
+    pub username: String,
+    pub password: String,
+    /// ISO 639-1 codes, fetched in this order.
+    pub languages: Vec<String>,
+    /// Prefer subtitles for the hearing impaired.
+    pub hearing_impaired: bool,
+}
+
+impl Default for SubtitleSettings {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            username: String::new(),
+            password: String::new(),
+            languages: vec!["de".into(), "en".into()],
+            hearing_impaired: false,
+        }
+    }
 }
 
 /// A named format that applies to series, movies and music alike.
@@ -514,6 +541,8 @@ impl Settings {
         copy.tvdb.api_key = mask(&copy.tvdb.api_key);
         copy.tvdb.pin = mask(&copy.tvdb.pin);
         copy.omdb.api_key = mask(&copy.omdb.api_key);
+        copy.subtitles.api_key = mask(&copy.subtitles.api_key);
+        copy.subtitles.password = mask(&copy.subtitles.password);
         copy.refresh.jellyfin_key = mask(&copy.refresh.jellyfin_key);
         copy.refresh.plex_token = mask(&copy.refresh.plex_token);
         copy.refresh.kodi_password = mask(&copy.refresh.kodi_password);
@@ -591,6 +620,17 @@ api_key = ""
 # user-supported keys, your subscriber PIN (https://thetvdb.com/subscribe). Empty = off.
 api_key = ""
 pin = ""
+
+[subtitles]
+# OpenSubtitles for the "subtitles" post-processing step: API key from
+# https://www.opensubtitles.com/en/consumers (empty = off). With username and password downloads
+# count against the account (more per day than without).
+api_key = ""
+username = ""
+password = ""
+# ISO 639-1 codes, saved as <video name>.<code>.srt
+languages = ["de", "en"]
+hearing_impaired = false
 
 [omdb]
 # OMDb: IMDb ratings in the NFO files of the "nfo" step. Free key from
@@ -740,6 +780,11 @@ pub const KEYS: &[&str] = &[
     "tvdb.api_key",
     "tvdb.pin",
     "omdb.api_key",
+    "subtitles.api_key",
+    "subtitles.username",
+    "subtitles.password",
+    "subtitles.languages",
+    "subtitles.hearing_impaired",
     "anime.source",
     "anime.title",
     "ffprobe.path",
@@ -792,6 +837,19 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
             }
             value(array)
         }
+        "subtitles.languages" => {
+            let mut array = Array::new();
+            for code in new_value
+                .split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                let l = Language::find(code)
+                    .ok_or_else(|| SettingsError(format!("unknown language '{code}'")))?;
+                array.push(l.iso2());
+            }
+            value(array)
+        }
         "general.localize" => {
             let mut array = Array::new();
             for code in new_value
@@ -828,17 +886,19 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
             })?;
             value(gb as i64)
         }
-        "musicbrainz.enabled" | "archives.enabled" | "archives.delete" | "drives.fallback" => {
-            match new_value.trim().to_ascii_lowercase().as_str() {
-                "true" | "yes" | "on" | "1" => value(true),
-                "false" | "no" | "off" | "0" => value(false),
-                _ => {
-                    return Err(SettingsError(format!(
-                        "{key} must be true or false, got '{new_value}'"
-                    )));
-                }
+        "musicbrainz.enabled"
+        | "archives.enabled"
+        | "archives.delete"
+        | "drives.fallback"
+        | "subtitles.hearing_impaired" => match new_value.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => value(true),
+            "false" | "no" | "off" | "0" => value(false),
+            _ => {
+                return Err(SettingsError(format!(
+                    "{key} must be true or false, got '{new_value}'"
+                )));
             }
-        }
+        },
         "web.listen" => {
             new_value
                 .trim()
@@ -1406,6 +1466,20 @@ mod tests {
         assert_eq!(load(&path).unwrap().presets.len(), 1);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("[drives]"), "the rest of the file stays");
+    }
+
+    #[test]
+    fn subtitle_languages_are_iso_639_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        init(&path, false).unwrap();
+        assert_eq!(load(&path).unwrap().subtitles.languages, ["de", "en"]);
+        set(&path, "subtitles.languages", "German, eng,fr").unwrap();
+        set(&path, "subtitles.api_key", "secret-key").unwrap();
+        let s = load(&path).unwrap();
+        assert_eq!(s.subtitles.languages, ["de", "en", "fr"]);
+        assert!(!s.to_masked_toml().contains("secret-key"));
+        assert!(set(&path, "subtitles.languages", "klingon").is_err());
     }
 
     #[test]

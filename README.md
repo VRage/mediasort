@@ -241,6 +241,15 @@ the renamed files – series, movie and music each have their own list (Formats 
 - **Create playlist** (`playlist`): `<folder>.m3u` in every target folder, listing all its audio files
   (video files for series and movies), also those of earlier runs
 - **Update time stamp** (`touch`): sets the modification time of the new files to now
+- **Download subtitles** (`subtitles`, series and movies): subtitles from
+  [OpenSubtitles](https://www.opensubtitles.com) in the languages of `[subtitles] languages`
+  (Settings → Subtitles, default German and English), saved as `<video name>.de.srt`. A subtitle
+  made for exactly this file (same hash) wins, then the most downloaded one; machine translations
+  only when there is nothing else. Languages that already have a subtitle next to the video
+  (`.de.srt`, `.ger.srt`, `.deu.forced.srt` …) are skipped. Needs an API key from
+  [opensubtitles.com/consumers](https://www.opensubtitles.com/en/consumers); with username and
+  password the downloads count against the account's daily quota. When the quota is used up the
+  step stops and says so.
 - **Download artwork** (`artwork`, series and movies, needs a TMDb key): `poster.jpg` and
   `fanart.jpg` into the movie folder or the series folder (the folder above `Season 01`, `Staffel 1`,
   `S01`, `Specials`)

@@ -81,6 +81,41 @@ pub trait FileSystem: Send + Sync {
     }
 }
 
+/// What a subtitle is wanted for: a renamed video and what it was recognized as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleQuery {
+    /// The video (its hash finds subtitles made for exactly this release).
+    pub video: PathBuf,
+    /// TMDb id of the movie, or of the series for an episode.
+    pub tmdb_id: Option<u64>,
+    /// Season and episode of an episode.
+    pub episode: Option<(u32, u32)>,
+    /// ISO 639-1 code, e.g. `de`.
+    pub language: String,
+}
+
+/// A subtitle found by a [`SubtitleProvider`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleCandidate {
+    /// Id to download it with.
+    pub file_id: u64,
+    /// Release it was made for.
+    pub release: String,
+    /// Made for exactly this video file (same hash).
+    pub hash_match: bool,
+    pub downloads: u64,
+    pub hearing_impaired: bool,
+    /// Translated by a machine or an AI.
+    pub machine_translated: bool,
+}
+
+/// Finds and downloads subtitles (OpenSubtitles).
+pub trait SubtitleProvider: Send + Sync {
+    fn search(&self, query: &SubtitleQuery) -> Result<Vec<SubtitleCandidate>, PortError>;
+    /// The subtitle file (SRT).
+    fn download(&self, file_id: u64) -> Result<Vec<u8>, PortError>;
+}
+
 /// A media server whose library can be told to look for new files (Jellyfin, Emby, Plex, Kodi).
 pub trait MediaServer: Send + Sync {
     /// Shown in reports ("Jellyfin", "Plex" …).

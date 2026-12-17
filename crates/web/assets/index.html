@@ -236,6 +236,20 @@
           <span class="hint">Optional: IMDb ratings in NFO files. Free key from
             <a href="https://www.omdbapi.com/apikey.aspx" target="_blank" rel="noopener">omdbapi.com</a> (1000 requests a day).</span>
         </label>
+        <h4>Subtitles (OpenSubtitles)</h4>
+        <p class="hint">For the post-processing step <em>Download subtitles</em> (tick it per kind in the Formats tab).
+          API key from <a href="https://www.opensubtitles.com/en/consumers" target="_blank" rel="noopener">opensubtitles.com/consumers</a>;
+          with your account's username and password the downloads count against its daily quota (more than without).</p>
+        <div class="grid3">
+          <label>API key <input name="subtitles.api_key" type="password" autocomplete="off"></label>
+          <label>Username <input name="subtitles.username" type="text" autocomplete="off"></label>
+          <label>Password <input name="subtitles.password" type="password" autocomplete="off"></label>
+        </div>
+        <div class="grid2">
+          <label>Languages <input name="subtitles.languages" type="text" placeholder="de, en">
+            <span class="hint">In this order, saved as <code>&lt;video&gt;.de.srt</code>.</span></label>
+          <label class="inline"><input name="subtitles.hearing_impaired" type="checkbox"> Prefer subtitles for the hearing impaired</label>
+        </div>
         <label class="inline"><input name="archives.enabled" type="checkbox"> Look into archives (RAR, ZIP, 7z)
           <span class="hint">Media files inside are planned like other files and unpacked to their new place.</span></label>
         <label class="inline"><input name="archives.delete" type="checkbox"> Delete archives after moving

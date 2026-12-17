@@ -8,6 +8,7 @@ pub mod http;
 pub mod media_server;
 pub mod musicbrainz;
 pub mod omdb;
+pub mod opensubtitles;
 pub mod tmdb;
 pub mod tmdb_meta;
 pub mod tmdb_movie;
