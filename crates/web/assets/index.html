@@ -74,6 +74,7 @@
               <option value="series">Series</option>
               <option value="movie">Movie</option>
               <option value="music">Music</option>
+              <option value="photo">Photos</option>
               <option value="custom">Custom format…</option>
             </select>
           </label>
@@ -94,6 +95,7 @@
                 <option value="series">Series</option>
                 <option value="movie">Movies</option>
                 <option value="music">Music</option>
+                <option value="photo">Photos</option>
               </select>
             </label>
             <label class="inline">Start from
@@ -109,6 +111,19 @@
             <summary>Bindings (click to insert)</summary>
             <div id="custom-bindings" class="chips"></div>
           </details>
+        </div>
+        <div id="rename-photo" class="photo-options hidden">
+          <div class="row wrap">
+            <label class="inline">Add tags <input id="photo-tags" type="text" spellcheck="false" placeholder="e.g. Urlaub, Familie"></label>
+            <label class="inline"><input type="checkbox" id="photo-remove-location"> Remove location (GPS)</label>
+            <label class="inline"><input type="checkbox" id="photo-remove-private"> Remove private data</label>
+          </div>
+          <p class="muted small">Photos and videos are named by when they were taken: the EXIF date, else a date in the
+            file name (<code>IMG_20240517_140322</code>), else the time the file was changed. The video of a Live Photo,
+            <code>.aae</code> and <code>.xmp</code> files and a RAW next to its JPEG follow their photo. A name that is
+            taken gets a number; a photo that is already there (same name and size) is skipped. Tags (Windows “Tags”) and
+            removals are written after Move or Copy, not with hard links. Private data: serial numbers, owner, maker notes,
+            software, comments – date, camera, exposure and orientation stay.</p>
         </div>
         <p class="muted small">Uses the formats from the Formats tab (saved), or the custom format for this run only. Nothing is changed until you click Apply. Ctrl+Enter starts the preview.</p>
         <div class="drop-overlay">Drop to add</div>
@@ -187,6 +202,17 @@
         <div class="caret-line hidden"></div>
         <div class="preview"><span class="label">Preview</span><code class="path"></code></div>
         <ul class="empty-blocks"></ul>
+      </div>
+
+      <div class="card format-card" data-kind="photo" data-key="formats.photo">
+        <div class="card-head"><h3>Photo format</h3><span class="check"></span></div>
+        <textarea spellcheck="false" rows="3"></textarea>
+        <div class="caret-line hidden"></div>
+        <div class="preview"><span class="label">Preview</span><code class="path"></code></div>
+        <ul class="empty-blocks"></ul>
+        <p class="muted small">Used with “Treat as: Photos” (Rename tab, watched folders). Pictures and phone videos are
+          named by when they were taken: <code>{date}</code> <code>{time}</code> <code>{y}</code>
+          <code>{month.pad(2)}</code> <code>{monthName}</code> <code>{camera}</code> …</p>
       </div>
 
       <div class="row end">

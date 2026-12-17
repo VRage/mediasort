@@ -78,7 +78,12 @@ pub type Opener = Arc<dyn Fn(OpenRequest) + Send + Sync>;
 
 /// Shared state of all requests.
 /// A preview kept for applying: its rows and the folders `prune` / `clean` keep.
-pub(crate) type StoredPlan = (Vec<PlanItem>, Vec<PathBuf>);
+/// A preview: its items, the folders kept when emptied, and the photo edit chosen for it.
+pub(crate) type StoredPlan = (
+    Vec<PlanItem>,
+    Vec<PathBuf>,
+    mediasort_application::ports::PhotoEdit,
+);
 
 pub struct AppState {
     pub config_path: PathBuf,
@@ -472,6 +477,13 @@ mod tests {
         let (_, p) = call(&f.app, Method::POST, "/api/format/preview", Some(req)).await;
         assert_eq!(p["path"], "Dune - Part Two (2024)_2160p.mkv");
 
+        let req = json!({ "format": "{monthName} {date} {time} {camera}", "kind": "photo", "language": "de" });
+        let (_, p) = call(&f.app, Method::POST, "/api/format/preview", Some(req)).await;
+        assert_eq!(
+            p["path"],
+            "Mai 2024-05-17 14-03-22 Apple iPhone 15 Pro.heic"
+        );
+
         let req = json!({ "format": "{n}/{album}/{pi.pad(2)} - {t}", "kind": "music" });
         let (_, p) = call(&f.app, Method::POST, "/api/format/preview", Some(req)).await;
         let sep = std::path::MAIN_SEPARATOR;
@@ -677,6 +689,55 @@ mod tests {
         );
         let (code, _) = call(&f.app, Method::POST, "/api/plan/999/cancel", None).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn photos_are_tagged_when_the_preview_is_applied() {
+        use mediasort_application::ports::PhotoReader;
+        let f = fixture();
+        let input = f.dir.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        let jpeg = include_bytes!("../../infra/testdata/tiny.jpg");
+        fs::write(input.join("IMG_20240517_140322.jpg"), jpeg).unwrap();
+        fs::write(input.join("IMG_20240517_140322.mov"), b"video").unwrap();
+        let lib = f
+            .dir
+            .path()
+            .join("fotos")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let req = json!({ "inputs": [input.display().to_string()], "kind": "photo",
+            "custom_format": format!("{lib}/{{y}}/{{date}} {{time}}"),
+            "photo_tags": "Urlaub, Familie", "remove_location": true });
+        let (code, plan) = call(&f.app, Method::POST, "/api/plan", Some(req)).await;
+        assert_eq!(code, StatusCode::OK, "{plan}");
+        let items = plan["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{plan}");
+        assert!(
+            items[0]["warnings"].as_array().unwrap().is_empty(),
+            "{plan}"
+        );
+        let id = plan["id"].as_u64().unwrap();
+        let (code, results) = call(
+            &f.app,
+            Method::POST,
+            "/api/apply",
+            Some(json!({ "id": id, "action": "move" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{results}");
+        assert_eq!(results["post"][0]["step"], "photo-metadata", "{results}");
+        assert_eq!(results["post"][0]["ok"], true, "{results}");
+        let photo = f.dir.path().join("fotos/2024/2024-05-17 14-03-22.jpg");
+        let read = mediasort_infra::ExifPhotos.read_photo(&photo).unwrap();
+        assert_eq!(read.keywords, ["Urlaub", "Familie"]);
+        assert!(
+            f.dir
+                .path()
+                .join("fotos/2024/2024-05-17 14-03-22.mov")
+                .exists()
+        );
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ mod language;
 mod media;
 mod movie;
 mod music;
+mod photo;
 
 pub use episode::EpisodeSource;
 pub use file::{FileContext, FileSource};
@@ -16,8 +17,9 @@ pub use language::LanguageObject;
 pub use media::{MEDIA_NAMES, MediaSource, uses_media};
 pub use movie::MovieSource;
 pub use music::MusicSource;
+pub use photo::PhotoSource;
 
-use mediasort_domain::{Episode, MediaInfo, Movie, Track};
+use mediasort_domain::{Episode, MediaInfo, Movie, Photo, Track};
 use mediasort_format::CompositeBindings;
 
 /// All bindings for an episode file.
@@ -57,6 +59,13 @@ pub fn music_bindings(
         bindings = bindings.with(MediaSource::new(media));
     }
     bindings.with(FileSource::new(file))
+}
+
+/// All bindings for a photo or a video in photo mode (`{monthName}` in `language`).
+pub fn photo_bindings(photo: Photo, language: &str, file: FileContext) -> CompositeBindings {
+    CompositeBindings::new()
+        .with(PhotoSource::new(photo, language))
+        .with(FileSource::new(file))
 }
 
 /// Metadata text must not create folders: slashes become dashes.

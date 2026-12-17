@@ -118,9 +118,14 @@ const Watch = {
   },
 
   summary(f) {
-    const kinds = { auto: "series, movies and music", series: "series", movie: "movies", music: "music" };
+    const kinds = { auto: "series, movies and music", series: "series", movie: "movies", music: "music", photo: "photos" };
     const actions = { move: "Move", copy: "Copy", hardlink: "Hard link", test: "Test (only log)" };
-    const own = ["series", "movie", "music"].filter(k => f[`${k}_format`]).length;
+    const own = ["series", "movie", "music", "photo"].filter(k => f[`${k}_format`]).length;
+    const photo = f.kind !== "photo" ? [] : [
+      f.photo_tags ? `tags ${f.photo_tags}` : null,
+      f.remove_location ? "without location" : null,
+      f.remove_private ? "without private data" : null,
+    ];
     return [
       f.running ? "watching" : (f.enabled ? "not running" : "stopped"),
       actions[f.action] || f.action,
@@ -128,6 +133,7 @@ const Watch = {
       `every ${f.interval} s, after ${f.settle} s unchanged`,
       f.preset ? `preset ${f.preset}` : null,
       own ? `${own} own format(s)` : null,
+      ...photo,
       Drives.list.length ? `drive ${f.drive || Drives.list[0]}` : null,
       f.pending ? `${f.pending} file(s) waiting` : null,
     ].filter(Boolean).join(" · ");
@@ -169,7 +175,7 @@ const Watch = {
         h("label", {}, "Action", select("action",
           { move: "Move", copy: "Copy", hardlink: "Hard link", test: "Test (only log)" })),
         h("label", {}, "Treat as", select("kind",
-          { auto: "Automatic", series: "Series", movie: "Movie", music: "Music" }))),
+          { auto: "Automatic", series: "Series", movie: "Movie", music: "Music", photo: "Photos" }))),
       h("div", { class: "grid2" },
         h("label", {}, "Check every (s)", h("input", { name: "interval", type: "number", min: 1, value: f.interval })),
         h("label", {}, "Wait unchanged (s)", h("input", { name: "settle", type: "number", min: 0, value: f.settle }))),
@@ -178,6 +184,15 @@ const Watch = {
       format("series", "Series"),
       format("movie", "Movie"),
       format("music", "Music"),
+      format("photo", "Photo"),
+      h("fieldset", { class: "photo-options" },
+        h("legend", {}, "Photos"),
+        h("label", {}, "Add tags", h("input", { name: "photo_tags", value: f.photo_tags || "",
+          placeholder: "e.g. Urlaub, Familie (comma-separated)" })),
+        h("label", { class: "inline" }, h("input", { type: "checkbox", name: "remove_location", checked: !!f.remove_location }),
+          " Remove location (GPS)"),
+        h("label", { class: "inline" }, h("input", { type: "checkbox", name: "remove_private", checked: !!f.remove_private }),
+          " Remove private data (serial numbers, owner, maker notes; date and camera stay)")),
       h("p", { class: "muted small" }, "A preset (saved in the Rename tab under Custom format) is used for every kind of file; "
         + "an own format below wins for its kind. Formats use the same bindings as the Formats tab. Changes apply from the next check on."),
       h("div", { class: "row end" },
@@ -185,7 +200,10 @@ const Watch = {
         h("button", { type: "submit", class: "primary" }, "Save")));
     const showFormats = () => {
       const kind = form.elements.kind.value;
-      $$(".format", form).forEach(l => l.classList.toggle("hidden", kind !== "auto" && l.dataset.kind !== kind));
+      // Automatic sorts series, movies and music; photos only in photo mode.
+      $$(".format", form).forEach(l => l.classList.toggle("hidden",
+        kind === "auto" ? l.dataset.kind === "photo" : l.dataset.kind !== kind));
+      $(".photo-options", form).classList.toggle("hidden", kind !== "photo");
     };
     form.elements.kind.addEventListener("change", showFormats);
     showFormats();
@@ -200,6 +218,10 @@ const Watch = {
         series_format: form.elements.series_format.value.trim(),
         movie_format: form.elements.movie_format.value.trim(),
         music_format: form.elements.music_format.value.trim(),
+        photo_format: form.elements.photo_format.value.trim(),
+        photo_tags: form.elements.photo_tags.value.trim(),
+        remove_location: form.elements.remove_location.checked,
+        remove_private: form.elements.remove_private.checked,
         drive: form.elements.drive.value,
         preset: form.elements.preset.value,
       };
@@ -363,7 +385,7 @@ const Rename = {
 
   /** What a plan is made from. */
   request(inputs) {
-    return { inputs, ...Custom.request(), offline: $("#rename-offline").checked,
+    return { inputs, ...Custom.request(), ...PhotoOptions.request(), offline: $("#rename-offline").checked,
       matches: Object.values(this.matches), drive: Drives.list.length ? $("#rename-drive").value : null };
   },
 
@@ -854,7 +876,8 @@ const Presets = {
       h("optgroup", { label: "Formats tab" },
         h("option", { value: "setting:series_format" }, "Series format"),
         h("option", { value: "setting:movie_format" }, "Movie format"),
-        h("option", { value: "setting:music_format" }, "Music format")),
+        h("option", { value: "setting:music_format" }, "Music format"),
+        h("option", { value: "setting:photo_format" }, "Photo format")),
       list.length ? h("optgroup", { label: "Presets" },
         ...list.map(p => h("option", { value: "preset:" + p.name }, p.name))) : null);
     Custom.showPreset();
@@ -882,6 +905,10 @@ const BINDINGS = [
   ["audio.language =~ /de/ ? localize.de.n : n", "German name if German audio"],
   ["artist", "music: track artist"], ["albumArtist", "music: album artist (= n)"], ["album", "music: album"],
   ["pi.pad(2)", "music: track 01"], ["medium", "music: disc"], ["genre", "music: genre"],
+  ["date", "photo: 2024-05-17"], ["time", "photo: 14-03-22"], ["month.pad(2)", "photo: month 05"],
+  ["monthName", "photo: Mai"], ["day.pad(2)", "photo: day"], ["camera", "photo: Apple iPhone 15 Pro"],
+  ["lens", "photo: lens"], ["width+'x'+height", "photo: 4032x3024"], ["iso", "photo: ISO"], ["focal", "photo: mm"],
+  ["tags", "photo: keywords"], ["type", "Photo / Video"], ["dateSource", "exif / name / file"],
 ];
 
 const Formats = {
@@ -900,6 +927,7 @@ const Formats = {
 
   savedFrom(s) {
     return { "formats.series": s.series_format, "formats.movie": s.movie_format, "formats.music": s.music_format,
+      "formats.photo": s.photo_format,
       "drives.paths": s.drives.join("\n"), "drives.fallback": String(s.drives_fallback),
       "drives.min_free_gb": String(s.drives_min_free_gb) };
   },
@@ -1011,6 +1039,39 @@ for (const card of $$(".format-card")) {
 $("#formats-save").addEventListener("click", () => Formats.save());
 $("#formats-reset").addEventListener("click", () => Formats.reset());
 
+// ---------- photo options in the Rename tab ----------
+const PhotoOptions = {
+  /** Photos are sorted: "Treat as: Photos", or a custom format for photos. */
+  active() {
+    const kind = $("#rename-kind").value;
+    return kind === "photo" || (kind === "custom" && $("#custom-kind").value === "photo");
+  },
+
+  show() { $("#rename-photo").classList.toggle("hidden", !this.active()); },
+
+  request() {
+    if (!this.active()) return {};
+    return {
+      photo_tags: $("#photo-tags").value.trim(),
+      remove_location: $("#photo-remove-location").checked,
+      remove_private: $("#photo-remove-private").checked,
+    };
+  },
+};
+{
+  const saved = JSON.parse(localStorage.getItem("mediasort.photoOptions") || "{}");
+  $("#photo-tags").value = saved.tags || "";
+  $("#photo-remove-location").checked = !!saved.location;
+  $("#photo-remove-private").checked = !!saved.private;
+  const store = () => localStorage.setItem("mediasort.photoOptions", JSON.stringify({
+    tags: $("#photo-tags").value, location: $("#photo-remove-location").checked,
+    private: $("#photo-remove-private").checked,
+  }));
+  for (const id of ["#photo-tags", "#photo-remove-location", "#photo-remove-private"]) $(id).addEventListener("change", store);
+  for (const id of ["#rename-kind", "#custom-kind"]) $(id).addEventListener("change", () => PhotoOptions.show());
+  PhotoOptions.show();
+}
+
 // ---------- custom format in the Rename tab ("Treat as" → "Custom format…") ----------
 const Custom = {
   /** Inputs (as text) the file choice was made for. */
@@ -1118,7 +1179,7 @@ const Custom = {
     try {
       const kind = $("#custom-kind").value;
       const p = await api("POST", "/api/format/preview", { format, german_audio: true,
-        kind: { movie: "movie", music: "music" }[kind] || "episode",
+        kind: { movie: "movie", music: "music", photo: "photo" }[kind] || "episode",
         drive: Drives.list.length ? $("#rename-drive").value : null });
       if (run !== this.run) return;
       if (!p.check.ok) { Formats.showError(card, format, p.check); return; }
@@ -1152,6 +1213,7 @@ const Custom = {
 {
   $("#custom-format").value = localStorage.getItem("mediasort.customFormat") || "";
   $("#custom-kind").value = localStorage.getItem("mediasort.customKind") || "auto";
+  PhotoOptions.show();
   const changed = debounce(() => Custom.changed(), 300);
   $("#rename-kind").addEventListener("change", () => Custom.toggle());
   $("#custom-format").addEventListener("input", changed);
@@ -1230,7 +1292,7 @@ const Post = {
       : "$MEDIASORT_FILES, $MEDIASORT_FOLDERS (one path per line), $MEDIASORT_KIND, $MEDIASORT_ACTION";
     return h("details", { class: "post" },
       h("summary", {}, "Post-processing", h("span", { class: "post-count" })),
-      h("p", { class: "muted small" }, "Ticked steps run after move/copy/hard-link (not in test mode), in this order. Scripts are shared by series, movie and music: tick them where they should run."),
+      h("p", { class: "muted small" }, "Ticked steps run after move/copy/hard-link (not in test mode), in this order. Scripts are shared by series, movies, music and photos: tick them where they should run."),
       h("div", { class: "post-steps" }),
       h("div", { class: "post-editor" },
         h("h4", { class: "post-editor-title" }, "New script"),
@@ -1242,7 +1304,7 @@ const Post = {
   async save(next) {
     try {
       this.cfg = await api("PUT", "/api/postprocess", {
-        series: next.series, movie: next.movie, music: next.music, scripts: next.scripts,
+        series: next.series, movie: next.movie, music: next.music, photo: next.photo, scripts: next.scripts,
       });
       this.render();
       return true;
@@ -1294,7 +1356,7 @@ const Post = {
       const script = next.scripts.find(s => s.name === old);
       script.name = name;
       script.command = command;
-      for (const c of ["series", "movie", "music"]) next[c] = next[c].map(id => id === old ? name : id);
+      for (const c of ["series", "movie", "music", "photo"]) next[c] = next[c].map(id => id === old ? name : id);
     } else {
       next.scripts.push({ name, command });
       next[cat].push(name);
@@ -1306,10 +1368,10 @@ const Post = {
   },
 
   async remove(name) {
-    if (!confirm(`Delete the script "${name}"? It is removed from series, movie and music.`)) return;
+    if (!confirm(`Delete the script "${name}"? It is removed from every kind of file.`)) return;
     const next = this.clone();
     next.scripts = next.scripts.filter(s => s.name !== name);
-    for (const c of ["series", "movie", "music"]) next[c] = next[c].filter(id => id !== name);
+    for (const c of ["series", "movie", "music", "photo"]) next[c] = next[c].filter(id => id !== name);
     if (await this.save(next)) {
       for (const card of $$(".format-card")) if (this.editing[this.category(card)] === name) this.stopEdit(card);
       notify(`Script "${name}" deleted.`, "ok");

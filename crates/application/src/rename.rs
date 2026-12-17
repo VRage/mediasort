@@ -1,6 +1,6 @@
 //! Use case: plan new names for media files, then execute the plan (or only show it).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -8,13 +8,18 @@ use std::sync::Arc;
 
 use mediasort_format::{BlockFailure, Format, MethodRegistry, RenderOptions};
 
-use mediasort_domain::{Episode, Movie, Quality, ReleaseInfo, Track};
+use mediasort_domain::{DateSource, Episode, Movie, Photo, Quality, ReleaseInfo, Taken, Track};
 
-use crate::bindings::{FileContext, episode_bindings, movie_bindings, music_bindings};
-use crate::media_files::{MediaKind, companion_video, extension, media_kind, subtitle_language};
+use crate::bindings::{
+    FileContext, episode_bindings, movie_bindings, music_bindings, photo_bindings,
+};
+use crate::media_files::{
+    MediaKind, PhotoFile, companion_video, extension, media_kind, photo_file, photo_stem,
+    subtitle_language,
+};
 use crate::ports::{
-    AudioIdentifier, EpisodeResolver, FileSystem, MediaInspector, MovieResolver, ReleaseParser,
-    TagReader, TrackResolver,
+    AudioIdentifier, EpisodeResolver, FileSystem, MediaInspector, MovieResolver, PhotoReader,
+    ReleaseParser, TagReader, TrackResolver,
 };
 
 /// What to do with a planned rename.
@@ -88,6 +93,8 @@ pub enum SkipReason {
     NoDrive,
     /// No drive for `{drive}` can be reached or has room for the file (why, per drive).
     NoDriveAvailable(String),
+    /// An `.xmp` / `.aae` file without a photo of the same name.
+    Sidecar,
 }
 
 impl fmt::Display for SkipReason {
@@ -132,6 +139,7 @@ impl fmt::Display for SkipReason {
             SkipReason::NoDriveAvailable(why) => {
                 write!(f, "no drive for {{drive}} available: {why}")
             }
+            SkipReason::Sidecar => f.write_str("no photo of the same name is renamed"),
         }
     }
 }
@@ -142,6 +150,8 @@ pub struct Formats {
     pub series: Option<Format>,
     pub movie: Option<Format>,
     pub music: Option<Format>,
+    /// Photo mode: images and videos are named by when they were taken; nothing else is sorted.
+    pub photo: Option<Format>,
 }
 
 impl Formats {
@@ -150,6 +160,15 @@ impl Formats {
             series,
             movie,
             music: None,
+            photo: None,
+        }
+    }
+
+    /// Photo mode (only photos and videos, see [`Formats::photo`]).
+    pub fn photos(photo: Format) -> Self {
+        Self {
+            photo: Some(photo),
+            ..Self::default()
         }
     }
 
@@ -164,6 +183,7 @@ enum Identified {
     Episode(Episode),
     Movie(Movie),
     Track(Track),
+    Photo(Photo),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -214,16 +234,23 @@ pub enum Category {
     Series,
     Movie,
     Music,
+    Photo,
 }
 
 impl Category {
-    pub const ALL: [Category; 3] = [Category::Series, Category::Movie, Category::Music];
+    pub const ALL: [Category; 4] = [
+        Category::Series,
+        Category::Movie,
+        Category::Music,
+        Category::Photo,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Category::Series => "series",
             Category::Movie => "movie",
             Category::Music => "music",
+            Category::Photo => "photo",
         }
     }
 }
@@ -235,7 +262,7 @@ impl FromStr for Category {
         Category::ALL
             .into_iter()
             .find(|c| c.as_str().eq_ignore_ascii_case(s.trim()))
-            .ok_or_else(|| format!("unknown kind {s:?} (series, movie or music)"))
+            .ok_or_else(|| format!("unknown kind {s:?} (series, movie, music or photo)"))
     }
 }
 
@@ -334,6 +361,9 @@ pub struct RenameService {
     min_free: u64,
     /// Per plan: what is known about each drive (index in `drives`).
     drive_state: std::sync::Mutex<HashMap<usize, DriveState>>,
+    photo_reader: Option<Arc<dyn PhotoReader>>,
+    /// ISO 639-1 code for `{monthName}`.
+    photo_language: String,
 }
 
 /// A drive for `{drive}` during one plan.
@@ -372,6 +402,8 @@ impl RenameService {
             drives: Vec::new(),
             min_free: 0,
             drive_state: std::sync::Mutex::new(HashMap::new()),
+            photo_reader: None,
+            photo_language: "en".into(),
         }
     }
 
@@ -452,6 +484,13 @@ impl RenameService {
         self
     }
 
+    /// Reads the date and camera of photos (photo mode); month names in `language`.
+    pub fn with_photo_reader(mut self, reader: Arc<dyn PhotoReader>, language: &str) -> Self {
+        self.photo_reader = Some(reader);
+        self.photo_language = language.to_string();
+        self
+    }
+
     /// Enables music (audio files, named from their tags).
     pub fn with_tag_reader(mut self, reader: Arc<dyn TagReader>) -> Self {
         self.tag_reader = Some(reader);
@@ -485,6 +524,11 @@ impl RenameService {
 
     /// Expands folders (recursively) and keeps media files only. Sorted, without duplicates.
     pub fn collect(&self, inputs: &[PathBuf]) -> Vec<PathBuf> {
+        self.collect_for(inputs, false)
+    }
+
+    /// [`Self::collect`]; in photo mode photos, videos and their sidecar files.
+    fn collect_for(&self, inputs: &[PathBuf], photos: bool) -> Vec<PathBuf> {
         let mut files = BTreeSet::new();
         for input in inputs {
             if self.fs.is_dir(input) {
@@ -495,7 +539,13 @@ impl RenameService {
         }
         files
             .into_iter()
-            .filter(|f| media_kind(f).is_some())
+            .filter(|f| {
+                if photos {
+                    photo_file(f).is_some() && !is_system_file(f)
+                } else {
+                    media_kind(f).is_some()
+                }
+            })
             .collect()
     }
 
@@ -531,7 +581,7 @@ impl RenameService {
         progress: &(dyn Fn(PlanProgress<'_>) + Sync),
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<PlanItem> {
-        let files = self.collect(inputs);
+        let files = self.collect_for(inputs, formats.photo.is_some());
         // Drives are checked again for every plan (a NAS may be back, a disk fuller).
         self.drive_state
             .lock()
@@ -563,6 +613,9 @@ impl RenameService {
             },
             |index, item| progress(PlanProgress::Item(index, item)),
         );
+        if formats.photo.is_some() {
+            self.arrange_photos(&mut items);
+        }
         mark_duplicates(&mut items);
         items
     }
@@ -617,7 +670,12 @@ impl RenameService {
             &mut warnings,
             (&mut category, &mut matched, &mut released),
         );
-        let outcome = self.check_existing(path, outcome, true);
+        // Photos are checked together with their companions (see `arrange_photos`).
+        let outcome = if formats.photo.is_some() {
+            outcome
+        } else {
+            self.check_existing(path, outcome, true)
+        };
         PlanItem {
             source: path.to_path_buf(),
             outcome,
@@ -723,8 +781,10 @@ impl RenameService {
                     .map(|(target, _)| target.clone())
             })
         };
+        let planned: HashSet<&PathBuf> = media.iter().map(|i| &i.source).collect();
         self.collect_extras(inputs)
             .into_iter()
+            .filter(|source| !planned.contains(source))
             .map(|source| {
                 let outcome = match (source.parent().and_then(destination), source.file_name()) {
                     (Some(dir), Some(name)) => {
@@ -774,7 +834,9 @@ impl RenameService {
             .unwrap_or_default();
         let release = self.parser.parse(&name);
         let kind = media_kind(path);
-        let found = if kind == Some(MediaKind::Audio) {
+        let found = if formats.photo.is_some() {
+            self.identify_photo(path, &name, formats, warnings)
+        } else if kind == Some(MediaKind::Audio) {
             self.identify_track(path, formats, music, warnings)
         } else {
             self.identify(&release, formats)
@@ -820,6 +882,7 @@ impl RenameService {
             Identified::Episode(_) => Category::Series,
             Identified::Movie(_) => Category::Movie,
             Identified::Track(_) => Category::Music,
+            Identified::Photo(_) => Category::Photo,
         });
         let found = |category, title: &str, year, id| Match {
             category,
@@ -838,7 +901,7 @@ impl RenameService {
                 e.series.ids.tmdb,
             )),
             Identified::Movie(m) => Some(found(Category::Movie, &m.name, m.year, m.ids.tmdb)),
-            Identified::Track(_) => None,
+            Identified::Track(_) | Identified::Photo(_) => None,
         };
         if let (Some(m), Identified::Episode(e)) = (matched.as_mut(), &identified) {
             m.episode = e.season.zip(e.episode);
@@ -847,14 +910,19 @@ impl RenameService {
             Identified::Episode(e) => e.airdate.clone(),
             Identified::Movie(m) => m.released.clone(),
             Identified::Track(_) => None,
+            // For the `date` step: the photo's file gets the time it was taken.
+            Identified::Photo(p) => p.taken.map(|t| t.date()),
         };
         let media_path = match kind {
             Some(MediaKind::Subtitle) => companion_video(self.fs.as_ref(), path),
             _ => Some(path.to_path_buf()),
         };
+        let photo = matches!(identified, Identified::Photo(_));
         let media = match (&self.inspector, media_path) {
             // ffprobe is slow to start; only when the format uses media info.
-            (Some(inspector), Some(media_path)) if crate::bindings::uses_media(format) => {
+            (Some(inspector), Some(media_path))
+                if !photo && crate::bindings::uses_media(format) =>
+            {
                 match inspector.inspect(&media_path) {
                     Ok(m) => Some(m),
                     Err(e) => {
@@ -881,6 +949,7 @@ impl RenameService {
             Identified::Episode(episode) => episode_bindings(episode, media, file),
             Identified::Movie(movie) => movie_bindings(movie, media, file),
             Identified::Track(track) => music_bindings(track, media, file),
+            Identified::Photo(p) => photo_bindings(p, &self.photo_language, file),
         };
         let rendered = format.render_with(&bindings, MethodRegistry::shared(), options);
         if rendered.path.trim().is_empty() {
@@ -913,6 +982,179 @@ impl RenameService {
             target,
             failures: rendered.failures,
             replaces: None,
+        }
+    }
+
+    /// A photo or video by when it was taken: EXIF, else a date in the name, else the file's
+    /// modification time.
+    fn identify_photo<'f>(
+        &self,
+        path: &Path,
+        name: &str,
+        formats: &'f Formats,
+        warnings: &mut Vec<String>,
+    ) -> Result<(Identified, &'f Format), SkipReason> {
+        let format = formats
+            .photo
+            .as_ref()
+            .ok_or(SkipReason::OtherKind("photo"))?;
+        let video = match photo_file(path) {
+            Some(PhotoFile::Image) => false,
+            Some(PhotoFile::Video) => true,
+            Some(PhotoFile::Sidecar) => return Err(SkipReason::Sidecar),
+            None => return Err(SkipReason::OtherKind("no photo")),
+        };
+        let mut photo = match (&self.photo_reader, video) {
+            (Some(reader), false) => reader.read_photo(path).unwrap_or_else(|e| {
+                warnings.push(format!("cannot read the EXIF data: {e}"));
+                Photo::default()
+            }),
+            _ => Photo::default(),
+        };
+        photo.video = video;
+        if photo.taken.is_some() {
+            photo.taken_from = DateSource::Exif;
+        } else if let Some(taken) = Taken::from_file_name(name) {
+            photo.taken = Some(taken);
+            photo.taken_from = DateSource::FileName;
+        } else if let Some(taken) = self.photo_reader.as_ref().and_then(|r| r.modified(path)) {
+            photo.taken = Some(taken);
+            photo.taken_from = DateSource::Modified;
+            warnings
+                .push("no date in the file or its name: the time it was changed is used".into());
+        }
+        Ok((Identified::Photo(photo), format))
+    }
+
+    /// Photo mode: files of a folder with the same name (`IMG_1.HEIC`, `IMG_1.MOV` of a Live
+    /// Photo, `IMG_1.AAE`, `IMG_1.xmp`, a RAW and its JPEG) follow the photo and keep their
+    /// extension. Names taken by other photos get a number (`… (2)`); a photo whose target
+    /// already exists with the same size is skipped as already sorted.
+    fn arrange_photos(&self, items: &mut [PlanItem]) {
+        let key = |p: &Path| p.to_string_lossy().to_lowercase();
+        let mut groups: BTreeMap<(PathBuf, String), Vec<usize>> = BTreeMap::new();
+        for (index, item) in items.iter().enumerate() {
+            let folder = item
+                .source
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            groups
+                .entry((folder, photo_stem(&item.source)))
+                .or_default()
+                .push(index);
+        }
+        let mut taken: HashSet<String> = HashSet::new();
+        for ((_, stem_key), members) in groups {
+            let lead_target = |kind: PhotoFile| {
+                members.iter().find_map(|&i| {
+                    let item = &items[i];
+                    if photo_file(&item.source) != Some(kind) {
+                        return None;
+                    }
+                    match &item.outcome {
+                        PlanOutcome::Rename { target, .. } => Some((i, target.clone())),
+                        PlanOutcome::Skip(SkipReason::AlreadyNamed) => {
+                            Some((i, item.source.clone()))
+                        }
+                        PlanOutcome::Skip(_) => None,
+                    }
+                })
+            };
+            let Some((lead, target)) =
+                lead_target(PhotoFile::Image).or_else(|| lead_target(PhotoFile::Video))
+            else {
+                continue;
+            };
+            let (Some(dir), Some(stem)) = (target.parent(), target.file_stem()) else {
+                continue;
+            };
+            let stem = stem.to_string_lossy().into_owned();
+            // What each member keeps of its name: `.mov`, `.jpg.xmp` …
+            let suffixes: Vec<(usize, String)> = members
+                .iter()
+                .map(|&i| {
+                    let name = items[i]
+                        .source
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    let suffix = name
+                        .strip_prefix(&stem_key)
+                        .filter(|s| s.starts_with('.'))
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            format!(".{}", extension(&items[i].source).unwrap_or_default())
+                        });
+                    (i, suffix)
+                })
+                .collect();
+            let mut number = 1;
+            let targets = loop {
+                let base = if number == 1 {
+                    stem.clone()
+                } else {
+                    format!("{stem} ({number})")
+                };
+                let targets: Vec<(usize, PathBuf)> = suffixes
+                    .iter()
+                    .map(|(i, suffix)| (*i, dir.join(format!("{base}{suffix}"))))
+                    .collect();
+                let exists =
+                    |i: usize, t: &PathBuf| key(t) != key(&items[i].source) && self.fs.exists(t);
+                // Another photo of this plan has the name (with any extension).
+                let stem_key = key(&dir.join(&base));
+                let clash = taken.contains(&stem_key) || targets.iter().any(|(i, t)| exists(*i, t));
+                if !clash {
+                    taken.insert(stem_key);
+                    break Some(targets);
+                }
+                // The same photo was sorted before.
+                let lead_to = &targets.iter().find(|(i, _)| *i == lead).expect("lead").1;
+                if exists(lead, lead_to) && self.same_size(&items[lead].source, lead_to) {
+                    for (i, t) in &targets {
+                        items[*i].outcome = PlanOutcome::Skip(SkipReason::TargetExists(t.clone()));
+                    }
+                    break None;
+                }
+                number += 1;
+                if number > 9999 {
+                    break None;
+                }
+            };
+            let Some(targets) = targets else {
+                continue;
+            };
+            let released = items[lead].released.clone();
+            for (i, target) in targets {
+                let item = &mut items[i];
+                let failures = match &item.outcome {
+                    PlanOutcome::Rename { failures, .. } if i == lead => failures.clone(),
+                    _ => Vec::new(),
+                };
+                item.outcome = if key(&target) == key(&item.source) {
+                    PlanOutcome::Skip(SkipReason::AlreadyNamed)
+                } else {
+                    PlanOutcome::Rename {
+                        target,
+                        failures,
+                        replaces: None,
+                    }
+                };
+                if i != lead {
+                    item.category = Some(Category::Photo);
+                    item.released = released.clone();
+                    // Its own date (or the lack of one) no longer matters.
+                    item.warnings.clear();
+                }
+            }
+        }
+    }
+
+    fn same_size(&self, a: &Path, b: &Path) -> bool {
+        match (self.fs.stat(a), self.fs.stat(b)) {
+            (Ok(a), Ok(b)) => a.size == b.size,
+            _ => false,
         }
     }
 
@@ -1606,6 +1848,93 @@ mod tests {
         assert_eq!(
             empty.plan(&input, &format, &SLASH)[0].outcome,
             PlanOutcome::Skip(SkipReason::NoDrive)
+        );
+    }
+
+    /// EXIF data per file; every file was changed on 2022-02-02 10:00.
+    struct StubPhotos(HashMap<PathBuf, Photo>);
+
+    impl PhotoReader for StubPhotos {
+        fn read_photo(&self, path: &Path) -> Result<Photo, crate::ports::PortError> {
+            Ok(self.0.get(path).cloned().unwrap_or_default())
+        }
+        fn modified(&self, _: &Path) -> Option<Taken> {
+            Taken::new(2022, 2, 2, 10, 0, 0)
+        }
+    }
+
+    #[test]
+    fn photos_are_named_by_date_with_their_companions() {
+        let files = fs(&[
+            "/in/IMG_1.HEIC",
+            "/in/IMG_1.MOV",
+            "/in/IMG_1.AAE",
+            "/in/IMG_2.JPG",
+            "/in/IMG-20230101-WA0001.jpg",
+            "/in/scan.png",
+            "/in/orphan.xmp",
+            "/in/notes.txt",
+            "/out/2023/2023-01-01 00-00-00.jpg",
+        ]);
+        files.set_size("/in/IMG-20230101-WA0001.jpg", 700);
+        files.set_size("/out/2023/2023-01-01 00-00-00.jpg", 700);
+        let taken = Photo {
+            taken: Taken::new(2024, 5, 17, 14, 3, 22),
+            ..Default::default()
+        };
+        let exif = HashMap::from([
+            (PathBuf::from("/in/IMG_1.HEIC"), taken.clone()),
+            (PathBuf::from("/in/IMG_2.JPG"), taken),
+        ]);
+        let s = service(files).with_photo_reader(Arc::new(StubPhotos(exif)), "de");
+        let formats = Formats::photos(Format::parse("/out/{y}/{date} {time}").unwrap());
+        let plan = s.plan(&[PathBuf::from("/in")], &formats, &SLASH);
+        let outcome = |name: &str| {
+            let item = plan
+                .iter()
+                .find(|i| i.source == Path::new("/in").join(name))
+                .unwrap_or_else(|| panic!("{name} not planned"));
+            match &item.outcome {
+                PlanOutcome::Rename { target, .. } => target.to_string_lossy().replace('\\', "/"),
+                PlanOutcome::Skip(reason) => format!("skip: {reason}").replace('\\', "/"),
+            }
+        };
+        assert_eq!(outcome("IMG_1.HEIC"), "/out/2024/2024-05-17 14-03-22.heic");
+        assert_eq!(outcome("IMG_1.MOV"), "/out/2024/2024-05-17 14-03-22.mov");
+        assert_eq!(outcome("IMG_1.AAE"), "/out/2024/2024-05-17 14-03-22.aae");
+        assert_eq!(
+            outcome("IMG_2.JPG"),
+            "/out/2024/2024-05-17 14-03-22 (2).jpg"
+        );
+        assert_eq!(
+            outcome("IMG-20230101-WA0001.jpg"),
+            "skip: /out/2023/2023-01-01 00-00-00.jpg already exists"
+        );
+        assert_eq!(outcome("scan.png"), "/out/2022/2022-02-02 10-00-00.png");
+        assert_eq!(
+            outcome("orphan.xmp"),
+            "skip: no photo of the same name is renamed"
+        );
+        assert!(!plan.iter().any(|i| i.source.ends_with("notes.txt")));
+        let mov = plan
+            .iter()
+            .find(|i| i.source.ends_with("IMG_1.MOV"))
+            .unwrap();
+        assert_eq!(mov.category, Some(Category::Photo));
+        assert_eq!(mov.released.as_deref(), Some("2024-05-17"));
+        let scan = plan
+            .iter()
+            .find(|i| i.source.ends_with("scan.png"))
+            .unwrap();
+        assert_eq!(scan.warnings.len(), 1, "{:?}", scan.warnings);
+        // Extras do not take the photos again.
+        let extras = s.plan_extras(&[PathBuf::from("/in")], &plan);
+        let extra_names: Vec<_> = extras.iter().map(|e| e.source.clone()).collect();
+        assert_eq!(extra_names, vec![PathBuf::from("/in/notes.txt")]);
+        // Outside photo mode pictures are no media (the video is).
+        assert_eq!(
+            s.collect(&[PathBuf::from("/in")]),
+            vec![PathBuf::from("/in/IMG_1.MOV")]
         );
     }
 

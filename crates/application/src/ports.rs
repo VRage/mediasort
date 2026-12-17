@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use mediasort_domain::{Episode, ExternalIds, MediaInfo, Movie, ReleaseInfo, Track};
+use mediasort_domain::{Episode, ExternalIds, MediaInfo, Movie, Photo, ReleaseInfo, Taken, Track};
 use thiserror::Error;
 
 /// Error reported by an adapter (external tool, web service …).
@@ -114,6 +114,38 @@ pub trait SubtitleProvider: Send + Sync {
     fn search(&self, query: &SubtitleQuery) -> Result<Vec<SubtitleCandidate>, PortError>;
     /// The subtitle file (SRT).
     fn download(&self, file_id: u64) -> Result<Vec<u8>, PortError>;
+}
+
+/// Reads what a photo (or a video in photo mode) says about itself.
+pub trait PhotoReader: Send + Sync {
+    /// EXIF data; an empty [`Photo`] when the file has none (videos, screenshots).
+    fn read_photo(&self, path: &Path) -> Result<Photo, PortError>;
+    /// The file's modification time in local time (the last fallback for the date).
+    fn modified(&self, path: &Path) -> Option<Taken>;
+}
+
+/// Changes to the metadata of a photo after it is moved or copied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhotoEdit {
+    /// Removes the GPS position.
+    pub remove_location: bool,
+    /// Removes everything but date, camera, exposure, orientation and keywords
+    /// (serial numbers, owner, maker notes, software, comments …).
+    pub remove_private: bool,
+    /// Keywords added to the photo (Windows "Tags", EXIF XPKeywords); existing ones stay.
+    pub tags: Vec<String>,
+}
+
+impl PhotoEdit {
+    pub fn is_empty(&self) -> bool {
+        !self.remove_location && !self.remove_private && self.tags.is_empty()
+    }
+}
+
+/// Writes [`PhotoEdit`]s into photo files.
+pub trait PhotoEditor: Send + Sync {
+    /// `Ok(false)` when the file type cannot be edited (RAW, videos) and nothing was done.
+    fn edit(&self, path: &Path, edit: &PhotoEdit) -> Result<bool, PortError>;
 }
 
 /// A media server whose library can be told to look for new files (Jellyfin, Emby, Plex, Kodi).

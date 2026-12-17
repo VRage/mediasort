@@ -5,6 +5,7 @@ mod ffprobe;
 mod fingerprint;
 mod history_store;
 mod local_fs;
+mod photo;
 mod release_parser;
 mod script;
 pub mod settings;
@@ -17,6 +18,7 @@ pub use ffprobe::{
 pub use fingerprint::ChromaprintFingerprinter;
 pub use history_store::JsonlHistoryStore;
 pub use local_fs::{LocalFileSystem, SystemClock};
+pub use photo::{ExifEditor, ExifPhotos};
 pub use release_parser::ReleaseNameParser;
 pub use script::ShellScriptRunner;
 pub use tags::LoftyTagReader;

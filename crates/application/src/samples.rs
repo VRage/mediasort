@@ -1,8 +1,8 @@
 //! Sample media for trying formats (format editor, `preview --demo`).
 
 use mediasort_domain::{
-    AudioCodec, AudioStream, Episode, ExternalIds, HdrFormat, Language, MediaInfo, Movie,
-    SeriesInfo, Track, VideoStream,
+    AudioCodec, AudioStream, Episode, ExternalIds, HdrFormat, Language, MediaInfo, Movie, Photo,
+    SeriesInfo, Taken, Track, VideoStream,
 };
 
 use crate::bindings::FileContext;
@@ -97,6 +97,29 @@ pub fn sample_movie(options: SampleOptions) -> (Movie, MediaInfo, FileContext) {
 
 /// Queen – Bohemian Rhapsody (A Night at the Opera, 1975), track 11 of 12, FLAC.
 /// `part` becomes the disc number; there are no audio languages for music.
+/// A phone photo for trying photo formats.
+pub fn sample_photo() -> (Photo, FileContext) {
+    let photo = Photo {
+        taken: Taken::new(2024, 5, 17, 14, 3, 22),
+        make: Some("Apple".into()),
+        model: Some("iPhone 15 Pro".into()),
+        lens: Some("iPhone 15 Pro back triple camera 6.86mm f/1.78".into()),
+        width: Some(4032),
+        height: Some(3024),
+        iso: Some(64),
+        focal_length: Some(6.86),
+        location: Some((48.13715, 11.57612)),
+        keywords: vec!["Urlaub".into()],
+        ..Photo::default()
+    };
+    let file = FileContext {
+        original_name: Some("IMG_4711".into()),
+        extension: Some("heic".into()),
+        ..Default::default()
+    };
+    (photo, file)
+}
+
 pub fn sample_track(options: SampleOptions) -> (Track, MediaInfo, FileContext) {
     let track = Track {
         artist: Some("Queen".into()),

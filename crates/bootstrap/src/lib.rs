@@ -9,7 +9,7 @@ use mediasort_application::archive::{ArchiveFileSystem, Unpacking};
 use mediasort_application::history::HistoryService;
 use mediasort_application::ports::{
     EpisodeResolver, FileSystem, Fingerprinter, MediaInspector, MediaServer, MetadataProvider,
-    MovieResolver, TagReader,
+    MovieResolver, PhotoEdit, TagReader,
 };
 use mediasort_application::postprocess::PostProcessor;
 use mediasort_application::rename::{Formats, RenameService};
@@ -18,8 +18,9 @@ use mediasort_application::resolver::{AnimeFirst, Fallback};
 use mediasort_format::{Format, ParseError, RenderOptions};
 use mediasort_infra::settings::{Refresh, Settings, WatchFolder};
 use mediasort_infra::{
-    ChromaprintFingerprinter, FfprobeInspector, JsonlHistoryStore, LocalArchiveReader,
-    LocalFileSystem, LoftyTagReader, ReleaseNameParser, ShellScriptRunner, SystemClock,
+    ChromaprintFingerprinter, ExifEditor, ExifPhotos, FfprobeInspector, JsonlHistoryStore,
+    LocalArchiveReader, LocalFileSystem, LoftyTagReader, ReleaseNameParser, ShellScriptRunner,
+    SystemClock,
 };
 use mediasort_providers::acoustid::AcoustIdIdentifier;
 use mediasort_providers::anilist::{AniListResolver, TitleLanguage};
@@ -47,6 +48,8 @@ pub enum Kind {
     Movie,
     /// Only music (audio files, named from their tags).
     Music,
+    /// Only photos and videos, named by when they were taken.
+    Photo,
 }
 
 impl std::str::FromStr for Kind {
@@ -58,8 +61,9 @@ impl std::str::FromStr for Kind {
             "series" | "tv" | "episode" => Ok(Kind::Series),
             "movie" | "movies" | "film" => Ok(Kind::Movie),
             "music" | "audio" | "song" => Ok(Kind::Music),
+            "photo" | "photos" | "image" | "images" | "picture" | "pictures" => Ok(Kind::Photo),
             other => Err(format!(
-                "unknown kind '{other}' (expected auto, series, movie or music)"
+                "unknown kind '{other}' (expected auto, series, movie, music or photo)"
             )),
         }
     }
@@ -71,6 +75,9 @@ pub struct Overrides {
     pub series_format: Option<String>,
     pub movie_format: Option<String>,
     pub music_format: Option<String>,
+    pub photo_format: Option<String>,
+    /// Photo mode: tags and metadata removal for the renamed photos.
+    pub photo_edit: PhotoEdit,
     pub ffprobe: Option<PathBuf>,
     /// Do not query online databases.
     pub offline: bool,
@@ -109,13 +116,36 @@ impl Overrides {
         self.series_format = self.series_format.or_else(|| pick(&folder.series_format));
         self.movie_format = self.movie_format.or_else(|| pick(&folder.movie_format));
         self.music_format = self.music_format.or_else(|| pick(&folder.music_format));
+        self.photo_format = self.photo_format.or_else(|| pick(&folder.photo_format));
+        if self.photo_edit.is_empty() {
+            self.photo_edit = PhotoEdit {
+                remove_location: folder.remove_location,
+                remove_private: folder.remove_private,
+                tags: split_tags(&folder.photo_tags),
+            };
+        }
         let pick = |f: &String| (!f.trim().is_empty()).then(|| f.clone());
         self.drive = self.drive.or_else(|| pick(&folder.drive));
         Ok(self)
     }
 }
 
-/// A format that does not parse; `kind` is "series", "movie" or "music".
+/// `Urlaub, Familie` → `["Urlaub", "Familie"]`
+pub fn split_tags(tags: &str) -> Vec<String> {
+    let mut list: Vec<String> = Vec::new();
+    for tag in tags
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        if !list.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            list.push(tag.to_string());
+        }
+    }
+    list
+}
+
+/// A format that does not parse; `kind` is "series", "movie", "music" or "photo".
 #[derive(Debug, Clone, PartialEq)]
 pub struct FormatError {
     pub kind: &'static str,
@@ -148,6 +178,13 @@ pub struct Setup {
     pub fs: Arc<dyn FileSystem>,
     /// The archives as folders, when enabled (also unpacks archives inside archives).
     pub archives: Option<Arc<ArchiveFileSystem>>,
+    /// Photo mode: what is changed in the renamed photos (kept with a preview for applying it).
+    pub photo_edit: PhotoEdit,
+}
+
+/// `post` changing the metadata of renamed photos (tags, location, private data).
+pub fn with_photo_edit(post: PostProcessor, edit: PhotoEdit) -> PostProcessor {
+    post.with_photo_edit(Arc::new(ExifEditor), edit)
 }
 
 fn parse(kind: &'static str, format: String) -> Result<Format, FormatError> {
@@ -201,11 +238,16 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         parse("movie", movie)?,
         parse("music", music)?,
     );
+    let photo = overrides
+        .photo_format
+        .clone()
+        .unwrap_or_else(|| settings.formats.photo.clone());
     let formats = match overrides.kind {
         Kind::Auto => Formats::new(Some(series), Some(movie)).with_music(Some(music)),
         Kind::Series => Formats::new(Some(series), None),
         Kind::Movie => Formats::new(None, Some(movie)),
         Kind::Music => Formats::new(None, None).with_music(Some(music)),
+        Kind::Photo => Formats::photos(parse("photo", photo)?),
     };
 
     let mut metadata: Option<Arc<dyn MetadataProvider>> = None;
@@ -300,6 +342,7 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
     let mut service = RenameService::new(fs.clone(), Arc::new(ReleaseNameParser), episodes.clone())
         .with_movie_resolver(movies.clone())
         .with_tag_reader(tags)
+        .with_photo_reader(Arc::new(ExifPhotos), &settings.general.language)
         .with_conflict(
             overrides
                 .conflict
@@ -368,6 +411,12 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
     if let Some(metadata) = metadata {
         post = post.with_metadata(metadata);
     }
+    let photo_edit = if overrides.kind == Kind::Photo {
+        overrides.photo_edit.clone()
+    } else {
+        PhotoEdit::default()
+    };
+    post = with_photo_edit(post, photo_edit.clone());
     let subs = &settings.subtitles;
     if !subs.api_key.trim().is_empty() {
         let provider = mediasort_providers::opensubtitles::OpenSubtitles::new(
@@ -391,6 +440,7 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         note,
         fs,
         archives: archive_fs,
+        photo_edit,
     })
 }
 

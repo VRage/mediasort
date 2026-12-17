@@ -15,6 +15,56 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "aif", "aiff", "ape", "mpc", "wv",
 ];
 
+/// Photos (only media in photo mode: elsewhere a `cover.jpg` is an extra).
+pub const IMAGE_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "jpe", "heic", "heif", "hif", "avif", "png", "webp", "tif", "tiff", "gif",
+    "bmp", "jxl", "dng", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "orf", "rw2", "raf",
+    "pef", "srw", "rwl", "3fr", "erf", "kdc", "mrw", "x3f",
+];
+/// Files a photo program writes next to a photo; they follow it.
+pub const SIDECAR_EXTENSIONS: &[&str] = &["xmp", "aae"];
+
+/// What a file is in photo mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhotoFile {
+    Image,
+    Video,
+    /// `.xmp` / `.aae` next to a photo.
+    Sidecar,
+}
+
+pub fn photo_file(path: &Path) -> Option<PhotoFile> {
+    let ext = extension(path)?;
+    let ext = ext.as_str();
+    if IMAGE_EXTENSIONS.contains(&ext) {
+        Some(PhotoFile::Image)
+    } else if VIDEO_EXTENSIONS.contains(&ext) || matches!(ext, "3gp" | "mts") {
+        Some(PhotoFile::Video)
+    } else if SIDECAR_EXTENSIONS.contains(&ext) {
+        Some(PhotoFile::Sidecar)
+    } else {
+        None
+    }
+}
+
+/// The name a photo and its companions share, lower case: `IMG_1234.JPG`, `IMG_1234.MOV`,
+/// `IMG_1234.xmp` and `IMG_1234.JPG.xmp` → `img_1234`.
+pub fn photo_stem(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mut stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
+    if photo_file(path) == Some(PhotoFile::Sidecar) {
+        if let Some((inner, ext)) = stem.rsplit_once('.') {
+            if IMAGE_EXTENSIONS.contains(&ext) || VIDEO_EXTENSIONS.contains(&ext) {
+                stem = inner;
+            }
+        }
+    }
+    stem.to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
     Video,
@@ -75,6 +125,31 @@ pub fn companion_video(fs: &dyn FileSystem, subtitle: &Path) -> Option<PathBuf> 
 mod tests {
     use super::*;
     use crate::testing::InMemoryFileSystem;
+
+    #[test]
+    fn photos_and_their_companions_share_a_stem() {
+        assert_eq!(photo_file(Path::new("IMG_1.HEIC")), Some(PhotoFile::Image));
+        assert_eq!(photo_file(Path::new("IMG_1.MOV")), Some(PhotoFile::Video));
+        assert_eq!(photo_file(Path::new("IMG_1.AAE")), Some(PhotoFile::Sidecar));
+        assert_eq!(photo_file(Path::new("notes.txt")), None);
+        assert_eq!(
+            media_kind(Path::new("cover.jpg")),
+            None,
+            "no media outside photo mode"
+        );
+        for name in [
+            "IMG_1234.JPG",
+            "IMG_1234.MOV",
+            "IMG_1234.xmp",
+            "IMG_1234.JPG.xmp",
+        ] {
+            assert_eq!(photo_stem(Path::new(name)), "img_1234", "{name}");
+        }
+        assert_eq!(
+            photo_stem(Path::new("2024-05-17 14.03.22.jpg")),
+            "2024-05-17 14.03.22"
+        );
+    }
 
     #[test]
     fn classifies_by_extension() {

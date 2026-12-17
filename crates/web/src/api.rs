@@ -11,14 +11,19 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mediasort_application::history::{HistoryService, UndoStatus};
 use mediasort_application::media_files::media_kind;
+use mediasort_application::ports::PhotoEdit;
 use mediasort_application::postprocess::{BUILTINS, PostReport, created_files, kept_folders};
-use mediasort_application::preview::{check_format, preview_episode, preview_movie, preview_track};
+use mediasort_application::preview::{
+    check_format, preview_episode, preview_movie, preview_photo, preview_track,
+};
 use mediasort_application::rename::{
     Category, ExecProgress, ExecResult, Match, PlanItem, PlanOutcome, PlanProgress, RenameAction,
     match_key,
 };
-use mediasort_application::samples::{SampleOptions, sample_episode, sample_movie, sample_track};
-use mediasort_bootstrap::{Kind, Overrides, compose, online};
+use mediasort_application::samples::{
+    SampleOptions, sample_episode, sample_movie, sample_photo, sample_track,
+};
+use mediasort_bootstrap::{Kind, Overrides, compose, online, split_tags};
 use mediasort_domain::Language;
 use mediasort_format::{ParseError, RenderOptions, Rendered};
 use mediasort_infra::settings::{self, PostProcess, Script, Settings, WatchFolder};
@@ -94,6 +99,7 @@ pub struct SettingsView {
     series_format: String,
     movie_format: String,
     music_format: String,
+    photo_format: String,
     /// Masked (`****1234`); the key itself never leaves the server.
     tmdb_key: String,
     has_tmdb_key: bool,
@@ -139,6 +145,7 @@ fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
         series_format: s.formats.series.clone(),
         movie_format: s.formats.movie.clone(),
         music_format: s.formats.music.clone(),
+        photo_format: s.formats.photo.clone(),
         tmdb_key: s.masked().tmdb.api_key,
         has_tmdb_key: s.has_tmdb_key(),
         musicbrainz: s.musicbrainz.enabled,
@@ -288,6 +295,9 @@ pub struct PreviewRequest {
     /// Target drive for `{drive}`.
     #[serde(default)]
     drive: Option<String>,
+    /// Month names of `{monthName}`.
+    #[serde(default)]
+    language: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -316,7 +326,10 @@ fn blocks(rendered: &Rendered) -> Vec<BlockView> {
         .collect()
 }
 
-pub async fn preview(Json(req): Json<PreviewRequest>) -> ApiResult<PreviewView> {
+pub async fn preview(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PreviewRequest>,
+) -> ApiResult<PreviewView> {
     let subtitle = match req.subtitle.as_deref().filter(|s| !s.is_empty()) {
         Some(code) => Some(
             Language::find(code)
@@ -348,14 +361,25 @@ pub async fn preview(Json(req): Json<PreviewRequest>) -> ApiResult<PreviewView> 
             f.drive = req.drive.clone();
             preview_track(&req.format, t, Some(m), f, &render)
         }
+        "photo" => {
+            let (p, mut f) = sample_photo();
+            f.drive = req.drive.clone();
+            // Month names in the metadata language of the settings.
+            let language = match req.language.clone() {
+                Some(l) => l,
+                None => load_settings(&state)?.general.language,
+            };
+            preview_photo(&req.format, p, &language, f, &render)
+        }
         other => {
             return Err(ApiError::bad_request(format!(
-                "unknown kind '{other}' (episode, movie or music)"
+                "unknown kind '{other}' (episode, movie, music or photo)"
             )));
         }
     };
     let extension = match (req.kind.as_str(), subtitle.is_some()) {
         ("music", _) => "flac",
+        ("photo", _) => "heic",
         (_, true) => "srt",
         _ => "mkv",
     };
@@ -408,6 +432,15 @@ pub struct PlanRequest {
     /// One format for every file of this run instead of the saved ones ("Custom format").
     #[serde(default)]
     custom_format: Option<String>,
+    /// Photo mode: keywords added to every photo (comma-separated).
+    #[serde(default)]
+    photo_tags: Option<String>,
+    /// Photo mode: remove the GPS position.
+    #[serde(default)]
+    remove_location: bool,
+    /// Photo mode: remove serial numbers, owner, maker notes …
+    #[serde(default)]
+    remove_private: bool,
 }
 
 #[derive(Deserialize)]
@@ -568,6 +601,12 @@ fn prepare_plan(
         series_format: pick(req.series_format),
         movie_format: pick(req.movie_format),
         music_format: pick(None),
+        photo_format: pick(None),
+        photo_edit: PhotoEdit {
+            remove_location: req.remove_location,
+            remove_private: req.remove_private,
+            tags: split_tags(req.photo_tags.as_deref().unwrap_or_default()),
+        },
         offline: req.offline,
         kind,
         cache_dir: Some(mediasort_bootstrap::cache_dir(&state.config_path)),
@@ -641,8 +680,9 @@ fn store_plan(
     state: &AppState,
     items: Vec<PlanItem>,
     inputs: &[PathBuf],
-    note: Option<&'static str>,
+    setup: &mediasort_bootstrap::Setup,
 ) -> PlanView {
+    let note = setup.note;
     let views = items.iter().map(item_view).collect();
     let nested = nested_archives(&items);
     let id = state.next_plan.fetch_add(1, Ordering::SeqCst) + 1;
@@ -651,7 +691,7 @@ fn store_plan(
         .plans
         .lock()
         .expect("plans lock")
-        .insert(id, (items, kept));
+        .insert(id, (items, kept, setup.photo_edit.clone()));
     PlanView {
         id,
         note,
@@ -665,10 +705,13 @@ pub async fn plan(
     Json(req): Json<PlanRequest>,
 ) -> ApiResult<PlanView> {
     let (inputs, setup) = prepare_plan(&state, req)?;
-    let note = setup.note;
     let planned = inputs.clone();
-    let items = blocking(move || make_plan(&planned, &setup, &|_| {}, &|| false)).await?;
-    Ok(Json(store_plan(&state, items, &inputs, note)))
+    let (items, setup) = blocking(move || {
+        let items = make_plan(&planned, &setup, &|_| {}, &|| false);
+        (items, setup)
+    })
+    .await?;
+    Ok(Json(store_plan(&state, items, &inputs, &setup)))
 }
 
 /// Names a single file with the formats of the request, without keeping a plan: the live result
@@ -764,7 +807,7 @@ pub async fn plan_start(
         }));
         match made {
             Ok(items) => {
-                let view = store_plan(&shared, items, &inputs, setup.note);
+                let view = store_plan(&shared, items, &inputs, &setup);
                 lock().plan = Some(view);
             }
             Err(_) => lock().error = Some("the preview failed unexpectedly".into()),
@@ -861,7 +904,7 @@ pub async fn candidates(
     let found = blocking(move || match category {
         Category::Series => setup.episodes.series_candidates(&q.query, q.year),
         Category::Movie => setup.movies.movie_candidates(&q.query, q.year),
-        Category::Music => Ok(Vec::new()),
+        Category::Music | Category::Photo => Ok(Vec::new()),
     })
     .await?
     .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -958,7 +1001,7 @@ fn prepare_apply(
     ApiError,
 > {
     let action: RenameAction = req.action.parse().map_err(ApiError::bad_request)?;
-    let (items, kept) = state
+    let (items, kept, photo_edit) = state
         .plans
         .lock()
         .expect("plans lock")
@@ -981,7 +1024,9 @@ fn prepare_apply(
         no_media_info: true,
         ..Default::default()
     };
-    let setup = compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let mut setup =
+        compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    setup.post = mediasort_bootstrap::with_photo_edit(setup.post, photo_edit);
     Ok((items, kept, action, setup))
 }
 
@@ -1222,6 +1267,7 @@ pub struct PostProcessView {
     series: Vec<String>,
     movie: Vec<String>,
     music: Vec<String>,
+    photo: Vec<String>,
     scripts: Vec<ScriptView>,
     /// The shell user scripts run on.
     shell: &'static str,
@@ -1235,6 +1281,8 @@ pub struct PostProcessRequest {
     movie: Vec<String>,
     #[serde(default)]
     music: Vec<String>,
+    #[serde(default)]
+    photo: Vec<String>,
     #[serde(default)]
     scripts: Vec<ScriptView>,
 }
@@ -1252,6 +1300,7 @@ fn post_view(p: PostProcess) -> PostProcessView {
         series: p.series,
         movie: p.movie,
         music: p.music,
+        photo: p.photo,
         scripts: p
             .scripts
             .into_iter()
@@ -1277,6 +1326,7 @@ pub async fn put_postprocess(
         series: req.series,
         movie: req.movie,
         music: req.music,
+        photo: req.photo,
         scripts: req
             .scripts
             .into_iter()
@@ -1363,6 +1413,7 @@ pub async fn watch_update_folder(
         ("series", &folder.series_format),
         ("movie", &folder.movie_format),
         ("music", &folder.music_format),
+        ("photo", &folder.photo_format),
     ] {
         if !format.trim().is_empty() {
             check_format(format)

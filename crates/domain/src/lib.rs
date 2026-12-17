@@ -6,6 +6,7 @@ pub mod language;
 pub mod media_info;
 pub mod metadata;
 pub mod music;
+pub mod photo;
 pub mod quality;
 pub mod release;
 
@@ -15,5 +16,6 @@ pub use media_info::{
 };
 pub use metadata::{Episode, ExternalIds, Movie, SeriesInfo};
 pub use music::Track;
+pub use photo::{DateSource, Photo, Taken};
 pub use quality::Quality;
 pub use release::ReleaseInfo;

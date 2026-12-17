@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use clap::Args;
 use mediasort_application::history::HistoryService;
+use mediasort_application::ports::PhotoEdit;
 use mediasort_application::postprocess::{PostReport, kept_folders};
 use mediasort_application::rename::{ExecResult, PlanItem, PlanOutcome, RenameAction};
 use mediasort_bootstrap::{Kind, Overrides, Setup};
@@ -36,6 +37,22 @@ pub struct ProcessArgs {
     /// Read the music format from a file
     #[arg(long, value_name = "FILE")]
     pub music_format_file: Option<PathBuf>,
+
+    /// Photo format expression, used with `--as photo` (default: formats.photo from the settings)
+    #[arg(long)]
+    pub photo_format: Option<String>,
+
+    /// Photo mode: keywords added to every renamed photo, comma-separated
+    #[arg(long, value_name = "TAGS")]
+    pub photo_tags: Option<String>,
+
+    /// Photo mode: remove the GPS position from renamed photos
+    #[arg(long)]
+    pub remove_location: bool,
+
+    /// Photo mode: remove serial numbers, owner, maker notes … (date and camera stay)
+    #[arg(long)]
+    pub remove_private: bool,
 
     /// ffprobe executable used to read media info (default: ffprobe.path from the settings)
     #[arg(long)]
@@ -81,7 +98,8 @@ pub struct RenameArgs {
     #[arg(long, default_value = "test", value_parser = parse_action)]
     pub action: RenameAction,
 
-    /// Which files: auto (episodes and movies), series (only episodes) or movie (only movies)
+    /// Which files: auto (episodes, movies, music), series, movie, music or photo (photos and
+    /// videos by the time they were taken)
     #[arg(long = "as", value_name = "KIND", default_value = "auto", value_parser = parse_kind)]
     pub kind: Kind,
 
@@ -131,6 +149,12 @@ pub(crate) fn overrides(args: &ProcessArgs, kind: Kind) -> Result<Overrides> {
         )?,
         movie_format: read_format(args.movie_format.as_ref(), args.movie_format_file.as_ref())?,
         music_format: read_format(args.music_format.as_ref(), args.music_format_file.as_ref())?,
+        photo_format: args.photo_format.clone(),
+        photo_edit: PhotoEdit {
+            remove_location: args.remove_location,
+            remove_private: args.remove_private,
+            tags: mediasort_bootstrap::split_tags(args.photo_tags.as_deref().unwrap_or_default()),
+        },
         ffprobe: args.ffprobe.clone(),
         offline: args.offline,
         no_media_info: args.no_media_info,

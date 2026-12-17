@@ -1,9 +1,11 @@
 //! Use cases that only render names – nothing on disk is touched.
 
-use mediasort_domain::{Episode, MediaInfo, Movie, Track};
+use mediasort_domain::{Episode, MediaInfo, Movie, Photo, Track};
 use mediasort_format::{Format, MethodRegistry, ParseError, RenderOptions, Rendered};
 
-use crate::bindings::{FileContext, episode_bindings, movie_bindings, music_bindings};
+use crate::bindings::{
+    FileContext, episode_bindings, movie_bindings, music_bindings, photo_bindings,
+};
 
 /// Renders `format` for an episode and reports blocks that stayed empty.
 pub fn preview_episode(
@@ -45,6 +47,22 @@ pub fn preview_track(
     let format = Format::parse(format)?;
     Ok(format.render_with(
         &music_bindings(track, media, file),
+        MethodRegistry::shared(),
+        options,
+    ))
+}
+
+/// Renders `format` for a photo (`{monthName}` in `language`).
+pub fn preview_photo(
+    format: &str,
+    photo: Photo,
+    language: &str,
+    file: FileContext,
+    options: &RenderOptions,
+) -> Result<Rendered, ParseError> {
+    let format = Format::parse(format)?;
+    Ok(format.render_with(
+        &photo_bindings(photo, language, file),
         MethodRegistry::shared(),
         options,
     ))

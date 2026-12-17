@@ -167,6 +167,7 @@ pub struct PostProcess {
     pub series: Vec<String>,
     pub movie: Vec<String>,
     pub music: Vec<String>,
+    pub photo: Vec<String>,
     pub scripts: Vec<Script>,
 }
 
@@ -184,6 +185,7 @@ impl PostProcess {
             series: self.series.clone(),
             movie: self.movie.clone(),
             music: self.music.clone(),
+            photo: self.photo.clone(),
             scripts: self
                 .scripts
                 .iter()
@@ -200,6 +202,7 @@ impl PostProcess {
             series: config.series.clone(),
             movie: config.movie.clone(),
             music: config.music.clone(),
+            photo: config.photo.clone(),
             scripts: config
                 .scripts
                 .iter()
@@ -227,6 +230,8 @@ pub struct Formats {
     pub series: String,
     pub movie: String,
     pub music: String,
+    /// Photo mode: photos and phone videos by the time they were taken.
+    pub photo: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -401,6 +406,13 @@ pub struct WatchFolder {
     pub drive: String,
     /// Name of a format preset used for every kind of file (own formats above still win).
     pub preset: String,
+    pub photo_format: String,
+    /// Photo mode: keywords added to every photo (comma-separated).
+    pub photo_tags: String,
+    /// Photo mode: remove the GPS position.
+    pub remove_location: bool,
+    /// Photo mode: remove serial numbers, owner, maker notes … (date and camera stay).
+    pub remove_private: bool,
 }
 
 impl Default for WatchFolder {
@@ -417,11 +429,15 @@ impl Default for WatchFolder {
             music_format: String::new(),
             drive: String::new(),
             preset: String::new(),
+            photo_format: String::new(),
+            photo_tags: String::new(),
+            remove_location: false,
+            remove_private: false,
         }
     }
 }
 
-pub const WATCH_KINDS: &[&str] = &["auto", "series", "movie", "music"];
+pub const WATCH_KINDS: &[&str] = &["auto", "series", "movie", "music", "photo"];
 
 impl WatchFolder {
     pub fn new(folder: &str) -> Self {
@@ -447,7 +463,7 @@ impl WatchFolder {
         }
         if !WATCH_KINDS.contains(&self.kind.as_str()) {
             return Err(SettingsError(format!(
-                "unknown kind '{}' (expected auto, series, movie or music)",
+                "unknown kind '{}' (expected auto, series, movie, music or photo)",
                 self.kind
             )));
         }
@@ -484,6 +500,7 @@ pub struct Ffprobe {
 pub const DEFAULT_SERIES_FORMAT: &str = "{n} ({y})/Season {s.pad(2)}/{n} - {s00e00} - {t}";
 pub const DEFAULT_MOVIE_FORMAT: &str = r#"{n} ({y})/{n} ({y}){" CD"+pi}"#;
 pub const DEFAULT_MUSIC_FORMAT: &str = r#"{n}/{album}{" ("+y+")"}/{pi.pad(2)+" - "}{t}"#;
+pub const DEFAULT_PHOTO_FORMAT: &str = "{y}/{y}-{month.pad(2)}/{date} {time}";
 
 impl Default for General {
     fn default() -> Self {
@@ -500,6 +517,7 @@ impl Default for Formats {
             series: DEFAULT_SERIES_FORMAT.into(),
             movie: DEFAULT_MOVIE_FORMAT.into(),
             music: DEFAULT_MUSIC_FORMAT.into(),
+            photo: DEFAULT_PHOTO_FORMAT.into(),
         }
     }
 }
@@ -586,6 +604,9 @@ series = '{n} ({y})/Season {s.pad(2)}/{n} - {s00e00} - {t}'
 movie = '{n} ({y})/{n} ({y}){" CD"+pi}'
 # Format for music, named from the tags (artist, album, title, track …); --music-format overrides it
 music = '{n}/{album}{" ("+y+")"}/{pi.pad(2)+" - "}{t}'
+# Format for photos and phone videos ("Treat as: Photos"), named by when they were taken
+# ({y} {month} {monthName} {day} {date} {time} {camera} {lens} {width} {height} {iso} …)
+photo = '{y}/{y}-{month.pad(2)}/{date} {time}'
 
 [rename]
 # When the target already exists: "skip" (keep the existing file), "better" (replace it when the
@@ -674,6 +695,7 @@ password = ""
 series = []
 movie = []
 music = []
+photo = []
 
 # User scripts run on PowerShell (Windows) or sh (Linux, Docker). They get MEDIASORT_FILES and
 # MEDIASORT_FOLDERS (one path per line), MEDIASORT_KIND and MEDIASORT_ACTION.
@@ -705,8 +727,11 @@ mode = "664"
 # action = "move"         # move, copy, hardlink or test
 # interval = 30           # seconds between two checks
 # settle = 60             # seconds a file must stay unchanged (download finished)
-# kind = "auto"           # auto, series, movie or music
-# series_format = ""      # empty = formats.series (same for movie_format, music_format)
+# kind = "auto"           # auto, series, movie, music or photo
+# series_format = ""      # empty = formats.series (same for movie_format, music_format, photo_format)
+# photo_tags = ""         # photo mode: keywords added to every photo, comma-separated
+# remove_location = false # photo mode: remove the GPS position
+# remove_private = false  # photo mode: remove serial numbers, owner, maker notes …
 "#;
 
 /// Resolves the config file location from environment variables.
@@ -771,6 +796,7 @@ pub const KEYS: &[&str] = &[
     "formats.series",
     "formats.movie",
     "formats.music",
+    "formats.photo",
     "tmdb.api_key",
     "rename.conflict",
     "musicbrainz.enabled",
@@ -952,6 +978,7 @@ pub fn set_postprocess(path: &Path, post: &PostProcess) -> Result<(), SettingsEr
         ("series", &post.series),
         ("movie", &post.movie),
         ("music", &post.music),
+        ("photo", &post.photo),
     ] {
         table[key] = value(steps.iter().map(String::as_str).collect::<Array>());
     }
@@ -1011,9 +1038,19 @@ fn write_watchers(path: &Path, watchers: &[WatchFolder]) -> Result<(), SettingsE
             ("music_format", &w.music_format),
             ("drive", &w.drive),
             ("preset", &w.preset),
+            ("photo_format", &w.photo_format),
+            ("photo_tags", &w.photo_tags),
         ] {
             if !format.trim().is_empty() {
                 t[key] = value(format.as_str());
+            }
+        }
+        for (key, on) in [
+            ("remove_location", w.remove_location),
+            ("remove_private", w.remove_private),
+        ] {
+            if on {
+                t[key] = value(true);
             }
         }
         tables.push(t);

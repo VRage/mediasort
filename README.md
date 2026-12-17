@@ -36,9 +36,9 @@ Then open <http://127.0.0.1:8080>. Tabs:
 
 - **Watcher**: the watched folders. *Add folder…* picks one in a folder dialog; every folder has
   its own options (*Options*): action (move, copy, hard link, test), check interval, how long a
-  file must stay unchanged, *Treat as* (automatic, series, movie, music, like in the Rename tab) and
-  a *Format preset*, own series/movie/music formats (empty = the preset or the Formats tab) and
-  the *Drive* for `{drive}`. Each folder can be started, stopped and
+  file must stay unchanged, *Treat as* (automatic, series, movie, music, photos, like in the Rename
+  tab) and a *Format preset*, own series/movie/music/photo formats (empty = the preset or the
+  Formats tab), the *Drive* for `{drive}` and, for photos, tags and what to remove (see Photos). Each folder can be started, stopped and
   removed on its own; below is the live activity log
 - **Rename**: one or more folders/files (type, browse or drop them), choose automatic / series /
   movie, preview the new names, then move/copy/hard-link. The preview is grouped by source folder
@@ -50,13 +50,13 @@ Then open <http://127.0.0.1:8080>. Tabs:
   move, folders and files whose media files were all moved are removed from the input list.
   *Treat as* → *Custom format…* opens a format box for this run only: it starts with a saved format,
   bindings are inserted by a click, and the result for a file of the list (selectable; a sample
-  while the list is empty) is shown while typing. *Files are* says whether they are series, movies
-  or music. After changing the format, *Preview* has to be clicked again before *Apply*.
+  while the list is empty) is shown while typing. *Files are* says whether they are series, movies,
+  music or photos. After changing the format, *Preview* has to be clicked again before *Apply*.
   *Save as preset…* keeps the format under a name (`[[presets]]` in the config); presets appear
   under *Start from* and in the options of every watched folder.
   *Stop* next to *Preview* ends the lookup: files looked up so far keep their result and can be
   applied, the others are skipped as "not looked up"
-- **Formats**: edit the series, movie and music format with syntax check and live preview on sample
+- **Formats**: edit the series, movie, music and photo format with syntax check and live preview on sample
   files (German/English audio, part, subtitle), click bindings to insert them. Each format has a
   collapsible *Post-processing* list (see below): tick built-in steps, add, edit or delete own scripts.
   *Drives* lists target drives, one per line (e.g. `\\NAS\Movies` and `\\ExternDrive\Movies`).
@@ -212,6 +212,40 @@ artist), `artist`, `albumArtist`, `album`, `t`, `pi` (track), `pn` (track count)
 `mediumCount`, `y`, `genre`, plus the media bindings from ffprobe (`ac`, `channels`, …) and the file
 bindings. Empty folder parts (no album tag) are left out. `rename --as music` sorts only music.
 
+## Photos
+
+*Treat as: Photos* (Rename tab, watched folders, `rename --as photo`) sorts pictures (JPEG, HEIC,
+PNG, WebP, TIFF, RAW …) and phone videos by when they were taken – nothing else. The date comes from
+EXIF (`DateTimeOriginal`), else from the file name (`IMG_20240517_140322.jpg`, `PXL_…`,
+`IMG-20240517-WA0001.jpg`, `Screenshot_2024-05-17-14-03-22.png`), else from the time the file was
+changed (the preview warns). Format `formats.photo` (Formats tab, or `--photo-format EXPR`), default:
+
+```
+{y}/{y}-{month.pad(2)}/{date} {time}
+```
+
+→ `2024/2024-05/2024-05-17 14-03-22.heic`. Bindings: `y` `month` `monthName` (in the metadata
+language: `Mai`) `day` `hour` `minute` `second` `date` (`2024-05-17`) `time` (`14-03-22`), `camera`
+(`Apple iPhone 15 Pro`), `make` `model` `lens` `width` `height` `iso` `focal` (mm), `gps`
+(`48.13715,11.57612`), `tags`, `type` (`Photo`/`Video`), `dateSource` (`exif`, `name`, `file`) and
+the file bindings (`fn`, `ext`, `drive`).
+
+- Files of a folder with the same name follow the photo and keep their extension: the video of a
+  Live Photo (`IMG_1234.HEIC` + `IMG_1234.MOV`), `.aae` and `.xmp` files (also `IMG_1234.JPG.xmp`)
+  and a RAW next to its JPEG.
+- Two photos of the same second get a number (`2024-05-17 14-03-22 (2).jpg`). A photo whose target
+  already exists with the same size is skipped as already sorted; a different file there gives a
+  number too (`rename.conflict` does not apply to photos).
+- **Add tags**: keywords written into every renamed photo (Windows Explorer “Tags”, EXIF
+  `XPKeywords`); existing ones stay. **Remove location**: deletes the GPS position. **Remove private
+  data**: deletes serial numbers, owner, maker notes, software, comments – date, camera, lens,
+  exposure, orientation and keywords stay. These are written after Move or Copy into the new file
+  (JPEG, HEIC/AVIF, PNG, WebP, TIFF, JXL; RAW files and videos are left alone), never with hard links
+  (they share the data with the original); the file keeps its time stamp. On the command line:
+  `--photo-tags "Urlaub, Familie" --remove-location --remove-private`.
+- Photos have their own post-processing list, e.g. *Set air / release date* gives the files the day they were
+  taken.
+
 ## Anime
 
 Anime-style names – an absolute episode number and no season, like
@@ -235,7 +269,7 @@ names with a season (`S01E12`), go to TMDb as before. Picking another match uses
 ## Post-processing
 
 After a move/copy/hard-link (never in test mode) mediasort runs the steps ticked for the kind of
-the renamed files – series, movie and music each have their own list (Formats tab, or
+the renamed files – series, movie, music and photos each have their own list (Formats tab, or
 `[postprocess]` in the settings). It runs after the Rename tab's Apply, `rename` and the watcher.
 
 - **Create playlist** (`playlist`): `<folder>.m3u` in every target folder, listing all its audio files
@@ -394,7 +428,7 @@ Names without either (`holiday.mp4`) are skipped. Without `-f`/`-F` resp. `-m`/`
 settings are used. Movie bindings: `n y ny id tmdbid imdbid collection localize.<lang>.n` plus all
 media and file bindings (`vf hdr ac audioLanguages pi lang` …).
 Options: `--explain` (list empty blocks), `--no-media-info`, `--ffprobe PATH`, `--offline` (no TMDb).
-`--as series|movie|music` only sorts that kind (default `auto`). `--confirm` shows the plan and asks before
+`--as series|movie|music|photo` only sorts that kind (default `auto`; photos only with `photo`). `--confirm` shows the plan and asks before
 moving; `--pause` waits for Enter at the end (used by the Explorer menu).
 Existing target files are never overwritten.
 
@@ -423,8 +457,11 @@ enabled = true          # false = stopped
 action = "move"         # move, copy, hardlink or test
 interval = 30           # seconds between two checks
 settle = 60             # seconds a file must stay unchanged (download finished)
-kind = "auto"           # auto, series, movie or music
-series_format = ""      # empty = formats.series (same for movie_format, music_format)
+kind = "auto"           # auto, series, movie, music or photo
+series_format = ""      # empty = formats.series (same for movie_format, music_format, photo_format)
+photo_tags = ""         # photo mode: keywords added to every photo, comma-separated
+remove_location = false # photo mode: remove the GPS position
+remove_private = false  # photo mode: remove serial numbers, owner, maker notes …
 ```
 
 `config add-folder D:\Incoming` adds one folder with these defaults (duplicates are ignored). An

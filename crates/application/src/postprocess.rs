@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::media_files::{MediaKind, extension, media_kind};
+use crate::media_files::{MediaKind, PhotoFile, extension, media_kind, photo_file};
 use crate::ports::{
-    FileSystem, MediaDetails, MediaServer, MetadataProvider, ScriptRunner, SubtitleCandidate,
-    SubtitleProvider, SubtitleQuery,
+    FileSystem, MediaDetails, MediaServer, MetadataProvider, PhotoEdit, PhotoEditor, ScriptRunner,
+    SubtitleCandidate, SubtitleProvider, SubtitleQuery,
 };
 use crate::rename::{Category, ExecResult, Match, PlanItem, RenameAction};
 
@@ -112,6 +112,7 @@ pub struct PostConfig {
     pub series: Vec<String>,
     pub movie: Vec<String>,
     pub music: Vec<String>,
+    pub photo: Vec<String>,
     pub scripts: Vec<UserScript>,
 }
 
@@ -122,6 +123,7 @@ impl PostConfig {
             Category::Series => &self.series,
             Category::Movie => &self.movie,
             Category::Music => &self.music,
+            Category::Photo => &self.photo,
         }
     }
 
@@ -193,6 +195,7 @@ pub struct PostProcessor {
     metadata: Option<Arc<dyn MetadataProvider>>,
     servers: Vec<Arc<dyn MediaServer>>,
     subtitles: Option<Subtitles>,
+    photo_edit: Option<(Arc<dyn PhotoEditor>, PhotoEdit)>,
     file_mode: u32,
     delete_archives: bool,
     config: PostConfig,
@@ -287,6 +290,7 @@ impl PostProcessor {
             metadata: None,
             servers: Vec::new(),
             subtitles: None,
+            photo_edit: None,
             file_mode: DEFAULT_FILE_MODE,
             delete_archives: false,
             config,
@@ -294,6 +298,12 @@ impl PostProcessor {
     }
 
     /// Media servers for the `refresh` step.
+    /// Changes the metadata of renamed photos (tags, location …) before the steps run.
+    pub fn with_photo_edit(mut self, editor: Arc<dyn PhotoEditor>, edit: PhotoEdit) -> Self {
+        self.photo_edit = (!edit.is_empty()).then_some((editor, edit));
+        self
+    }
+
     /// Where the `subtitles` step gets subtitles and in which languages (ISO 639-1).
     pub fn with_subtitles(
         mut self,
@@ -359,6 +369,7 @@ impl PostProcessor {
         if self.delete_archives && action == RenameAction::Move {
             reports.extend(self.delete_unpacked(&executed));
         }
+        reports.extend(self.edit_photos(&executed, action));
         let mut done: BTreeMap<Category, Vec<PathBuf>> = BTreeMap::new();
         let mut matched: BTreeMap<Category, Vec<(PathBuf, &Match)>> = BTreeMap::new();
         let mut dated: BTreeMap<Category, Vec<(PathBuf, Option<&str>)>> = BTreeMap::new();
@@ -743,6 +754,68 @@ impl PostProcessor {
         Ok(message)
     }
 
+    /// The photo edit for every renamed photo (not for hard links: the original would change).
+    fn edit_photos(
+        &self,
+        executed: &[(&PlanItem, &ExecResult)],
+        action: RenameAction,
+    ) -> Option<PostReport> {
+        let (editor, edit) = self.photo_edit.as_ref()?;
+        let photos: Vec<&PathBuf> = executed
+            .iter()
+            .filter(|(item, _)| item.category == Some(Category::Photo))
+            .filter_map(|(_, result)| match result {
+                ExecResult::Done { target, .. } => Some(target),
+                _ => None,
+            })
+            .filter(|target| photo_file(target) == Some(PhotoFile::Image))
+            .collect();
+        if photos.is_empty() {
+            return None;
+        }
+        let report = |ok, message: String| PostReport {
+            category: Category::Photo,
+            step: "photo-metadata".into(),
+            ok,
+            message,
+            created: Vec::new(),
+        };
+        if action == RenameAction::HardLink {
+            return Some(report(
+                false,
+                "metadata not changed: a hard link shares its data with the original".into(),
+            ));
+        }
+        let (mut changed, mut unsupported, mut errors) = (0, 0, Vec::new());
+        for photo in photos {
+            match editor.edit(photo, edit) {
+                Ok(true) => changed += 1,
+                Ok(false) => unsupported += 1,
+                Err(e) => errors.push(format!("{}: {e}", photo.display())),
+            }
+        }
+        let mut what = Vec::new();
+        if !edit.tags.is_empty() {
+            what.push(format!("tags {}", edit.tags.join(", ")));
+        }
+        if edit.remove_location {
+            what.push("location removed".into());
+        }
+        if edit.remove_private {
+            what.push("private data removed".into());
+        }
+        let mut message = format!("{changed} photo(s): {}", what.join(", "));
+        if unsupported > 0 {
+            message.push_str(&format!(
+                "; {unsupported} not changed (format not supported)"
+            ));
+        }
+        if !errors.is_empty() {
+            message.push_str(&format!("; failed: {}", errors.join("; ")));
+        }
+        Some(report(errors.is_empty(), message))
+    }
+
     /// `<folder>.url` with the TMDb page in every movie / series folder.
     fn urls(
         &self,
@@ -753,7 +826,7 @@ impl PostProcessor {
         let kind = match category {
             Category::Series => "tv",
             Category::Movie => "movie",
-            Category::Music => return Ok("only for series and movies".into()),
+            Category::Music | Category::Photo => return Ok("only for series and movies".into()),
         };
         let mut links: BTreeMap<PathBuf, u64> = BTreeMap::new();
         let mut unmatched = 0;
@@ -1348,6 +1421,7 @@ mod tests {
             series: vec![],
             movie: movie.iter().map(|s| s.to_string()).collect(),
             music: music.iter().map(|s| s.to_string()).collect(),
+            photo: vec![],
             scripts: scripts
                 .iter()
                 .map(|(name, command)| UserScript {
@@ -1899,6 +1973,7 @@ mod tests {
             Category::Series => config.series = steps,
             Category::Movie => config.movie = steps,
             Category::Music => config.music = steps,
+            Category::Photo => config.photo = steps,
         }
         config
     }
@@ -2290,6 +2365,52 @@ mod tests {
         assert!(!is_clutter(Path::new("/dl/R/r.rar"), release));
     }
 
+    #[derive(Default)]
+    struct RecordingEditor(std::sync::Mutex<Vec<PathBuf>>);
+
+    impl PhotoEditor for RecordingEditor {
+        fn edit(&self, path: &Path, _: &PhotoEdit) -> Result<bool, crate::ports::PortError> {
+            self.0.lock().unwrap().push(path.to_path_buf());
+            Ok(!path.to_string_lossy().ends_with(".cr2"))
+        }
+    }
+
+    #[test]
+    fn renamed_photos_get_their_metadata_changed() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let items = [
+            item("/in/a.jpg", "/fotos/a.jpg", Some(Category::Photo)),
+            item("/in/a.mov", "/fotos/a.mov", Some(Category::Photo)),
+            item("/in/b.cr2", "/fotos/b.cr2", Some(Category::Photo)),
+            item("/in/c.jpg", "/movies/c.jpg", None),
+        ];
+        let editor = Arc::new(RecordingEditor::default());
+        let edit = PhotoEdit {
+            remove_location: true,
+            tags: vec!["Urlaub".into()],
+            ..Default::default()
+        };
+        let post = PostProcessor::new(fs.clone(), PostConfig::default())
+            .with_photo_edit(editor.clone(), edit.clone());
+        let reports = run_kept(&post, &items, RenameAction::Move, &[]);
+        assert_eq!(
+            *editor.0.lock().unwrap(),
+            vec![PathBuf::from("/fotos/a.jpg"), PathBuf::from("/fotos/b.cr2")]
+        );
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].ok);
+        assert_eq!(
+            reports[0].message,
+            "1 photo(s): tags Urlaub, location removed; 1 not changed (format not supported)"
+        );
+        let linked = run_kept(&post, &items, RenameAction::HardLink, &[]);
+        assert!(!linked[0].ok, "hard links share the data of the original");
+        assert_eq!(editor.0.lock().unwrap().len(), 2);
+        let nothing = PostProcessor::new(fs, PostConfig::default())
+            .with_photo_edit(editor, PhotoEdit::default());
+        assert!(run_kept(&nothing, &items, RenameAction::Move, &[]).is_empty());
+    }
+
     #[test]
     fn refresh_asks_every_server_once_per_run() {
         use crate::testing::RecordingServer;
@@ -2303,6 +2424,7 @@ mod tests {
             series: vec!["refresh".into()],
             movie: vec!["refresh".into()],
             music: vec!["refresh".into()],
+            photo: vec![],
             scripts: vec![],
         };
         let none = PostProcessor::new(fs.clone(), config.clone());
