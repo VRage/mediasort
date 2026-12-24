@@ -5,7 +5,7 @@ use mediasort_format::{Bindings, Value};
 use super::text_value;
 
 /// Photo bindings: `y month monthName day hour minute second date time camera make model lens
-/// width height iso focal gps tags type dateSource`.
+/// width height iso focal gps tags type dateSource event eventEnd eventTime burst burstIndex`.
 #[derive(Debug, Clone)]
 pub struct PhotoSource {
     photo: Photo,
@@ -56,6 +56,11 @@ impl Bindings for PhotoSource {
             "tags" => (!p.keywords.is_empty()).then(|| text_value(&p.keywords.join(", "))),
             "type" => Some(Value::from(if p.video { "Video" } else { "Photo" })),
             "dateSource" => taken.map(|_| Value::from(p.taken_from.as_str())),
+            "event" => p.event.map(|e| Value::from(e.start.date())),
+            "eventEnd" => p.event.map(|e| Value::from(e.end.date())),
+            "eventTime" => p.event.map(|e| Value::from(e.start.time())),
+            "burst" => p.burst.map(|b| Value::from(b.start.time())),
+            "burstIndex" => p.burst.map(|b| Value::from(b.number)),
             _ => None,
         }
     }
@@ -81,6 +86,8 @@ mod tests {
             location: Some((48.137154, 11.576124)),
             keywords: vec!["Urlaub".into(), "Familie".into()],
             video: false,
+            event: None,
+            burst: None,
         }
     }
 

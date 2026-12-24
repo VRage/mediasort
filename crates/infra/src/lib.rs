@@ -5,6 +5,8 @@ mod ffprobe;
 mod fingerprint;
 mod history_store;
 mod local_fs;
+mod location;
+mod originals;
 mod photo;
 mod release_parser;
 mod script;

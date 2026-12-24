@@ -59,6 +59,15 @@ fn to_json(record: &HistoryRecord) -> Value {
             "run": run,
             "files": files.iter().map(|f| path_text(f)).collect::<Vec<_>>(),
         }),
+        HistoryRecord::Edited { run, files } => json!({
+            "type": "edited",
+            "run": run,
+            "files": files.iter()
+                .map(|(file, original)| {
+                    json!({ "file": path_text(file), "original": path_text(original) })
+                })
+                .collect::<Vec<_>>(),
+        }),
         HistoryRecord::Undo { run, time } => json!({ "type": "undo", "run": run, "time": time }),
     }
 }
@@ -97,6 +106,7 @@ fn from_json(value: &Value) -> Option<HistoryRecord> {
                 })
                 .unwrap_or_default(),
             generated: vec![],
+            edited: vec![],
             undone: None,
         })),
         "generated" => Some(HistoryRecord::Generated {
@@ -107,6 +117,18 @@ fn from_json(value: &Value) -> Option<HistoryRecord> {
                 .iter()
                 .filter_map(Value::as_str)
                 .map(PathBuf::from)
+                .collect(),
+        }),
+        "edited" => Some(HistoryRecord::Edited {
+            run: value.get("run")?.as_u64()?,
+            files: value
+                .get("files")?
+                .as_array()?
+                .iter()
+                .filter_map(|f| {
+                    let path = |key| f.get(key).and_then(Value::as_str).map(PathBuf::from);
+                    path("file").zip(path("original"))
+                })
                 .collect(),
         }),
         "undo" => Some(HistoryRecord::Undo {
@@ -168,6 +190,7 @@ mod tests {
             }],
             created: vec![r"\\NAS\tv\Dark".into()],
             generated: vec![],
+            edited: vec![],
             undone: None,
         });
         store.append(&run).unwrap();
@@ -183,7 +206,15 @@ mod tests {
             files: vec![r"\\NAS\tv\Dark\Dark.m3u".into()],
         };
         store.append(&generated).unwrap();
-        assert_eq!(store.load().unwrap(), vec![run, undo, generated]);
+        let edited = HistoryRecord::Edited {
+            run: 7,
+            files: vec![(
+                "/fotos/ü.jpg".into(),
+                "/config/photo-originals/1-0.orig".into(),
+            )],
+        };
+        store.append(&edited).unwrap();
+        assert_eq!(store.load().unwrap(), vec![run, undo, generated, edited]);
         assert!(store.path().ends_with("sub/history.jsonl"));
     }
 }

@@ -216,9 +216,11 @@ bindings. Empty folder parts (no album tag) are left out. `rename --as music` so
 
 *Treat as: Photos* (Rename tab, watched folders, `rename --as photo`) sorts pictures (JPEG, HEIC,
 PNG, WebP, TIFF, RAW …) and phone videos by when they were taken – nothing else. The date comes from
-EXIF (`DateTimeOriginal`), else from the file name (`IMG_20240517_140322.jpg`, `PXL_…`,
-`IMG-20240517-WA0001.jpg`, `Screenshot_2024-05-17-14-03-22.png`), else from the time the file was
-changed (the preview warns). Format `formats.photo` (Formats tab, or `--photo-format EXPR`), default:
+EXIF (`DateTimeOriginal`) or the date an iPhone writes into its videos, else from the file name
+(`IMG_20240517_140322.jpg`, `PXL_…`, `IMG-20240517-WA0001.jpg`,
+`Screenshot_2024-05-17-14-03-22.png`), else from the recording time of an MP4/MOV video (stored in
+UTC and converted to the time zone of the computer; in Docker set `TZ`), else from the time the file
+was changed (the preview warns). Format `formats.photo` (Formats tab, or `--photo-format EXPR`), default:
 
 ```
 {y}/{y}-{month.pad(2)}/{date} {time}
@@ -227,8 +229,23 @@ changed (the preview warns). Format `formats.photo` (Formats tab, or `--photo-fo
 → `2024/2024-05/2024-05-17 14-03-22.heic`. Bindings: `y` `month` `monthName` (in the metadata
 language: `Mai`) `day` `hour` `minute` `second` `date` (`2024-05-17`) `time` (`14-03-22`), `camera`
 (`Apple iPhone 15 Pro`), `make` `model` `lens` `width` `height` `iso` `focal` (mm), `gps`
-(`48.13715,11.57612`), `tags`, `type` (`Photo`/`Video`), `dateSource` (`exif`, `name`, `file`) and
-the file bindings (`fn`, `ext`, `drive`).
+(`48.13715,11.57612`), `tags`, `type` (`Photo`/`Video`), `dateSource` (`exif`, `name`, `file`),
+`event` `eventEnd` `eventTime` `burst` `burstIndex` (below) and the file bindings (`fn`, `ext`,
+`drive`).
+
+**Events**: photos and videos of a run belong together until none was taken for
+`photos.event_gap_hours` (4). `{event}` is the day the event began (`2024-05-17`, also for photos
+after midnight), `{eventEnd}` its last day, `{eventTime}` when it began (`10-30-00`; tells two
+events of one day apart). **Bursts**: three or more photos of one camera, each within a second of
+the one before. `{burst}` is the time of the first (`14-03-22`), `{burstIndex}` the number of the
+photo; both are empty for other photos:
+
+```
+{y}/{event}/{"Burst "+burst+"/"}{date} {time}
+```
+
+Only the files of one run are compared: photos added to an event later (or found by a watched folder
+in a later check) start a new one.
 
 - Files of a folder with the same name follow the photo and keep their extension: the video of a
   Live Photo (`IMG_1234.HEIC` + `IMG_1234.MOV`), `.aae` and `.xmp` files (also `IMG_1234.JPG.xmp`)
@@ -237,12 +254,18 @@ the file bindings (`fn`, `ext`, `drive`).
   already exists with the same size is skipped as already sorted; a different file there gives a
   number too (`rename.conflict` does not apply to photos).
 - **Add tags**: keywords written into every renamed photo (Windows Explorer “Tags”, EXIF
-  `XPKeywords`); existing ones stay. **Remove location**: deletes the GPS position. **Remove private
+  `XPKeywords`); existing ones stay. **Remove location**: deletes the GPS position and place names
+  from EXIF, XMP and IPTC, from `.xmp` files and from MP4/MOV videos (also those inside motion
+  photos). Tracks with positions (GoPro, dash cams) cannot be removed; the report names these files.
+  Keywords and titles are not searched for places. **Remove private
   data**: deletes serial numbers, owner, maker notes, software, comments – date, camera, lens,
   exposure, orientation and keywords stay. These are written after Move or Copy into the new file
-  (JPEG, HEIC/AVIF, PNG, WebP, TIFF, JXL; RAW files and videos are left alone), never with hard links
+  (JPEG, HEIC/AVIF, PNG, WebP, TIFF, JXL; RAW files and other videos are left alone), never with hard links
   (they share the data with the original); the file keeps its time stamp. On the command line:
   `--photo-tags "Urlaub, Familie" --remove-location --remove-private`.
+- Undo restores moved photos exactly, with the metadata that was removed: the replaced bytes (a few
+  KB per file) are kept for 90 days in `photo-originals` next to the settings file. This folder
+  therefore contains the removed positions; delete it to forget them.
 - Photos have their own post-processing list, e.g. *Set air / release date* gives the files the day they were
   taken.
 

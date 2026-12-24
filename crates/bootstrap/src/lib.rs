@@ -182,9 +182,23 @@ pub struct Setup {
     pub photo_edit: PhotoEdit,
 }
 
-/// `post` changing the metadata of renamed photos (tags, location, private data).
-pub fn with_photo_edit(post: PostProcessor, edit: PhotoEdit) -> PostProcessor {
-    post.with_photo_edit(Arc::new(ExifEditor), edit)
+/// `post` changing the metadata of renamed photos (tags, location, private data); what is
+/// replaced is kept in `originals` for undo.
+pub fn with_photo_edit(
+    post: PostProcessor,
+    edit: PhotoEdit,
+    originals: Option<PathBuf>,
+) -> PostProcessor {
+    post.with_photo_edit(Arc::new(ExifEditor::new(originals)), edit)
+}
+
+/// Where the original metadata of changed photos is kept: `photo-originals` next to the
+/// settings file.
+pub fn photo_originals_dir(config_path: &std::path::Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("photo-originals")
 }
 
 fn parse(kind: &'static str, format: String) -> Result<Format, FormatError> {
@@ -202,6 +216,7 @@ pub fn history(config_path: &std::path::Path) -> HistoryService {
         Arc::new(LocalFileSystem),
         Arc::new(SystemClock),
     )
+    .with_photo_editor(Arc::new(ExifEditor::default()))
 }
 
 /// Where answers of online databases are kept: `cache` next to the settings file.
@@ -343,6 +358,7 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
         .with_movie_resolver(movies.clone())
         .with_tag_reader(tags)
         .with_photo_reader(Arc::new(ExifPhotos), &settings.general.language)
+        .with_event_gap(settings.photos.event_gap_hours)
         .with_conflict(
             overrides
                 .conflict
@@ -416,7 +432,9 @@ pub fn compose(settings: &Settings, overrides: &Overrides) -> Result<Setup, Form
     } else {
         PhotoEdit::default()
     };
-    post = with_photo_edit(post, photo_edit.clone());
+    // The cache is next to the settings file, too.
+    let originals = overrides.cache_dir.as_deref().map(photo_originals_dir);
+    post = with_photo_edit(post, photo_edit.clone(), originals);
     let subs = &settings.subtitles;
     if !subs.api_key.trim().is_empty() {
         let provider = mediasort_providers::opensubtitles::OpenSubtitles::new(

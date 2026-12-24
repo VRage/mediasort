@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
-use crate::ports::{Clock, FileSystem, PortError};
+use crate::ports::{Clock, FileSystem, PhotoEditor, PortError};
+use crate::postprocess::{PostReport, created_files};
 use crate::rename::{ExecResult, PlanItem, PlanOutcome, RenameAction};
 
 /// One file of a run: where it came from and where it went.
@@ -32,6 +33,8 @@ pub struct HistoryRun {
     pub created: Vec<PathBuf>,
     /// Files post-processing created (playlists …); undo deletes them.
     pub generated: Vec<PathBuf>,
+    /// Photos whose metadata was changed, and where their original data is kept.
+    pub edited: Vec<(PathBuf, PathBuf)>,
     /// When the run was undone (seconds since 1970).
     pub undone: Option<u64>,
 }
@@ -48,6 +51,11 @@ pub enum HistoryRecord {
     Generated {
         run: u64,
         files: Vec<PathBuf>,
+    },
+    /// Photos post-processing changed, with their kept original data (recorded after the run).
+    Edited {
+        run: u64,
+        files: Vec<(PathBuf, PathBuf)>,
     },
 }
 
@@ -79,6 +87,7 @@ pub struct HistoryService {
     store: Arc<dyn HistoryStore>,
     fs: Arc<dyn FileSystem>,
     clock: Arc<dyn Clock>,
+    photos: Option<Arc<dyn PhotoEditor>>,
     last_id: Mutex<u64>,
 }
 
@@ -92,8 +101,15 @@ impl HistoryService {
             store,
             fs,
             clock,
+            photos: None,
             last_id: Mutex::new(0),
         }
+    }
+
+    /// Lets undo put removed photo metadata back.
+    pub fn with_photo_editor(mut self, editor: Arc<dyn PhotoEditor>) -> Self {
+        self.photos = Some(editor);
+        self
     }
 
     fn now_millis(&self) -> u64 {
@@ -162,6 +178,7 @@ impl HistoryService {
             files,
             created,
             generated: vec![],
+            edited: vec![],
             undone: None,
         }))?;
         Ok(Some(id))
@@ -173,6 +190,16 @@ impl HistoryService {
             return Ok(());
         }
         self.store.append(&HistoryRecord::Generated { run, files })
+    }
+
+    /// Adds what post-processing did for a run (files created, photos changed), so undo can
+    /// revert it.
+    pub fn add_post(&self, run: u64, reports: &[PostReport]) -> Result<(), PortError> {
+        let files: Vec<_> = reports.iter().flat_map(|r| r.edited.clone()).collect();
+        if !files.is_empty() {
+            self.store.append(&HistoryRecord::Edited { run, files })?;
+        }
+        self.add_generated(run, created_files(reports))
     }
 
     /// All runs, newest first, with their undo state.
@@ -189,6 +216,11 @@ impl HistoryService {
                 HistoryRecord::Generated { run, files } => {
                     if let Some(r) = runs.iter_mut().find(|r| r.id == run) {
                         r.generated.extend(files);
+                    }
+                }
+                HistoryRecord::Edited { run, files } => {
+                    if let Some(r) = runs.iter_mut().find(|r| r.id == run) {
+                        r.edited.extend(files);
                     }
                 }
             }
@@ -220,6 +252,11 @@ impl HistoryService {
                         status = UndoStatus::Failed(e);
                     }
                 }
+                if status == UndoStatus::Restored {
+                    if let Err(e) = self.restore_metadata(&run, file) {
+                        status = UndoStatus::Failed(e);
+                    }
+                }
                 UndoResult {
                     status,
                     file: file.clone(),
@@ -239,6 +276,17 @@ impl HistoryService {
             })
             .map_err(|e| e.to_string())?;
         Ok(results)
+    }
+
+    /// Puts the metadata removed from a photo back, once the photo is where it came from.
+    fn restore_metadata(&self, run: &HistoryRun, file: &HistoryFile) -> Result<(), String> {
+        let original = run.edited.iter().find(|(photo, _)| *photo == file.to);
+        let (Some((_, original)), Some(photos)) = (original, &self.photos) else {
+            return Ok(());
+        };
+        photos.restore(&file.from, original).map_err(|e| {
+            format!("moved back, but without the metadata that was removed or added: {e}")
+        })
     }
 
     /// Moves the file the run replaced back to its place.
@@ -375,6 +423,64 @@ mod tests {
         assert_eq!(undone[0].status, UndoStatus::Restored);
         assert_eq!(fs.files(), ["/in/a.mkv", "/tv/A/a.mkv"].map(PathBuf::from));
         assert!(!fs.is_dir(Path::new("/tv/A/.mediasort-replaced")));
+    }
+
+    #[derive(Default)]
+    struct Restorer(Mutex<Vec<(PathBuf, PathBuf)>>);
+
+    impl PhotoEditor for Restorer {
+        fn edit(
+            &self,
+            _: &Path,
+            _: &crate::ports::PhotoEdit,
+            _: bool,
+        ) -> Result<crate::ports::PhotoEdited, PortError> {
+            unreachable!()
+        }
+        fn restore(&self, path: &Path, original: &Path) -> Result<(), PortError> {
+            if original.ends_with("gone") {
+                return Err(PortError("not found".into()));
+            }
+            let mut done = self.0.lock().unwrap();
+            done.push((path.to_path_buf(), original.to_path_buf()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn undo_restores_the_metadata_of_photos() {
+        let (_, h) = setup(&["/f/a.jpg", "/f/b.jpg", "/f/c.jpg"]);
+        let restorer = Arc::new(Restorer::default());
+        let h = h.with_photo_editor(restorer.clone());
+        let results = [
+            done("/in/1.jpg", "/f/a.jpg"),
+            done("/in/2.jpg", "/f/b.jpg"),
+            done("/in/3.jpg", "/f/c.jpg"),
+        ];
+        let id = h
+            .record(RenameAction::Move, "rename", &results, vec![])
+            .unwrap()
+            .unwrap();
+        let report = PostReport {
+            category: crate::rename::Category::Photo,
+            step: "photo-metadata".into(),
+            ok: true,
+            message: String::new(),
+            created: vec![],
+            edited: vec![
+                ("/f/a.jpg".into(), "/keep/1".into()),
+                ("/f/b.jpg".into(), "/keep/gone".into()),
+            ],
+        };
+        h.add_post(id, &[report]).unwrap();
+        let undone = h.undo(id).unwrap();
+        assert_eq!(undone[0].status, UndoStatus::Restored);
+        assert!(matches!(&undone[1].status, UndoStatus::Failed(e) if e.contains("moved back")));
+        assert_eq!(undone[2].status, UndoStatus::Restored);
+        assert_eq!(
+            *restorer.0.lock().unwrap(),
+            vec![(PathBuf::from("/in/1.jpg"), PathBuf::from("/keep/1"))]
+        );
     }
 
     #[test]

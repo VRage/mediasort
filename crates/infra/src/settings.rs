@@ -40,6 +40,7 @@ pub struct Settings {
     pub chmod: Chmod,
     pub archives: Archives,
     pub drives: Drives,
+    pub photos: Photos,
     /// Named formats for single runs (Rename tab) and watched folders (`[[presets]]`).
     pub presets: Vec<Preset>,
     pub subtitles: SubtitleSettings,
@@ -77,6 +78,20 @@ impl Default for SubtitleSettings {
 pub struct Preset {
     pub name: String,
     pub format: String,
+}
+
+/// How photos are grouped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Photos {
+    /// Hours without a photo that end an event (`{event}`).
+    pub event_gap_hours: u32,
+}
+
+impl Default for Photos {
+    fn default() -> Self {
+        Self { event_gap_hours: 4 }
+    }
 }
 
 /// Target drives for `{drive}`: one is chosen per watched folder and in the Rename tab.
@@ -623,6 +638,11 @@ paths = []
 fallback = true
 min_free_gb = 5
 
+[photos]
+# {event} in the photo format: photos belong to the same event until no photo was taken for this
+# many hours.
+event_gap_hours = 4
+
 [archives]
 # Look into RAR (also split into volumes), ZIP and 7z archives: their media files are planned like
 # any other file and unpacked to their new place when moved, copied or linked.
@@ -817,6 +837,7 @@ pub const KEYS: &[&str] = &[
     "drives.paths",
     "drives.fallback",
     "drives.min_free_gb",
+    "photos.event_gap_hours",
     "web.listen",
     "web.password",
     "refresh.jellyfin_url",
@@ -905,6 +926,15 @@ pub fn set(path: &Path, key: &str, new_value: &str) -> Result<(), SettingsError>
                 )));
             }
             value(wanted)
+        }
+        "photos.event_gap_hours" => {
+            let hours = new_value.trim().parse::<u32>().ok().filter(|h| *h > 0);
+            let hours = hours.ok_or_else(|| {
+                SettingsError(format!(
+                    "{key} must be a number of hours (1 or more), got '{new_value}'"
+                ))
+            })?;
+            value(hours as i64)
         }
         "drives.min_free_gb" => {
             let gb: u64 = new_value.trim().parse().map_err(|_| {
@@ -1534,6 +1564,9 @@ mod tests {
         assert!(s.drives.fallbacks().0.is_empty());
         assert_eq!(s.drives.min_free_gb, 20);
         assert!(set(&path, "drives.min_free_gb", "lots").is_err());
+        set(&path, "photos.event_gap_hours", "12").unwrap();
+        assert_eq!(load(&path).unwrap().photos.event_gap_hours, 12);
+        assert!(set(&path, "photos.event_gap_hours", "0").is_err());
         assert_eq!(Settings::default().drives, Drives::default());
     }
 

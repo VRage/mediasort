@@ -181,6 +181,8 @@ pub struct PostReport {
     pub message: String,
     /// Files the step created (not those it replaced); undo deletes them again.
     pub created: Vec<PathBuf>,
+    /// Photos the step changed, and where their original data is kept; undo puts it back.
+    pub edited: Vec<(PathBuf, PathBuf)>,
 }
 
 /// All files the steps created.
@@ -456,6 +458,7 @@ impl PostProcessor {
                     ok,
                     message,
                     created,
+                    edited: Vec::new(),
                 });
             }
         }
@@ -761,37 +764,66 @@ impl PostProcessor {
         action: RenameAction,
     ) -> Option<PostReport> {
         let (editor, edit) = self.photo_edit.as_ref()?;
-        let photos: Vec<&PathBuf> = executed
+        if edit.is_empty() {
+            return None;
+        }
+        let removes = edit.remove_location || edit.remove_private;
+        // Videos and `.xmp` files have places too, but no tags; `.aae` files have neither.
+        let has_metadata = |target: &Path| match photo_file(target) {
+            Some(PhotoFile::Image) => true,
+            Some(PhotoFile::Video) => removes,
+            Some(PhotoFile::Sidecar) => {
+                removes
+                    && target
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
+            }
+            None => false,
+        };
+        let photos: Vec<(&PathBuf, &PathBuf)> = executed
             .iter()
             .filter(|(item, _)| item.category == Some(Category::Photo))
             .filter_map(|(_, result)| match result {
-                ExecResult::Done { target, .. } => Some(target),
+                ExecResult::Done { source, target, .. } => Some((source, target)),
                 _ => None,
             })
-            .filter(|target| photo_file(target) == Some(PhotoFile::Image))
+            .filter(|(_, target)| has_metadata(target))
             .collect();
         if photos.is_empty() {
             return None;
         }
-        let report = |ok, message: String| PostReport {
+        let report = |ok, message: String, edited| PostReport {
             category: Category::Photo,
             step: "photo-metadata".into(),
             ok,
             message,
             created: Vec::new(),
+            edited,
         };
         if action == RenameAction::HardLink {
             return Some(report(
                 false,
                 "metadata not changed: a hard link shares its data with the original".into(),
+                Vec::new(),
             ));
         }
-        let (mut changed, mut unsupported, mut errors) = (0, 0, Vec::new());
-        for photo in photos {
-            match editor.edit(photo, edit) {
-                Ok(true) => changed += 1,
-                Ok(false) => unsupported += 1,
-                Err(e) => errors.push(format!("{}: {e}", photo.display())),
+        let (mut changed, mut unsupported) = (0, 0);
+        let (mut problems, mut edited) = (Vec::new(), Vec::new());
+        for (source, photo) in photos {
+            // A copied or unpacked photo still has its original.
+            let undoable =
+                action == RenameAction::Move && crate::archive::archive_of(source).is_none();
+            match editor.edit(photo, edit, undoable) {
+                Ok(done) => {
+                    if done.supported {
+                        changed += 1;
+                    } else {
+                        unsupported += 1;
+                    }
+                    edited.extend(done.original.map(|o| (photo.clone(), o)));
+                    problems.extend(done.note.map(|n| format!("{}: {n}", photo.display())));
+                }
+                Err(e) => problems.push(format!("{}: {e}", photo.display())),
             }
         }
         let mut what = Vec::new();
@@ -804,16 +836,16 @@ impl PostProcessor {
         if edit.remove_private {
             what.push("private data removed".into());
         }
-        let mut message = format!("{changed} photo(s): {}", what.join(", "));
+        let mut message = format!("{changed} file(s): {}", what.join(", "));
         if unsupported > 0 {
             message.push_str(&format!(
                 "; {unsupported} not changed (format not supported)"
             ));
         }
-        if !errors.is_empty() {
-            message.push_str(&format!("; failed: {}", errors.join("; ")));
+        if !problems.is_empty() {
+            message.push_str(&format!("; failed: {}", problems.join("; ")));
         }
-        Some(report(errors.is_empty(), message))
+        Some(report(problems.is_empty(), message, edited))
     }
 
     /// `<folder>.url` with the TMDb page in every movie / series folder.
@@ -996,6 +1028,7 @@ impl PostProcessor {
                 ok,
                 message,
                 created: vec![],
+                edited: Vec::new(),
             });
         }
         reports
@@ -2365,13 +2398,27 @@ mod tests {
         assert!(!is_clutter(Path::new("/dl/R/r.rar"), release));
     }
 
+    use crate::ports::PhotoEdited;
+
     #[derive(Default)]
     struct RecordingEditor(std::sync::Mutex<Vec<PathBuf>>);
 
     impl PhotoEditor for RecordingEditor {
-        fn edit(&self, path: &Path, _: &PhotoEdit) -> Result<bool, crate::ports::PortError> {
+        fn edit(
+            &self,
+            path: &Path,
+            _: &PhotoEdit,
+            undoable: bool,
+        ) -> Result<PhotoEdited, crate::ports::PortError> {
             self.0.lock().unwrap().push(path.to_path_buf());
-            Ok(!path.to_string_lossy().ends_with(".cr2"))
+            Ok(PhotoEdited {
+                supported: !path.to_string_lossy().ends_with(".cr2"),
+                original: (undoable && path.ends_with("a.jpg")).then(|| "/keep/a".into()),
+                note: path.ends_with("gopro.mp4").then(|| "positions stay".into()),
+            })
+        }
+        fn restore(&self, _: &Path, _: &Path) -> Result<(), crate::ports::PortError> {
+            unreachable!()
         }
     }
 
@@ -2381,6 +2428,8 @@ mod tests {
         let items = [
             item("/in/a.jpg", "/fotos/a.jpg", Some(Category::Photo)),
             item("/in/a.mov", "/fotos/a.mov", Some(Category::Photo)),
+            item("/in/a.xmp", "/fotos/a.xmp", Some(Category::Photo)),
+            item("/in/a.aae", "/fotos/a.aae", Some(Category::Photo)),
             item("/in/b.cr2", "/fotos/b.cr2", Some(Category::Photo)),
             item("/in/c.jpg", "/movies/c.jpg", None),
         ];
@@ -2395,17 +2444,44 @@ mod tests {
         let reports = run_kept(&post, &items, RenameAction::Move, &[]);
         assert_eq!(
             *editor.0.lock().unwrap(),
-            vec![PathBuf::from("/fotos/a.jpg"), PathBuf::from("/fotos/b.cr2")]
+            [
+                "/fotos/a.jpg",
+                "/fotos/a.mov",
+                "/fotos/a.xmp",
+                "/fotos/b.cr2"
+            ]
+            .map(PathBuf::from)
         );
         assert_eq!(reports.len(), 1);
         assert!(reports[0].ok);
         assert_eq!(
             reports[0].message,
-            "1 photo(s): tags Urlaub, location removed; 1 not changed (format not supported)"
+            "3 file(s): tags Urlaub, location removed; 1 not changed (format not supported)"
+        );
+        assert_eq!(
+            reports[0].edited,
+            vec![(PathBuf::from("/fotos/a.jpg"), PathBuf::from("/keep/a"))]
         );
         let linked = run_kept(&post, &items, RenameAction::HardLink, &[]);
         assert!(!linked[0].ok, "hard links share the data of the original");
-        assert_eq!(editor.0.lock().unwrap().len(), 2);
+        assert_eq!(editor.0.lock().unwrap().len(), 4);
+        let copied = run_kept(&post, &items, RenameAction::Copy, &[]);
+        assert!(copied[0].edited.is_empty(), "a copy has its original");
+        let gopro = [item(
+            "/in/gopro.mp4",
+            "/fotos/gopro.mp4",
+            Some(Category::Photo),
+        )];
+        let noted = run_kept(&post, &gopro, RenameAction::Move, &[]);
+        assert!(!noted[0].ok && noted[0].message.contains("positions stay"));
+        // Tags alone do not concern videos.
+        let tags = PhotoEdit {
+            tags: vec!["Urlaub".into()],
+            ..Default::default()
+        };
+        let tagger = PostProcessor::new(fs.clone(), PostConfig::default())
+            .with_photo_edit(editor.clone(), tags);
+        assert!(run_kept(&tagger, &gopro, RenameAction::Move, &[]).is_empty());
         let nothing = PostProcessor::new(fs, PostConfig::default())
             .with_photo_edit(editor, PhotoEdit::default());
         assert!(run_kept(&nothing, &items, RenameAction::Move, &[]).is_empty());

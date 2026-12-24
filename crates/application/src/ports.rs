@@ -118,8 +118,15 @@ pub trait SubtitleProvider: Send + Sync {
 
 /// Reads what a photo (or a video in photo mode) says about itself.
 pub trait PhotoReader: Send + Sync {
-    /// EXIF data; an empty [`Photo`] when the file has none (videos, screenshots).
+    /// EXIF data, or what a video says about its recording; an empty [`Photo`] when the file
+    /// has nothing (screenshots).
     fn read_photo(&self, path: &Path) -> Result<Photo, PortError>;
+    /// When a video was recorded, from its UTC time stamp converted to the local time zone
+    /// (used when neither the phone's own date nor the file name says it).
+    fn recorded(&self, path: &Path) -> Option<Taken> {
+        let _ = path;
+        None
+    }
     /// The file's modification time in local time (the last fallback for the date).
     fn modified(&self, path: &Path) -> Option<Taken>;
 }
@@ -127,7 +134,7 @@ pub trait PhotoReader: Send + Sync {
 /// Changes to the metadata of a photo after it is moved or copied.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PhotoEdit {
-    /// Removes the GPS position.
+    /// Removes the place: GPS position (EXIF, XMP, videos) and place names (XMP, IPTC).
     pub remove_location: bool,
     /// Removes everything but date, camera, exposure, orientation and keywords
     /// (serial numbers, owner, maker notes, software, comments …).
@@ -142,10 +149,24 @@ impl PhotoEdit {
     }
 }
 
+/// What [`PhotoEditor::edit`] did with one file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhotoEdited {
+    /// False when the file type cannot be edited (RAW, MKV) and nothing was done.
+    pub supported: bool,
+    /// Where the original data was kept, for [`PhotoEditor::restore`].
+    pub original: Option<PathBuf>,
+    /// Something that could not be removed.
+    pub note: Option<String>,
+}
+
 /// Writes [`PhotoEdit`]s into photo files.
 pub trait PhotoEditor: Send + Sync {
-    /// `Ok(false)` when the file type cannot be edited (RAW, videos) and nothing was done.
-    fn edit(&self, path: &Path, edit: &PhotoEdit) -> Result<bool, PortError>;
+    /// With `undoable` the replaced data is kept first; nothing is changed when that fails.
+    fn edit(&self, path: &Path, edit: &PhotoEdit, undoable: bool)
+    -> Result<PhotoEdited, PortError>;
+    /// Puts the data kept in `original` back into the file; fails when it was changed since.
+    fn restore(&self, path: &Path, original: &Path) -> Result<(), PortError>;
 }
 
 /// A media server whose library can be told to look for new files (Jellyfin, Emby, Plex, Kodi).

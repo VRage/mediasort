@@ -118,11 +118,12 @@
             <label class="inline"><input type="checkbox" id="photo-remove-location"> Remove location (GPS)</label>
             <label class="inline"><input type="checkbox" id="photo-remove-private"> Remove private data</label>
           </div>
-          <p class="muted small">Photos and videos are named by when they were taken: the EXIF date, else a date in the
-            file name (<code>IMG_20240517_140322</code>), else the time the file was changed. The video of a Live Photo,
+          <p class="muted small">Photos and videos are named by when they were taken: the date in the photo or
+            video, else one in the file name (<code>IMG_20240517_140322</code>), else the time the file was changed. The video of a Live Photo,
             <code>.aae</code> and <code>.xmp</code> files and a RAW next to its JPEG follow their photo. A name that is
             taken gets a number; a photo that is already there (same name and size) is skipped. Tags (Windows “Tags”) and
-            removals are written after Move or Copy, not with hard links. Private data: serial numbers, owner, maker notes,
+            removals are written after Move or Copy, not with hard links. The location is also removed from videos
+            (MP4, MOV) and <code>.xmp</code> files; undo brings removed data back for 90 days. Private data: serial numbers, owner, maker notes,
             software, comments – date, camera, exposure and orientation stay.</p>
         </div>
         <p class="muted small">Uses the formats from the Formats tab (saved), or the custom format for this run only. Nothing is changed until you click Apply. Ctrl+Enter starts the preview.</p>
@@ -213,6 +214,10 @@
         <p class="muted small">Used with “Treat as: Photos” (Rename tab, watched folders). Pictures and phone videos are
           named by when they were taken: <code>{date}</code> <code>{time}</code> <code>{y}</code>
           <code>{month.pad(2)}</code> <code>{monthName}</code> <code>{camera}</code> …</p>
+        <label class="inline">A new event starts after <input type="number" id="event-gap" min="1" class="narrow"> hours without a photo</label>
+        <p class="muted small"><code>{event}</code> is the day an event began, so a party past midnight stays in one
+          folder: <code>{y}/{event}/{date} {time}</code>. <code>{burst}</code> is only there for three or more photos
+          taken within a second of each other: <code>{"Burst "+burst+"/"}</code> puts them into a subfolder.</p>
       </div>
 
       <div class="row end">

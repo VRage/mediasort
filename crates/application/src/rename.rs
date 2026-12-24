@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use mediasort_format::{BlockFailure, Format, MethodRegistry, RenderOptions};
 
+use mediasort_domain::photo::{bursts, events};
 use mediasort_domain::{DateSource, Episode, Movie, Photo, Quality, ReleaseInfo, Taken, Track};
 
 use crate::bindings::{
@@ -364,6 +365,8 @@ pub struct RenameService {
     photo_reader: Option<Arc<dyn PhotoReader>>,
     /// ISO 639-1 code for `{monthName}`.
     photo_language: String,
+    /// Hours without a photo that end an event.
+    event_gap: u32,
 }
 
 /// A drive for `{drive}` during one plan.
@@ -404,6 +407,7 @@ impl RenameService {
             drive_state: std::sync::Mutex::new(HashMap::new()),
             photo_reader: None,
             photo_language: "en".into(),
+            event_gap: 4,
         }
     }
 
@@ -488,6 +492,12 @@ impl RenameService {
     pub fn with_photo_reader(mut self, reader: Arc<dyn PhotoReader>, language: &str) -> Self {
         self.photo_reader = Some(reader);
         self.photo_language = language.to_string();
+        self
+    }
+
+    /// Hours without a photo that end an event (`{event}`).
+    pub fn with_event_gap(mut self, hours: u32) -> Self {
+        self.event_gap = hours;
         self
     }
 
@@ -589,9 +599,13 @@ impl RenameService {
             .clear();
         progress(PlanProgress::Files(&files));
         let music = if cancelled() {
-            MusicTags::default()
+            PlanTags::default()
         } else {
             self.read_music_tags(&files)
+        };
+        let music = PlanTags {
+            photos: self.group_photos(&files, formats, cancelled),
+            ..music
         };
         // In parallel: lookups and ffprobe on a network share take most of the time.
         let mut items = parallel_map_with(
@@ -621,8 +635,8 @@ impl RenameService {
     }
 
     /// Reads the tags of all audio files once, and finds albums whose disc numbers are missing.
-    fn read_music_tags(&self, files: &[PathBuf]) -> MusicTags {
-        let mut music = MusicTags::default();
+    fn read_music_tags(&self, files: &[PathBuf]) -> PlanTags {
+        let mut music = PlanTags::default();
         let Some(reader) = &self.tag_reader else {
             return music;
         };
@@ -658,7 +672,7 @@ impl RenameService {
         path: &Path,
         formats: &Formats,
         options: &RenderOptions,
-        music: &MusicTags,
+        music: &PlanTags,
     ) -> PlanItem {
         let mut warnings = Vec::new();
         let mut category = None;
@@ -820,7 +834,7 @@ impl RenameService {
     fn plan_outcome(
         &self,
         path: &Path,
-        (formats, options, music): (&Formats, &RenderOptions, &MusicTags),
+        (formats, options, music): (&Formats, &RenderOptions, &PlanTags),
         warnings: &mut Vec<String>,
         (category, matched, released): (
             &mut Option<Category>,
@@ -835,7 +849,7 @@ impl RenameService {
         let release = self.parser.parse(&name);
         let kind = media_kind(path);
         let found = if formats.photo.is_some() {
-            self.identify_photo(path, &name, formats, warnings)
+            self.identify_photo(path, &name, formats, music, warnings)
         } else if kind == Some(MediaKind::Audio) {
             self.identify_track(path, formats, music, warnings)
         } else {
@@ -992,6 +1006,7 @@ impl RenameService {
         path: &Path,
         name: &str,
         formats: &'f Formats,
+        music: &PlanTags,
         warnings: &mut Vec<String>,
     ) -> Result<(Identified, &'f Format), SkipReason> {
         let format = formats
@@ -1004,12 +1019,27 @@ impl RenameService {
             Some(PhotoFile::Sidecar) => return Err(SkipReason::Sidecar),
             None => return Err(SkipReason::OtherKind("no photo")),
         };
-        let mut photo = match (&self.photo_reader, video) {
-            (Some(reader), false) => reader.read_photo(path).unwrap_or_else(|e| {
-                warnings.push(format!("cannot read the EXIF data: {e}"));
+        let (photo, notes) = music
+            .photos
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| self.read_photo(path, name, video));
+        warnings.extend(notes);
+        Ok((Identified::Photo(photo), format))
+    }
+
+    /// A photo with its date: from its metadata, else its name, else the UTC time of a video,
+    /// else the modification time.
+    fn read_photo(&self, path: &Path, name: &str, video: bool) -> (Photo, Vec<String>) {
+        let mut warnings = Vec::new();
+        let reader = self.photo_reader.as_ref();
+        let mut photo = match reader.map(|r| r.read_photo(path)) {
+            Some(Ok(photo)) => photo,
+            Some(Err(e)) => {
+                warnings.push(format!("cannot read the metadata: {e}"));
                 Photo::default()
-            }),
-            _ => Photo::default(),
+            }
+            None => Photo::default(),
         };
         photo.video = video;
         if photo.taken.is_some() {
@@ -1017,13 +1047,94 @@ impl RenameService {
         } else if let Some(taken) = Taken::from_file_name(name) {
             photo.taken = Some(taken);
             photo.taken_from = DateSource::FileName;
-        } else if let Some(taken) = self.photo_reader.as_ref().and_then(|r| r.modified(path)) {
+        } else if let Some(taken) = reader.filter(|_| video).and_then(|r| r.recorded(path)) {
+            photo.taken = Some(taken);
+            photo.taken_from = DateSource::Exif;
+        } else if let Some(taken) = reader.and_then(|r| r.modified(path)) {
             photo.taken = Some(taken);
             photo.taken_from = DateSource::Modified;
             warnings
                 .push("no date in the file or its name: the time it was changed is used".into());
         }
-        Ok((Identified::Photo(photo), format))
+        (photo, warnings)
+    }
+
+    /// Reads all photos first and finds events and bursts, when the format uses them.
+    fn group_photos(
+        &self,
+        files: &[PathBuf],
+        formats: &Formats,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> HashMap<PathBuf, (Photo, Vec<String>)> {
+        const GROUPS: [&str; 5] = ["event", "eventEnd", "eventTime", "burst", "burstIndex"];
+        let grouped = formats.photo.as_ref().is_some_and(|f| {
+            let names = f.binding_names();
+            GROUPS.iter().any(|g| names.contains(*g))
+        });
+        if !grouped {
+            return HashMap::new();
+        }
+        let files: Vec<(PathBuf, bool)> = files
+            .iter()
+            .filter_map(|f| match photo_file(f)? {
+                PhotoFile::Image => Some((f.clone(), false)),
+                PhotoFile::Video => Some((f.clone(), true)),
+                PhotoFile::Sidecar => None,
+            })
+            .collect();
+        let mut photos = parallel_map_with(
+            &files,
+            |(path, video)| {
+                if cancelled() {
+                    return (Photo::default(), Vec::new());
+                }
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.read_photo(path, &name, *video)
+            },
+            |_, _| {},
+        );
+        // (index, time, time of day known)
+        let dated: Vec<(usize, Taken, bool)> = photos
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (p, _))| {
+                let t = p.taken?;
+                let date_only = p.taken_from == DateSource::FileName
+                    && (t.hour, t.minute, t.second) == (0, 0, 0);
+                Some((i, t, !date_only))
+            })
+            .collect();
+        let times: Vec<_> = dated.iter().map(|&(_, t, exact)| (t, exact)).collect();
+        for (&(i, ..), event) in dated.iter().zip(events(&times, self.event_gap)) {
+            photos[i].0.event = Some(event);
+        }
+        // Per camera and folder; a RAW and its JPEG are one photo.
+        type Shots = BTreeMap<String, (Taken, Vec<usize>)>;
+        let mut cameras: BTreeMap<(PathBuf, Option<String>), Shots> = BTreeMap::new();
+        for &(i, time, exact) in &dated {
+            let photo = &photos[i].0;
+            if photo.video || !exact || photo.taken_from == DateSource::Modified {
+                continue;
+            }
+            let path = &files[i].0;
+            let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            cameras
+                .entry((folder, photo.camera()))
+                .or_default()
+                .entry(photo_stem(path))
+                .or_insert((time, Vec::new()))
+                .1
+                .push(i);
+        }
+        for shots in cameras.into_values() {
+            let times: Vec<Taken> = shots.values().map(|s| s.0).collect();
+            for ((_, members), burst) in shots.into_values().zip(bursts(&times)) {
+                for i in members {
+                    photos[i].0.burst = burst;
+                }
+            }
+        }
+        files.into_iter().map(|f| f.0).zip(photos).collect()
     }
 
     /// Photo mode: files of a folder with the same name (`IMG_1.HEIC`, `IMG_1.MOV` of a Live
@@ -1204,7 +1315,7 @@ impl RenameService {
         &self,
         path: &Path,
         formats: &'f Formats,
-        music: &MusicTags,
+        music: &PlanTags,
         warnings: &mut Vec<String>,
     ) -> Result<(Identified, &'f Format), SkipReason> {
         let format = formats
@@ -1464,12 +1575,15 @@ pub enum PlanProgress<'a> {
     Item(usize, &'a PlanItem),
 }
 
-/// Tags of the audio files of one plan, read once.
+/// Tags of the audio files and grouped photos of one plan, read once.
 #[derive(Debug, Default)]
-struct MusicTags {
+struct PlanTags {
     tags: HashMap<PathBuf, Result<Option<Track>, String>>,
     /// Albums (see [`album_key`]) with repeated track numbers and no disc numbers.
     discless: HashSet<(String, String)>,
+    /// Photos with their events and bursts and their warnings; empty when the format does not
+    /// use them.
+    photos: HashMap<PathBuf, (Photo, Vec<String>)>,
 }
 
 /// (artist, album), lower case.
@@ -1858,9 +1972,66 @@ mod tests {
         fn read_photo(&self, path: &Path) -> Result<Photo, crate::ports::PortError> {
             Ok(self.0.get(path).cloned().unwrap_or_default())
         }
+        fn recorded(&self, path: &Path) -> Option<Taken> {
+            path.ends_with("clip.mp4")
+                .then(|| Taken::new(2024, 5, 18, 0, 30, 0))?
+        }
         fn modified(&self, _: &Path) -> Option<Taken> {
             Taken::new(2022, 2, 2, 10, 0, 0)
         }
+    }
+
+    #[test]
+    fn photos_are_grouped_into_events_and_bursts() {
+        let shot = |name: &str, h, mi, s| {
+            let photo = Photo {
+                taken: Taken::new(2024, 5, 17, h, mi, s),
+                model: Some("X".into()),
+                ..Default::default()
+            };
+            (PathBuf::from("/in").join(name), photo)
+        };
+        let exif = HashMap::from([
+            shot("a.jpg", 21, 0, 0),
+            shot("b1.jpg", 22, 0, 5),
+            shot("b1.cr2", 22, 0, 5),
+            shot("b2.jpg", 22, 0, 5),
+            shot("b3.jpg", 22, 0, 6),
+            shot("morning.jpg", 9, 0, 0),
+        ]);
+        let mut names: Vec<String> = exif.keys().map(|p| p.display().to_string()).collect();
+        names.push("/in/clip.mp4".into());
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let s = service(fs(&names))
+            .with_photo_reader(Arc::new(StubPhotos(exif)), "de")
+            .with_event_gap(4);
+        let format = r#"/out/{event} {eventTime}/{"Burst "+burst+"/"}{time}{" #"+burstIndex}"#;
+        let formats = Formats::photos(Format::parse(format).unwrap());
+        let plan = s.plan(&[PathBuf::from("/in")], &formats, &SLASH);
+        let target = |name: &str| {
+            let item = plan.iter().find(|i| i.source.ends_with(name)).unwrap();
+            assert!(item.warnings.is_empty(), "{:?}", item.warnings);
+            match &item.outcome {
+                PlanOutcome::Rename { target, .. } => target.to_string_lossy().replace('\\', "/"),
+                other => panic!("{other:?}"),
+            }
+        };
+        let party = "/out/2024-05-17 21-00-00";
+        assert_eq!(
+            target("morning.jpg"),
+            "/out/2024-05-17 09-00-00/09-00-00.jpg"
+        );
+        assert_eq!(target("a.jpg"), format!("{party}/21-00-00.jpg"));
+        assert_eq!(
+            target("clip.mp4"),
+            format!("{party}/00-30-00.mp4"),
+            "past midnight, by the video's own date"
+        );
+        let burst = format!("{party}/Burst 22-00-05");
+        assert_eq!(target("b1.jpg"), format!("{burst}/22-00-05 #1.jpg"));
+        assert_eq!(target("b1.cr2"), format!("{burst}/22-00-05 #1.cr2"));
+        assert_eq!(target("b2.jpg"), format!("{burst}/22-00-05 #2.jpg"));
+        assert_eq!(target("b3.jpg"), format!("{burst}/22-00-06 #3.jpg"));
     }
 
     #[test]

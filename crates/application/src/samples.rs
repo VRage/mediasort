@@ -1,8 +1,8 @@
 //! Sample media for trying formats (format editor, `preview --demo`).
 
 use mediasort_domain::{
-    AudioCodec, AudioStream, Episode, ExternalIds, HdrFormat, Language, MediaInfo, Movie, Photo,
-    SeriesInfo, Taken, Track, VideoStream,
+    AudioCodec, AudioStream, Episode, Event, ExternalIds, HdrFormat, Language, MediaInfo, Movie,
+    Photo, SeriesInfo, Taken, Track, VideoStream,
 };
 
 use crate::bindings::FileContext;
@@ -110,6 +110,9 @@ pub fn sample_photo() -> (Photo, FileContext) {
         focal_length: Some(6.86),
         location: Some((48.13715, 11.57612)),
         keywords: vec!["Urlaub".into()],
+        event: Taken::new(2024, 5, 17, 10, 30, 0)
+            .zip(Taken::new(2024, 5, 18, 1, 15, 0))
+            .map(|(start, end)| Event { start, end }),
         ..Photo::default()
     };
     let file = FileContext {

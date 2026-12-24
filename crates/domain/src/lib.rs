@@ -16,6 +16,6 @@ pub use media_info::{
 };
 pub use metadata::{Episode, ExternalIds, Movie, SeriesInfo};
 pub use music::Track;
-pub use photo::{DateSource, Photo, Taken};
+pub use photo::{Burst, DateSource, Event, Photo, Taken};
 pub use quality::Quality;
 pub use release::ReleaseInfo;

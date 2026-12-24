@@ -346,13 +346,10 @@ fn record(
     }
 }
 
-/// Lets undo delete what post-processing created (playlists …).
+/// Lets undo revert what post-processing did (playlists created, photo metadata removed …).
 fn remember_generated(history: Option<&HistoryService>, run: Option<u64>, reports: &[PostReport]) {
     if let (Some(history), Some(run)) = (history, run) {
-        let _ = history.add_generated(
-            run,
-            mediasort_application::postprocess::created_files(reports),
-        );
+        let _ = history.add_post(run, reports);
     }
 }
 

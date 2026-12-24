@@ -15,7 +15,7 @@ use crate::archive::{ArchiveFileSystem, archive_of, is_archive_file};
 use crate::history::HistoryService;
 use crate::media_files::{MediaKind, companion_video, media_kind};
 use crate::ports::{Clock, FileStat, FileSystem};
-use crate::postprocess::{PostProcessor, PostReport, created_files};
+use crate::postprocess::{PostProcessor, PostReport};
 use crate::rename::{
     ExecResult, Formats, PlanItem, PlanOutcome, RenameAction, RenameService, SkipReason,
 };
@@ -264,7 +264,7 @@ impl WatchService {
         if let Some(post) = &self.post {
             let reports = post.run(plan.iter().zip(&results), action, folders);
             if let (Some(history), Some(id)) = (&self.history, recorded) {
-                let _ = history.add_generated(id, created_files(&reports));
+                let _ = history.add_post(id, &reports);
             }
             self.post_reports.extend(reports);
         }

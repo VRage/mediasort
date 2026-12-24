@@ -50,8 +50,83 @@ pub struct Photo {
     pub location: Option<(f64, f64)>,
     /// Keywords (Windows "Tags").
     pub keywords: Vec<String>,
-    /// A video (no EXIF; date from the name or the file).
     pub video: bool,
+    /// The event it belongs to, when the photos of a run were grouped.
+    pub event: Option<Event>,
+    /// The burst it belongs to.
+    pub burst: Option<Burst>,
+}
+
+/// Photos taken with no long break between them (a party, a hike, a day at the beach).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Event {
+    pub start: Taken,
+    pub end: Taken,
+}
+
+/// Photos of one camera taken in rapid succession.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Burst {
+    pub start: Taken,
+    /// Position of the photo in the burst, from 1.
+    pub number: u32,
+}
+
+/// Photos of a burst are at most this many seconds apart.
+const BURST_GAP: i64 = 1;
+/// Fewer photos in succession are no burst.
+const BURST_SIZE: usize = 3;
+
+/// The event of every photo: a new one starts after `gap_hours` without a photo. Photos with
+/// only a date (WhatsApp, `false`) join an event of that day.
+pub fn events(photos: &[(Taken, bool)], gap_hours: u32) -> Vec<Event> {
+    let mut times: Vec<Taken> = photos.iter().filter(|p| p.1).map(|p| p.0).collect();
+    times.sort();
+    let mut events: Vec<Event> = Vec::new();
+    for time in times {
+        match events.last_mut() {
+            Some(e) if time.seconds() - e.end.seconds() <= gap_hours as i64 * 3600 => e.end = time,
+            _ => events.push(Event {
+                start: time,
+                end: time,
+            }),
+        }
+    }
+    photos
+        .iter()
+        .map(|&(time, exact)| {
+            let of_photo = events.iter().find(|e| {
+                if exact {
+                    (e.start..=e.end).contains(&time)
+                } else {
+                    (e.start.day_number()..=e.end.day_number()).contains(&time.day_number())
+                }
+            });
+            of_photo.copied().unwrap_or(Event {
+                start: time,
+                end: time,
+            })
+        })
+        .collect()
+}
+
+/// The burst of every photo of one camera, in the order given; `None` for single photos.
+pub fn bursts(times: &[Taken]) -> Vec<Option<Burst>> {
+    let mut order: Vec<usize> = (0..times.len()).collect();
+    order.sort_by_key(|&i| times[i]);
+    let mut result = vec![None; times.len()];
+    for burst in order.chunk_by(|&a, &b| times[b].seconds() - times[a].seconds() <= BURST_GAP) {
+        if burst.len() < BURST_SIZE {
+            continue;
+        }
+        for (number, &i) in (1..).zip(burst) {
+            result[i] = Some(Burst {
+                start: times[burst[0]],
+                number,
+            });
+        }
+    }
+    result
 }
 
 impl Photo {
@@ -191,6 +266,24 @@ impl Taken {
         }
     }
 
+    /// Days since 0000-03-01.
+    fn day_number(&self) -> i64 {
+        let (y, m) = if self.month > 2 {
+            (self.year as i64, self.month as i64 - 3)
+        } else {
+            (self.year as i64 - 1, self.month as i64 + 9)
+        };
+        365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + self.day as i64 - 1
+    }
+
+    /// Seconds on the camera's clock, for comparing two photos.
+    fn seconds(&self) -> i64 {
+        self.day_number() * 86_400
+            + self.hour as i64 * 3600
+            + self.minute as i64 * 60
+            + self.second as i64
+    }
+
     /// `2024-05-17`
     pub fn date(&self) -> String {
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
@@ -295,6 +388,45 @@ mod tests {
 
     fn t(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<Taken> {
         Taken::new(y, mo, d, h, mi, s)
+    }
+
+    #[test]
+    fn events_end_after_a_break() {
+        let at = |d, h, mi| t(2024, 2, d, h, mi, 0).unwrap();
+        let photos = [
+            (at(29, 1, 30), true),
+            (at(28, 20, 0), true),
+            (at(28, 23, 0), true),
+            (at(29, 12, 0), true),
+            // Only the date is known.
+            (at(28, 0, 0), false),
+            (at(5, 0, 0), false),
+        ];
+        let events = events(&photos, 4);
+        let party = Event {
+            start: at(28, 20, 0),
+            end: at(29, 1, 30),
+        };
+        assert_eq!(events[..3], [party; 3], "past midnight");
+        assert_eq!(events[3].start, at(29, 12, 0));
+        assert_eq!(events[4], party);
+        assert_eq!(events[5].start, at(5, 0, 0));
+        // Leap day and turn of the year.
+        let gap = |a: Option<Taken>, b: Option<Taken>| b.unwrap().seconds() - a.unwrap().seconds();
+        assert_eq!(
+            gap(t(2024, 2, 28, 0, 0, 0), t(2024, 3, 1, 0, 0, 0)),
+            172_800
+        );
+        assert_eq!(gap(t(2023, 12, 31, 23, 59, 59), t(2024, 1, 1, 0, 0, 0)), 1);
+    }
+
+    #[test]
+    fn bursts_are_three_or_more_photos_in_succession() {
+        let at = |s| t(2024, 5, 17, 14, 3, s).unwrap();
+        let found = bursts(&[at(12), at(10), at(10), at(30), at(31), at(11)]);
+        let numbers: Vec<_> = found.iter().map(|b| b.map(|b| b.number)).collect();
+        assert_eq!(numbers, [Some(4), Some(1), Some(2), None, None, Some(3)]);
+        assert_eq!(found[0].unwrap().start, at(10));
     }
 
     #[test]

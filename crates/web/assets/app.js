@@ -909,6 +909,8 @@ const BINDINGS = [
   ["monthName", "photo: Mai"], ["day.pad(2)", "photo: day"], ["camera", "photo: Apple iPhone 15 Pro"],
   ["lens", "photo: lens"], ["width+'x'+height", "photo: 4032x3024"], ["iso", "photo: ISO"], ["focal", "photo: mm"],
   ["tags", "photo: keywords"], ["type", "Photo / Video"], ["dateSource", "exif / name / file"],
+  ["event", "photo: day the event began"], ["eventEnd", "photo: last day of the event"], ["eventTime", "photo: time the event began"],
+  ['"Burst "+burst+"/"', "photo: folder for bursts"], ["burstIndex.pad(2)", "photo: number in the burst"],
 ];
 
 const Formats = {
@@ -929,13 +931,15 @@ const Formats = {
     return { "formats.series": s.series_format, "formats.movie": s.movie_format, "formats.music": s.music_format,
       "formats.photo": s.photo_format,
       "drives.paths": s.drives.join("\n"), "drives.fallback": String(s.drives_fallback),
-      "drives.min_free_gb": String(s.drives_min_free_gb) };
+      "drives.min_free_gb": String(s.drives_min_free_gb),
+      "photos.event_gap_hours": String(s.event_gap_hours) };
   },
 
   reset() {
     $("#drives").value = this.saved["drives.paths"];
     $("#drives-fallback").checked = this.saved["drives.fallback"] === "true";
     $("#drives-min-free").value = this.saved["drives.min_free_gb"];
+    $("#event-gap").value = this.saved["photos.event_gap_hours"];
     for (const card of $$(".format-card")) {
       $("textarea", card).value = this.saved[card.dataset.key];
       this.update(card);
@@ -1000,6 +1004,8 @@ const Formats = {
     if (fallback !== this.saved["drives.fallback"]) changes["drives.fallback"] = fallback;
     const minFree = String(Math.max(0, parseInt($("#drives-min-free").value, 10) || 0));
     if (minFree !== this.saved["drives.min_free_gb"]) changes["drives.min_free_gb"] = minFree;
+    const gap = String(Math.max(1, parseInt($("#event-gap").value, 10) || 1));
+    if (gap !== this.saved["photos.event_gap_hours"]) changes["photos.event_gap_hours"] = gap;
     if (!Object.keys(changes).length) { notify("Nothing changed.", "ok"); return; }
     try {
       const s = await api("PUT", "/api/settings", changes);
@@ -1007,6 +1013,7 @@ const Formats = {
       Drives.set(s.drives);
       $("#drives").value = this.saved["drives.paths"];
       $("#drives-min-free").value = this.saved["drives.min_free_gb"];
+      $("#event-gap").value = this.saved["photos.event_gap_hours"];
       Watch.last = null;
       $$(".format-card").forEach(c => this.update(c));
       notify("Formats saved.", "ok");

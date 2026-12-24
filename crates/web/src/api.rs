@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use mediasort_application::history::{HistoryService, UndoStatus};
 use mediasort_application::media_files::media_kind;
 use mediasort_application::ports::PhotoEdit;
-use mediasort_application::postprocess::{BUILTINS, PostReport, created_files, kept_folders};
+use mediasort_application::postprocess::{BUILTINS, PostReport, kept_folders};
 use mediasort_application::preview::{
     check_format, preview_episode, preview_movie, preview_photo, preview_track,
 };
@@ -133,6 +133,8 @@ pub struct SettingsView {
     drives: Vec<String>,
     drives_fallback: bool,
     drives_min_free_gb: u64,
+    /// Photos: hours without a photo that end an event.
+    event_gap_hours: u32,
     presets: Vec<settings::Preset>,
 }
 
@@ -177,6 +179,7 @@ fn settings_view(state: &AppState, s: &Settings) -> SettingsView {
         drives: s.drives.paths.clone(),
         drives_fallback: s.drives.fallback,
         drives_min_free_gb: s.drives.min_free_gb,
+        event_gap_hours: s.photos.event_gap_hours,
         presets: s.presets.clone(),
     }
 }
@@ -1026,7 +1029,11 @@ fn prepare_apply(
     };
     let mut setup =
         compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    setup.post = mediasort_bootstrap::with_photo_edit(setup.post, photo_edit);
+    setup.post = mediasort_bootstrap::with_photo_edit(
+        setup.post,
+        photo_edit,
+        Some(mediasort_bootstrap::photo_originals_dir(&state.config_path)),
+    );
     Ok((items, kept, action, setup))
 }
 
@@ -1090,7 +1097,7 @@ fn run_apply(
     let recorded = history.record(action, "rename", &results, created);
     let post = setup.post.run(items.iter().zip(&results), action, &kept);
     if let Ok(Some(id)) = recorded {
-        let _ = history.add_generated(id, created_files(&post));
+        let _ = history.add_post(id, &post);
     }
     let mut view = lock();
     view.post = post.into_iter().map(PostView::from).collect();
