@@ -1,6 +1,6 @@
 //! JSON API: thin handlers that translate HTTP to the use cases (the "view model" layer).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mediasort_application::history::{HistoryService, UndoStatus};
 use mediasort_application::media_files::media_kind;
+use mediasort_application::naming::Edit;
 use mediasort_application::ports::PhotoEdit;
 use mediasort_application::postprocess::{BUILTINS, PostReport, kept_folders};
 use mediasort_application::preview::{
@@ -30,8 +31,8 @@ use mediasort_infra::settings::{self, PostProcess, Script, Settings, WatchFolder
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::AppState;
 use crate::watcher::{LogEntry, WatcherStatus};
+use crate::{AppState, MAX_PLANS, StoredPlan};
 
 pub struct ApiError(StatusCode, String);
 
@@ -435,6 +436,9 @@ pub struct PlanRequest {
     /// One format for every file of this run instead of the saved ones ("Custom format").
     #[serde(default)]
     custom_format: Option<String>,
+    /// Changes made in an earlier preview of the same files.
+    #[serde(default)]
+    edits: Vec<SourceEdit>,
     /// Photo mode: keywords added to every photo (comma-separated).
     #[serde(default)]
     photo_tags: Option<String>,
@@ -498,6 +502,41 @@ impl From<&Match> for MatchView {
     }
 }
 
+/// Changes to the name of a file (see [`Edit`]).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditBody {
+    bindings: BTreeMap<String, String>,
+    name: Option<String>,
+    folder: Option<String>,
+}
+
+impl From<&Edit> for EditBody {
+    fn from(e: &Edit) -> Self {
+        Self {
+            bindings: e.bindings.clone(),
+            name: e.name.clone(),
+            folder: e.folder.clone(),
+        }
+    }
+}
+
+impl From<EditBody> for Edit {
+    fn from(e: EditBody) -> Self {
+        Self {
+            bindings: e.bindings,
+            name: e.name,
+            folder: e.folder,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SourceEdit {
+    source: String,
+    edit: EditBody,
+}
+
 #[derive(Clone, Serialize)]
 pub struct ItemView {
     source: String,
@@ -513,6 +552,8 @@ pub struct ItemView {
     matched: Option<MatchView>,
     /// The target exists and is replaced: why.
     replaces: Option<String>,
+    /// Changes of the user to this file.
+    edit: Option<EditBody>,
 }
 
 #[derive(Clone, Serialize)]
@@ -675,46 +716,287 @@ fn item_view(item: &PlanItem) -> ItemView {
             PlanOutcome::Rename { replaces, .. } => replaces.clone(),
             PlanOutcome::Skip(_) => None,
         },
+        edit: None,
     }
 }
 
-/// Keeps the plan for applying it and answers with its view.
-fn store_plan(
-    state: &AppState,
-    items: Vec<PlanItem>,
-    inputs: &[PathBuf],
-    setup: &mediasort_bootstrap::Setup,
-) -> PlanView {
-    let note = setup.note;
-    let views = items.iter().map(item_view).collect();
-    let nested = nested_archives(&items);
-    let id = state.next_plan.fetch_add(1, Ordering::SeqCst) + 1;
-    let kept = kept_folders(&mediasort_infra::LocalFileSystem, inputs);
-    state
-        .plans
-        .lock()
-        .expect("plans lock")
-        .insert(id, (items, kept, setup.photo_edit.clone()));
+fn plan_view(id: u64, plan: &StoredPlan) -> PlanView {
+    let view = |item: &PlanItem| ItemView {
+        edit: plan.edits.get(&item.source).map(EditBody::from),
+        ..item_view(item)
+    };
     PlanView {
         id,
-        note,
-        items: views,
-        nested,
+        note: plan.setup.note,
+        items: plan.items.iter().map(view).collect(),
+        nested: nested_archives(&plan.items),
     }
+}
+
+/// Keeps the plan, with the changes of the user, for applying it and answers with its view.
+fn store_plan(
+    state: &AppState,
+    original: Vec<PlanItem>,
+    edits: BTreeMap<PathBuf, Edit>,
+    inputs: &[PathBuf],
+    setup: mediasort_bootstrap::Setup,
+) -> PlanView {
+    let items = if edits.is_empty() {
+        original.clone()
+    } else {
+        setup.service.edit_plan(&original, &edits)
+    };
+    let plan = StoredPlan {
+        original: Arc::new(original),
+        edits,
+        items,
+        kept: kept_folders(&mediasort_infra::LocalFileSystem, inputs),
+        setup: Arc::new(setup),
+    };
+    let id = state.next_plan.fetch_add(1, Ordering::SeqCst) + 1;
+    let view = plan_view(id, &plan);
+    let mut plans = state.plans.lock().expect("plans lock");
+    plans.insert(id, plan);
+    while plans.len() > MAX_PLANS {
+        let oldest = plans.keys().min().copied().expect("not empty");
+        plans.remove(&oldest);
+    }
+    view
+}
+
+/// Takes the changes out of a plan request.
+fn take_edits(req: &mut PlanRequest) -> BTreeMap<PathBuf, Edit> {
+    std::mem::take(&mut req.edits)
+        .into_iter()
+        .map(|e| (PathBuf::from(e.source), Edit::from(e.edit)))
+        .filter(|(_, e)| !e.is_empty())
+        .collect()
 }
 
 pub async fn plan(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<PlanRequest>,
+    Json(mut req): Json<PlanRequest>,
 ) -> ApiResult<PlanView> {
+    let edits = take_edits(&mut req);
     let (inputs, setup) = prepare_plan(&state, req)?;
-    let planned = inputs.clone();
-    let (items, setup) = blocking(move || {
-        let items = make_plan(&planned, &setup, &|_| {}, &|| false);
-        (items, setup)
+    let view = blocking(move || {
+        let items = make_plan(&inputs, &setup, &|_| {}, &|| false);
+        store_plan(&state, items, edits, &inputs, setup)
     })
     .await?;
-    Ok(Json(store_plan(&state, items, &inputs, &setup)))
+    Ok(Json(view))
+}
+
+fn stored_plan(state: &AppState, id: u64) -> Result<StoredPlan, ApiError> {
+    let plans = state.plans.lock().expect("plans lock");
+    plans.get(&id).cloned().ok_or_else(|| {
+        ApiError::bad_request("this preview is no longer available, create a new one")
+    })
+}
+
+#[derive(Deserialize)]
+pub struct FieldsRequest {
+    sources: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct FieldView {
+    name: String,
+    /// `null` when undefined, or when the files differ (`mixed`).
+    value: Option<String>,
+    mixed: bool,
+    /// Changed by the user (for at least one of the files).
+    edited: bool,
+    /// The format uses it.
+    used: bool,
+}
+
+#[derive(Serialize)]
+pub struct FieldsView {
+    fields: Vec<FieldView>,
+    /// File name without extension; only for a single file.
+    name: Option<String>,
+    name_edited: bool,
+    extension: String,
+    /// `null` when the files go to different folders.
+    folder: Option<String>,
+    folder_edited: bool,
+}
+
+fn same<T: PartialEq + Clone>(values: &[T]) -> Option<T> {
+    let first = values.first()?;
+    values.iter().all(|v| v == first).then(|| first.clone())
+}
+
+/// What can be changed for some files of a preview, with the current values.
+pub async fn plan_fields(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<u64>,
+    Json(req): Json<FieldsRequest>,
+) -> ApiResult<FieldsView> {
+    let plan = stored_plan(&state, id)?;
+    let sources: HashSet<PathBuf> = req.sources.iter().map(PathBuf::from).collect();
+    let items: Vec<&PlanItem> = plan
+        .items
+        .iter()
+        .filter(|i| sources.contains(&i.source))
+        .collect();
+    if items.is_empty() {
+        return Err(ApiError::bad_request("no file of this preview is selected"));
+    }
+    let edit_of = |item: &PlanItem| plan.edits.get(&item.source).cloned().unwrap_or_default();
+    // Name → values, edited, used; in the order of the first file.
+    let mut fields: Vec<(String, Vec<Option<String>>, bool, bool)> = Vec::new();
+    for item in &items {
+        let Some(naming) = item.origin.as_ref().and_then(|o| o.naming.as_ref()) else {
+            continue;
+        };
+        let edit = edit_of(item);
+        for field in naming.fields() {
+            let edited = edit.bindings.contains_key(&field.name);
+            match fields.iter_mut().find(|f| f.0 == field.name) {
+                Some(known) => {
+                    known.1.push(field.value);
+                    known.2 |= edited;
+                    known.3 |= field.used;
+                }
+                None => fields.push((field.name, vec![field.value], edited, field.used)),
+            }
+        }
+    }
+    let target = |item: &PlanItem| item.outcome.target().unwrap_or(&item.source).clone();
+    let targets: Vec<PathBuf> = items.iter().map(|i| target(i)).collect();
+    let text = |s: Option<&std::ffi::OsStr>| s.unwrap_or_default().to_string_lossy().into_owned();
+    let folders: Vec<_> = targets
+        .iter()
+        .map(|t| text(t.parent().map(Path::as_os_str)))
+        .collect();
+    let single = targets.len() == 1;
+    Ok(Json(FieldsView {
+        fields: fields
+            .into_iter()
+            .map(|(name, values, edited, used)| {
+                let value = same(&values);
+                FieldView {
+                    name,
+                    mixed: value.is_none(),
+                    value: value.flatten(),
+                    edited,
+                    used,
+                }
+            })
+            .collect(),
+        name: single.then(|| text(targets[0].file_stem())),
+        name_edited: single && edit_of(items[0]).name.is_some(),
+        extension: match same(
+            &targets
+                .iter()
+                .map(|t| text(t.extension()))
+                .collect::<Vec<_>>(),
+        ) {
+            Some(e) if !e.is_empty() => format!(".{e}"),
+            _ => String::new(),
+        },
+        folder: same(&folders),
+        folder_edited: items.iter().any(|i| edit_of(i).folder.is_some()),
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct PlanEditRequest {
+    sources: Vec<String>,
+    /// Drops all earlier changes of these files first.
+    #[serde(default)]
+    reset: bool,
+    /// New values; empty: undefined; `null`: as it was found.
+    #[serde(default)]
+    bindings: BTreeMap<String, Option<String>>,
+    /// File name without extension (one file only); empty: from the format.
+    #[serde(default)]
+    name: Option<String>,
+    /// Target folder; empty: from the format.
+    #[serde(default)]
+    folder: Option<String>,
+    /// Only shows the result for these files, without keeping it.
+    #[serde(default)]
+    dry: bool,
+}
+
+/// Files whose result is shown while typing.
+const MAX_DRY: usize = 5;
+
+/// Changes the names of some files of a preview. Nothing is looked up again.
+pub async fn plan_edit(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<u64>,
+    Json(req): Json<PlanEditRequest>,
+) -> ApiResult<PlanView> {
+    let mut plan = stored_plan(&state, id)?;
+    if req.name.as_deref().is_some_and(|n| !n.trim().is_empty()) && req.sources.len() != 1 {
+        return Err(ApiError::bad_request(
+            "a file name can only be given to a single file",
+        ));
+    }
+    let sources: HashSet<PathBuf> = req.sources.iter().map(PathBuf::from).collect();
+    for item in plan.original.iter().filter(|i| sources.contains(&i.source)) {
+        let mut edit = match plan.edits.remove(&item.source) {
+            Some(edit) if !req.reset => edit,
+            _ => Edit::default(),
+        };
+        let naming = item.origin.as_ref().and_then(|o| o.naming.as_ref());
+        // Files of different kinds: only what each of them has. Other files have no bindings.
+        let fields = naming.map(|n| n.fields()).unwrap_or_default();
+        for (name, value) in &req.bindings {
+            match value {
+                Some(value) if fields.iter().any(|f| f.name == *name) => {
+                    edit.bindings.insert(name.clone(), value.clone());
+                }
+                Some(_) => {}
+                None => {
+                    edit.bindings.remove(name);
+                }
+            }
+        }
+        let text = |new: &Option<String>, old: Option<String>| match new {
+            Some(new) => Some(new.trim().to_string()).filter(|n| !n.is_empty()),
+            None => old,
+        };
+        edit.name = text(&req.name, edit.name);
+        edit.folder = text(&req.folder, edit.folder);
+        if let Some(naming) = naming {
+            naming
+                .edited(&edit.bindings)
+                .map_err(ApiError::bad_request)?;
+        }
+        if !edit.is_empty() {
+            plan.edits.insert(item.source.clone(), edit);
+        }
+    }
+    let view = blocking(move || {
+        if req.dry {
+            let wanted = |i: &&PlanItem| sources.contains(&i.source);
+            let shown = |items: &[PlanItem]| -> Vec<PlanItem> {
+                items.iter().filter(wanted).take(MAX_DRY).cloned().collect()
+            };
+            let some = shown(&plan.original);
+            // The rest of the plan matters only for other files: they follow the media files.
+            plan.items = if some.iter().any(|i| i.extra) {
+                shown(&plan.setup.service.edit_plan(&plan.original, &plan.edits))
+            } else {
+                plan.setup.service.edit_plan(&some, &plan.edits)
+            };
+            return plan_view(id, &plan);
+        }
+        plan.items = plan.setup.service.edit_plan(&plan.original, &plan.edits);
+        let view = plan_view(id, &plan);
+        // Not when it was applied meanwhile.
+        if let Some(stored) = state.plans.lock().expect("plans lock").get_mut(&id) {
+            *stored = plan;
+        }
+        view
+    })
+    .await?;
+    Ok(Json(view))
 }
 
 /// Names a single file with the formats of the request, without keeping a plan: the live result
@@ -791,8 +1073,9 @@ pub struct PlanJobView {
 /// Starts a preview in the background; poll `GET /api/plan/{job}?since=n` for its items.
 pub async fn plan_start(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<PlanRequest>,
+    Json(mut req): Json<PlanRequest>,
 ) -> ApiResult<JobView> {
+    let edits = take_edits(&mut req);
     let (inputs, setup) = prepare_plan(&state, req)?;
     let (id, job) = state.new_plan_job();
     let shared = state.clone();
@@ -810,8 +1093,13 @@ pub async fn plan_start(
         }));
         match made {
             Ok(items) => {
-                let view = store_plan(&shared, items, &inputs, &setup);
-                lock().plan = Some(view);
+                let stored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    store_plan(&shared, items, edits, &inputs, setup)
+                }));
+                match stored {
+                    Ok(view) => lock().plan = Some(view),
+                    Err(_) => lock().error = Some("the preview failed unexpectedly".into()),
+                }
             }
             Err(_) => lock().error = Some("the preview failed unexpectedly".into()),
         }
@@ -1004,7 +1292,12 @@ fn prepare_apply(
     ApiError,
 > {
     let action: RenameAction = req.action.parse().map_err(ApiError::bad_request)?;
-    let (items, kept, photo_edit) = state
+    let StoredPlan {
+        items,
+        kept,
+        setup: planned,
+        ..
+    } = state
         .plans
         .lock()
         .expect("plans lock")
@@ -1031,7 +1324,7 @@ fn prepare_apply(
         compose(&settings, &overrides).map_err(|e| ApiError::bad_request(e.to_string()))?;
     setup.post = mediasort_bootstrap::with_photo_edit(
         setup.post,
-        photo_edit,
+        planned.photo_edit.clone(),
         Some(mediasort_bootstrap::photo_originals_dir(&state.config_path)),
     );
     Ok((items, kept, action, setup))

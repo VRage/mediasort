@@ -346,6 +346,8 @@ const Rename = {
   planId: null,
   /** Matches picked by the user: "kind|query" → { kind, query, id }. */
   matches: {},
+  /** Changes to names made in the preview: source → edit. */
+  edits: {},
 
   paths() {
     return $("#rename-input").value.split(/\r?\n/).map(p => p.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
@@ -386,7 +388,8 @@ const Rename = {
   /** What a plan is made from. */
   request(inputs) {
     return { inputs, ...Custom.request(), ...PhotoOptions.request(), offline: $("#rename-offline").checked,
-      matches: Object.values(this.matches), drive: Drives.list.length ? $("#rename-drive").value : null };
+      matches: Object.values(this.matches),
+      edits: Object.entries(this.edits).map(([source, edit]) => ({ source, edit })), drive: Drives.list.length ? $("#rename-drive").value : null };
   },
 
   async preview() {
@@ -489,6 +492,11 @@ const Rename = {
         + "They are unpacked into a folder next to it; then their contents can be renamed."
       : "";
 
+    if (!loading) for (const item of plan.items) {
+      if (item.edit) this.edits[item.source] = item.edit;
+      else delete this.edits[item.source];
+    }
+
     // Group by source folder, in plan order.
     const groups = new Map();
     for (const item of plan.items) {
@@ -513,6 +521,7 @@ const Rename = {
         ...this.colored(this.tokens(dir.replace(/[\\/]+$/, "")), 0, false),
         h("span", { class: "count" }, `${files} file(s)` + (items.length > files ? `, ${items.length - files} other` : "")),
         this.matchChips(items),
+        this.editButton(items.filter(i => !i.extra), "Edit the names of all files in this folder"),
         baseText ? h("span", { class: "to" }, ...this.colored(this.tokens(baseText.replace(/[\\/]+$/, "")), 0, false)) : null);
       const rows = items.map(item => {
         const [, name] = splitPath(item.source);
@@ -527,15 +536,16 @@ const Rename = {
         } else {
           target = [h("span", { class: "status skipped" }, "skip"), item.reason];
         }
-        const cls = [["skip", "pending"].includes(item.status) ? item.status : "", item.extra ? "extra" : ""]
-          .join(" ").trim();
+        const cls = [["skip", "pending"].includes(item.status) ? item.status : "", item.extra ? "extra" : "",
+          item.edit ? "edited" : ""].filter(Boolean).join(" ");
         const pick = h("input", { type: "checkbox", class: "pick", onchange: () => this.updateSelection() });
-        pick.checked = item.status === "rename" && !item.extra;
+        pick.checked = item.status === "rename" && (!item.extra || !!item.edit);
         pick.disabled = item.status !== "rename" || loading;
         return h("tr", { class: cls, "data-source": item.source },
           h("td", { class: "pick" }, pick),
           h("td", {}, name),
-          h("td", {}, ...target,
+          h("td", {}, ...target, this.editButton([item], "Edit the name of this file"),
+            item.edit ? h("span", { class: "edited-mark" }, "edited") : null,
             item.replaces ? h("span", { class: "replace" }, "↻ " + item.replaces) : null,
             ...item.warnings.map(w => h("span", { class: "warn" }, "⚠ " + w)),
             item.empty_blocks.length ? h("details", {},
@@ -548,6 +558,30 @@ const Rename = {
     }
     $("#rename-groups").replaceChildren(...sections);
     this.updateSelection();
+  },
+
+  /** ✎ for the names of some files. */
+  editButton(items, title) {
+    if (!items.length || this.loading) return null;
+    return h("button", { type: "button", class: "edit-name", title, "aria-label": title,
+      onclick: e => { e.preventDefault(); e.stopPropagation(); Edit.open(items.map(i => i.source)); } }, "✎");
+  },
+
+  /** Shows the plan after a change; ticks stay, and the changed files are ticked. */
+  update(plan, changed) {
+    const ticks = new Map($$("#rename-groups input.pick:not(:disabled)")
+      .map(p => [p.closest("tr").dataset.source, p.checked]));
+    for (const source of changed) if (ticks.has(source)) ticks.set(source, true);
+    const scroll = window.scrollY;
+    this.render(plan);
+    for (const tr of $$("#rename-groups tr")) {
+      const pick = $("input.pick", tr);
+      if (pick.disabled) continue;
+      if (ticks.has(tr.dataset.source)) pick.checked = ticks.get(tr.dataset.source);
+      else if (changed.includes(tr.dataset.source)) pick.checked = true;
+    }
+    this.updateSelection();
+    window.scrollTo(0, scroll);
   },
 
   /** One chip per series/movie a folder was matched with; a click picks another match. */
@@ -603,6 +637,7 @@ const Rename = {
       ? `${chosen} of ${items.length - skipped} selected` + (skipped ? `, ${skipped} skipped` : "")
         + (others ? ` · ${others} other file(s)` : "")
       : "No media files found";
+    $("#rename-edit").disabled = chosen === 0 || this.loading || this.applied;
     if (this.applied) return;
     // The list was made with another custom format: applying it would not give the shown result.
     const outdated = !this.loading && this.naming !== Custom.signature();
@@ -617,7 +652,7 @@ const Rename = {
     if (!confirm(`${action[0].toUpperCase() + action.slice(1)} ${count} file(s)? Existing files are never overwritten.`)) return;
     const btn = $("#rename-apply");
     btn.disabled = true;
-    $$("#rename-groups input").forEach(p => { p.disabled = true; });
+    $$("#rename-groups input, #rename-groups .edit-name, #rename-edit").forEach(p => { p.disabled = true; });
     this.applied = true;
     let view;
     try {
@@ -633,6 +668,7 @@ const Rename = {
       if (!view) {
         this.applied = false;
         btn.disabled = false;
+        $$("#rename-groups .edit-name, #rename-edit").forEach(b => { b.disabled = false; });
         $$("#rename-groups input").forEach(p => {
           p.disabled = p.classList.contains("pick") && p.closest("tr").classList.contains("skip");
         });
@@ -649,6 +685,7 @@ const Rename = {
     const done = view.results.filter(r => r.status === "done").length;
     const failed = view.results.filter(r => r.status === "failed").length;
     $("#rename-summary").textContent = `${done} renamed` + (failed ? `, ${failed} failed` : "");
+    for (const r of view.results) if (r.status === "done") delete this.edits[r.source];
     if (action === "move") this.dropMoved(view.results);
     notify(`${done} file(s) renamed.`, failed || view.post.some(p => !p.ok) ? "error" : "ok");
   },
@@ -714,6 +751,144 @@ $("#rename-unpack").addEventListener("click", async () => {
   } catch (e) { notify(e.message); }
   finally { btn.disabled = false; btn.textContent = "Unpack inner archives"; }
 });
+
+// ---- editing names in the preview ----
+
+const FIELD_LABELS = {
+  n: "Name", y: "Year", s: "Season", e: "Episode", t: "Title", absolute: "Absolute number", airdate: "Air date",
+  collection: "Collection", released: "Released", albumArtist: "Album artist", artist: "Artist", album: "Album",
+  medium: "Disc", mediumCount: "Discs", pi: "Part / track", pn: "Tracks", genre: "Genre", date: "Date", time: "Time",
+  camera: "Camera", lens: "Lens", lang: "Subtitle language", drive: "Drive", event: "Event", tags: "Tags",
+  vf: "Resolution", vc: "Video codec", ac: "Audio codec", hdr: "HDR", fn: "Original name",
+};
+
+const Edit = {
+  /** Input per binding, "/name" and "/folder"; `dataset.initial` is the value before typing. */
+  inputs: new Map(),
+  /** Bindings set back to what was found. */
+  undone: new Set(),
+  asked: 0,
+
+  async open(sources) {
+    this.sources = sources;
+    this.plan = Rename.planId;
+    let view;
+    try { view = await api("POST", `/api/plans/${this.plan}/fields`, { sources }); }
+    catch (e) { notify(e.message); return; }
+    this.extension = view.extension;
+    this.inputs = new Map();
+    this.undone = new Set();
+    $("#edit-title").textContent = sources.length === 1 ? splitPath(sources[0])[1] : `Edit ${sources.length} files`;
+    const label = f => {
+      const m = f.name.match(/^localize\.(\w+)\.(n|t)$/);
+      const text = m ? `${FIELD_LABELS[m[2]]} (${m[1]})` : FIELD_LABELS[f.name] || "";
+      return [text, h("code", {}, `{${f.name}}`)];
+    };
+    const rows = used => view.fields.filter(f => f.used === used).flatMap(f => this.row(f.name, label(f), f));
+    $("#edit-fields").replaceChildren(...rows(true));
+    $("#edit-others").replaceChildren(...rows(false));
+    $("#edit-more").classList.toggle("hidden", !view.fields.some(f => !f.used));
+    $("#edit-more").open = view.fields.some(f => !f.used && f.edited);
+    $("#edit-path").replaceChildren(
+      ...(view.name == null ? [] : this.row("/name", ["File name"], { value: view.name, edited: view.name_edited })),
+      ...this.row("/folder", ["Folder"], { value: view.folder, mixed: view.folder == null, edited: view.folder_edited }));
+    $("#edit-reset").disabled = !sources.some(s => Rename.edits[s]);
+    $("#edit-result").replaceChildren();
+    this.error("");
+    $("#edit-dialog").showModal();
+    this.preview();
+  },
+
+  row(name, label, field) {
+    const id = `edit-field-${this.inputs.size}`;
+    const input = h("input", { id, type: "text", spellcheck: "false", autocomplete: "off",
+      placeholder: field.mixed ? "(various)" : "", oninput: () => { this.undone.delete(name); this.changed(); } });
+    input.value = input.dataset.initial = field.value ?? "";
+    this.inputs.set(name, input);
+    const undo = field.edited
+      ? h("button", { type: "button", title: "Back to what was found", "aria-label": `Reset ${name}`,
+        onclick: () => {
+          this.undone.add(name);
+          input.value = input.dataset.initial = "";
+          input.placeholder = "(as found)";
+          this.changed();
+        } }, "↺")
+      : h("span");
+    return [h("label", { for: id }, ...label), input, undo];
+  },
+
+  /** Only what was changed in the dialog. */
+  request() {
+    const req = { sources: this.sources, bindings: {} };
+    for (const [name, input] of this.inputs) {
+      const undone = this.undone.has(name);
+      if (!undone && input.value === input.dataset.initial) continue;
+      if (name.startsWith("/")) req[name.slice(1)] = undone ? "" : input.value;
+      else req.bindings[name] = undone ? null : input.value;
+    }
+    return req;
+  },
+
+  error(message) {
+    $("#edit-error").textContent = message;
+    $("#edit-error").classList.toggle("hidden", !message);
+    $("#edit-save").disabled = !!message;
+  },
+
+  changed() {
+    for (const [name, input] of this.inputs) {
+      input.classList.toggle("changed", this.undone.has(name) || input.value !== input.dataset.initial);
+    }
+    this.later();
+  },
+
+  /** Shows the result without keeping it. */
+  async preview() {
+    const asked = ++this.asked;
+    let plan;
+    try { plan = await api("POST", `/api/plans/${this.plan}/edit`, { ...this.request(), dry: true }); }
+    catch (e) { if (asked === this.asked) this.error(e.message); return; }
+    if (asked !== this.asked) return;
+    this.error("");
+    const more = this.sources.length - plan.items.length;
+    $("#edit-result").replaceChildren(
+      ...plan.items.map(i => h("li", {},
+        i.status === "rename" ? `→ ${i.target}` : `skip: ${i.reason}`,
+        ...i.warnings.map(w => h("span", { class: "warn" }, "⚠ " + w)))),
+      ...(more > 0 ? [h("li", { class: "muted" }, `… and ${more} more`)] : []));
+    // Name and folder follow the bindings until they are typed in.
+    const [item] = plan.items;
+    if (this.sources.length !== 1 || !item || item.status !== "rename") return;
+    const [dir, file] = splitPath(item.target);
+    const cut = this.extension && file.toLowerCase().endsWith(this.extension.toLowerCase()) ? this.extension.length : 0;
+    const follow = (name, value) => {
+      const input = this.inputs.get(name);
+      if (!input || input === document.activeElement || this.undone.has(name) || input.value !== input.dataset.initial) return;
+      input.value = input.dataset.initial = value;
+    };
+    follow("/name", file.slice(0, file.length - cut));
+    follow("/folder", dir.replace(/(.)[\\/]+$/, "$1"));
+  },
+
+  async save(request) {
+    const buttons = $$("#edit-dialog button");
+    this.asked++;
+    const disabled = buttons.map(b => b.disabled);
+    buttons.forEach(b => { b.disabled = true; });
+    try {
+      const plan = await api("POST", `/api/plans/${this.plan}/edit`, request);
+      // Another preview was started meanwhile.
+      if (Rename.planId === this.plan) Rename.update(plan, this.sources);
+      $("#edit-dialog").close();
+    } catch (e) { this.error(e.message); }
+    finally { buttons.forEach((b, i) => { if (b.id !== "edit-save") b.disabled = disabled[i]; else b.disabled = false; }); }
+  },
+};
+Edit.later = debounce(() => { if ($("#edit-dialog").open) Edit.preview(); }, 250);
+$("#edit-dialog form").addEventListener("submit", e => { e.preventDefault(); Edit.save(Edit.request()); });
+$("#edit-reset").addEventListener("click", () => Edit.save({ sources: Edit.sources, reset: true }));
+$("#edit-cancel").addEventListener("click", () => $("#edit-dialog").close());
+$("#rename-edit").addEventListener("click", () => Edit.open(Rename.selected()));
 
 // ---- picking another match (TMDb) ----
 

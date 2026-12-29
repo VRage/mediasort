@@ -386,6 +386,7 @@ mod tests {
             category: None,
             matched: None,
             released: None,
+            origin: None,
         }
     }
 

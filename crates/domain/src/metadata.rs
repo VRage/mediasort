@@ -44,6 +44,11 @@ impl SeriesInfo {
         self
     }
 
+    /// Replaces the name in a language; `None` falls back to the original name.
+    pub fn set_localized_name(&mut self, language: Language, name: Option<String>) {
+        set_localized(&mut self.localized_names, language, name);
+    }
+
     /// Name in the given language, falling back to the original name.
     pub fn localized_name(&self, language: Language) -> &str {
         self.localized_names
@@ -98,6 +103,11 @@ impl Episode {
     pub fn with_localized_title(mut self, language: Language, title: impl Into<String>) -> Self {
         self.localized_titles.insert(language, title.into());
         self
+    }
+
+    /// Replaces the title in a language; `None` falls back to the original title.
+    pub fn set_localized_title(&mut self, language: Language, title: Option<String>) {
+        set_localized(&mut self.localized_titles, language, title);
     }
 
     /// Title in the given language, falling back to the original title.
@@ -155,6 +165,11 @@ impl Movie {
         self
     }
 
+    /// Replaces the name in a language; `None` falls back to the original name.
+    pub fn set_localized_name(&mut self, language: Language, name: Option<String>) {
+        set_localized(&mut self.localized_names, language, name);
+    }
+
     /// Name in the given language, falling back to the original name.
     pub fn localized_name(&self, language: Language) -> &str {
         self.localized_names
@@ -166,6 +181,13 @@ impl Movie {
     pub fn name_year(&self) -> String {
         name_year(&self.name, self.year)
     }
+}
+
+fn set_localized(names: &mut BTreeMap<Language, String>, language: Language, name: Option<String>) {
+    match name {
+        Some(name) => names.insert(language, name),
+        None => names.remove(&language),
+    };
 }
 
 fn name_year(name: &str, year: Option<i32>) -> String {

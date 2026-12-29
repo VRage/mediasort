@@ -6,18 +6,19 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use mediasort_format::{BlockFailure, Format, MethodRegistry, RenderOptions};
+use mediasort_format::{BlockFailure, Format, RenderOptions};
 
 use mediasort_domain::photo::{bursts, events};
-use mediasort_domain::{DateSource, Episode, Movie, Photo, Quality, ReleaseInfo, Taken, Track};
-
-use crate::bindings::{
-    FileContext, episode_bindings, movie_bindings, music_bindings, photo_bindings,
+use mediasort_domain::{
+    DateSource, Episode, Movie, Photo, Quality, ReleaseInfo, SeriesInfo, Taken, Track,
 };
+
+use crate::bindings::FileContext;
 use crate::media_files::{
     MediaKind, PhotoFile, companion_video, extension, media_kind, photo_file, photo_stem,
     subtitle_language,
 };
+use crate::naming::{Edit, Identified, Naming, clean_name, name_file};
 use crate::ports::{
     AudioIdentifier, EpisodeResolver, FileSystem, MediaInspector, MovieResolver, PhotoReader,
     ReleaseParser, TagReader, TrackResolver,
@@ -179,14 +180,6 @@ impl Formats {
     }
 }
 
-/// What a file was identified as.
-enum Identified {
-    Episode(Episode),
-    Movie(Movie),
-    Track(Track),
-    Photo(Photo),
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlanOutcome {
     Rename {
@@ -196,6 +189,21 @@ pub enum PlanOutcome {
         replaces: Option<String>,
     },
     Skip(SkipReason),
+}
+
+impl PlanOutcome {
+    /// Where the file goes, or would go if the target were free.
+    pub fn target(&self) -> Option<&PathBuf> {
+        match self {
+            PlanOutcome::Rename { target, .. }
+            | PlanOutcome::Skip(
+                SkipReason::TargetExists(target)
+                | SkipReason::DuplicateTarget(target)
+                | SkipReason::ExistingIsBetter { target, .. },
+            ) => Some(target),
+            PlanOutcome::Skip(_) => None,
+        }
+    }
 }
 
 /// What happens when a target already exists.
@@ -306,6 +314,20 @@ pub struct PlanItem {
     pub matched: Option<Match>,
     /// Air date of the episode or release date of the movie (`YYYY-MM-DD`), when known.
     pub released: Option<String>,
+    /// How the name came about, for [`RenameService::edit_plan`]; `None` for other files.
+    pub origin: Option<Arc<Origin>>,
+}
+
+/// How a planned name came about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Origin {
+    /// What the name is made from, with the changes of the user. Also there for files that were
+    /// not recognized, as far as their name tells, so the user can fill in the rest.
+    pub naming: Option<Naming>,
+    /// The name before looking for existing files …
+    named: PlanOutcome,
+    /// … and after.
+    checked: PlanOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -620,6 +642,7 @@ impl RenameService {
                         category: None,
                         matched: None,
                         released: None,
+                        origin: None,
                     }
                 } else {
                     self.plan_file(f, formats, options, &music)
@@ -675,30 +698,150 @@ impl RenameService {
         music: &PlanTags,
     ) -> PlanItem {
         let mut warnings = Vec::new();
-        let mut category = None;
         let mut matched = None;
-        let mut released = None;
-        let outcome = self.plan_outcome(
-            path,
-            (formats, options, music),
-            &mut warnings,
-            (&mut category, &mut matched, &mut released),
-        );
+        let (naming, named) =
+            self.name_media(path, (formats, options, music), &mut warnings, &mut matched);
         // Photos are checked together with their companions (see `arrange_photos`).
         let outcome = if formats.photo.is_some() {
-            outcome
+            named.clone()
         } else {
-            self.check_existing(path, outcome, true)
+            self.check_existing(path, named.clone(), true)
         };
+        // Not recognized: the naming is only a guess for editing it.
+        let known = naming.as_ref().filter(|_| !is_unrecognized(&named));
         PlanItem {
             source: path.to_path_buf(),
-            outcome,
             warnings,
             extra: false,
-            category,
+            category: known.map(Naming::category),
             matched,
-            released,
+            released: known.and_then(Naming::released),
+            origin: Some(Arc::new(Origin {
+                naming,
+                named,
+                checked: outcome.clone(),
+            })),
+            outcome,
         }
+    }
+
+    /// The plan with the changes of the user (source → edit). `original` is the plan as it was
+    /// made; nothing is looked up again. Subtitles follow their video, and the companions of a
+    /// photo follow the photo.
+    pub fn edit_plan(
+        &self,
+        original: &[PlanItem],
+        edits: &BTreeMap<PathBuf, Edit>,
+    ) -> Vec<PlanItem> {
+        let edits: BTreeMap<&PathBuf, &Edit> =
+            edits.iter().filter(|(_, e)| !e.is_empty()).collect();
+        let is_photo = |o: &Arc<Origin>| {
+            let category = o.naming.as_ref().map(Naming::category);
+            category == Some(Category::Photo)
+        };
+        let photos = original
+            .iter()
+            .any(|i| i.origin.as_ref().is_some_and(is_photo));
+        let media: Vec<&PlanItem> = original.iter().filter(|i| !i.extra).collect();
+        let mut items = parallel_map(&media, |item| {
+            let mut item = (*item).clone();
+            let Some(origin) = item.origin.clone() else {
+                return item;
+            };
+            let Some(edit) = self.edit_for(&item.source, &edits, photos) else {
+                item.outcome = origin.checked.clone();
+                return item;
+            };
+            let naming = match origin.naming.as_ref().map(|n| n.edited(&edit.bindings)) {
+                Some(Ok(naming)) => Some(naming),
+                Some(Err(e)) => {
+                    item.warnings.push(format!("change ignored: {e}"));
+                    origin.naming.clone()
+                }
+                None => None,
+            };
+            let named = name_file(&item.source, naming.as_ref(), &edit);
+            item.outcome = if named == origin.named {
+                origin.checked.clone()
+            } else if photos {
+                named
+            } else {
+                self.check_existing(&item.source, named, true)
+            };
+            if let Some(naming) = naming {
+                item.category = Some(naming.category());
+                item.released = naming.released();
+                item.origin = Some(Arc::new(Origin {
+                    naming: Some(naming),
+                    ..(*origin).clone()
+                }));
+            }
+            item
+        });
+        if photos {
+            self.arrange_photos(&mut items);
+        }
+        mark_duplicates(&mut items);
+        let others = original.iter().filter(|i| i.extra);
+        let others = self.place_extras(others.map(|i| i.source.clone()).collect(), &items);
+        items.extend(others.into_iter().map(|mut item| {
+            if let Some(edit) = edits.get(&item.source) {
+                let mut edit = (*edit).clone();
+                // Next to the media files, unless another folder is wanted.
+                if let (None, Some(target)) = (&edit.folder, item.outcome.target()) {
+                    edit.folder = target.parent().map(|p| p.to_string_lossy().into_owned());
+                }
+                let named = name_file(&item.source, None, &edit);
+                item.outcome = self.check_existing(&item.source, named, false);
+            }
+            item
+        }));
+        mark_duplicates(&mut items);
+        items
+    }
+
+    /// The changes for a file: its own, and those of the file it follows.
+    fn edit_for(
+        &self,
+        path: &Path,
+        edits: &BTreeMap<&PathBuf, &Edit>,
+        photos: bool,
+    ) -> Option<Edit> {
+        let own = edits.get(&path.to_path_buf()).copied();
+        if edits.is_empty() {
+            return None;
+        }
+        if photos {
+            let stem = photo_stem(path);
+            let leader = edits.iter().find(|(other, _)| {
+                other.as_path() != path
+                    && other.parent() == path.parent()
+                    && photo_stem(other) == stem
+            });
+            if let Some((_, edit)) = leader {
+                return Some(edit.for_follower(edit.name.clone(), own));
+            }
+        } else if media_kind(path) == Some(MediaKind::Subtitle) {
+            let video = companion_video(self.fs.as_ref(), path);
+            if let Some((video, edit)) = video.and_then(|v| edits.get_key_value(&v)) {
+                // `Movie.de.srt` next to `Movie.mkv` keeps `.de`.
+                let stem = |p: &Path| {
+                    p.file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                let own_stem = stem(path);
+                let suffix = own_stem.get(stem(video).len()..).unwrap_or_default();
+                let ext = extension(video)
+                    .map(|e| format!(".{e}"))
+                    .unwrap_or_default();
+                let name = edit.name.as_ref();
+                let name = name.map(|n| format!("{}{suffix}", clean_name(n, &ext)));
+                return Some(edit.for_follower(name, own));
+            }
+        }
+        own.cloned()
     }
 
     /// Applies the conflict handling when the target already exists. Other files (`media` false)
@@ -764,6 +907,13 @@ impl RenameService {
     /// Other files keep their name and go to the folder most media files of their folder go to.
     /// They are planned separately, so a front end can show them and let the user opt in.
     pub fn plan_extras(&self, inputs: &[PathBuf], media: &[PlanItem]) -> Vec<PlanItem> {
+        let planned: HashSet<&PathBuf> = media.iter().map(|i| &i.source).collect();
+        let mut files = self.collect_extras(inputs);
+        files.retain(|f| !planned.contains(f));
+        self.place_extras(files, media)
+    }
+
+    fn place_extras(&self, files: Vec<PathBuf>, media: &[PlanItem]) -> Vec<PlanItem> {
         // Source folder → target folder → number of media files going there.
         let mut votes: HashMap<PathBuf, HashMap<PathBuf, usize>> = HashMap::new();
         let mut taken = BTreeSet::new();
@@ -795,10 +945,8 @@ impl RenameService {
                     .map(|(target, _)| target.clone())
             })
         };
-        let planned: HashSet<&PathBuf> = media.iter().map(|i| &i.source).collect();
-        self.collect_extras(inputs)
+        files
             .into_iter()
-            .filter(|source| !planned.contains(source))
             .map(|source| {
                 let outcome = match (source.parent().and_then(destination), source.file_name()) {
                     (Some(dir), Some(name)) => {
@@ -826,22 +974,20 @@ impl RenameService {
                     category: None,
                     matched: None,
                     released: None,
+                    origin: None,
                 }
             })
             .collect()
     }
 
-    fn plan_outcome(
+    /// What the name of a media file is made from, and the name.
+    fn name_media(
         &self,
         path: &Path,
         (formats, options, music): (&Formats, &RenderOptions, &PlanTags),
         warnings: &mut Vec<String>,
-        (category, matched, released): (
-            &mut Option<Category>,
-            &mut Option<Match>,
-            &mut Option<String>,
-        ),
-    ) -> PlanOutcome {
+        matched: &mut Option<Match>,
+    ) -> (Option<Naming>, PlanOutcome) {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -874,12 +1020,26 @@ impl RenameService {
                         episode: None,
                     });
                 }
-                return PlanOutcome::Skip(reason);
+                let named = PlanOutcome::Skip(reason);
+                let guess = is_unrecognized(&named)
+                    .then(|| guess(path, &release, formats))
+                    .flatten()
+                    .map(|(identified, format)| {
+                        let drive = self.drives.first().cloned();
+                        self.naming(
+                            path,
+                            &release,
+                            (identified, format, options),
+                            drive,
+                            &mut vec![],
+                        )
+                    });
+                return (guess, named);
             }
         };
         let drive = if format.binding_names().contains("drive") {
             if self.drives.is_empty() {
-                return PlanOutcome::Skip(SkipReason::NoDrive);
+                return (None, PlanOutcome::Skip(SkipReason::NoDrive));
             }
             let size = self.fs.stat(path).map(|s| s.size).unwrap_or(0);
             match self.pick_drive(size) {
@@ -887,17 +1047,11 @@ impl RenameService {
                     warnings.extend(note);
                     Some(drive)
                 }
-                Err(reason) => return PlanOutcome::Skip(reason),
+                Err(reason) => return (None, PlanOutcome::Skip(reason)),
             }
         } else {
             None
         };
-        *category = Some(match identified {
-            Identified::Episode(_) => Category::Series,
-            Identified::Movie(_) => Category::Movie,
-            Identified::Track(_) => Category::Music,
-            Identified::Photo(_) => Category::Photo,
-        });
         let found = |category, title: &str, year, id| Match {
             category,
             title: title.to_string(),
@@ -920,16 +1074,31 @@ impl RenameService {
         if let (Some(m), Identified::Episode(e)) = (matched.as_mut(), &identified) {
             m.episode = e.season.zip(e.episode);
         }
-        *released = match &identified {
-            Identified::Episode(e) => e.airdate.clone(),
-            Identified::Movie(m) => m.released.clone(),
-            Identified::Track(_) => None,
-            // For the `date` step: the photo's file gets the time it was taken.
-            Identified::Photo(p) => p.taken.map(|t| t.date()),
-        };
-        let media_path = match kind {
-            Some(MediaKind::Subtitle) => companion_video(self.fs.as_ref(), path),
-            _ => Some(path.to_path_buf()),
+        let naming = self.naming(
+            path,
+            &release,
+            (identified, format, options),
+            drive,
+            warnings,
+        );
+        let named = name_file(path, Some(&naming), &Edit::default());
+        (Some(naming), named)
+    }
+
+    /// Adds what is known about the file itself.
+    fn naming(
+        &self,
+        path: &Path,
+        release: &ReleaseInfo,
+        (identified, format, options): (Identified, &Format, &RenderOptions),
+        drive: Option<String>,
+        warnings: &mut Vec<String>,
+    ) -> Naming {
+        let subtitle = media_kind(path) == Some(MediaKind::Subtitle);
+        let media_path = if subtitle {
+            companion_video(self.fs.as_ref(), path)
+        } else {
+            Some(path.to_path_buf())
         };
         let photo = matches!(identified, Identified::Photo(_));
         let media = match (&self.inspector, media_path) {
@@ -947,55 +1116,24 @@ impl RenameService {
             }
             _ => None,
         };
-        let ext = extension(path).unwrap_or_default();
-        let file = FileContext {
-            part_index: release.part,
-            subtitle_language: if kind == Some(MediaKind::Subtitle) {
-                subtitle_language(path)
-            } else {
-                None
+        Naming {
+            identified,
+            media,
+            file: FileContext {
+                part_index: release.part,
+                subtitle_language: if subtitle {
+                    subtitle_language(path)
+                } else {
+                    None
+                },
+                original_name: path.file_stem().map(|s| s.to_string_lossy().into_owned()),
+                extension: Some(extension(path).unwrap_or_default()),
+                drive,
             },
-            original_name: path.file_stem().map(|s| s.to_string_lossy().into_owned()),
-            extension: Some(ext.clone()),
-            drive,
-        };
-        let bindings = match identified {
-            Identified::Episode(episode) => episode_bindings(episode, media, file),
-            Identified::Movie(movie) => movie_bindings(movie, media, file),
-            Identified::Track(track) => music_bindings(track, media, file),
-            Identified::Photo(p) => photo_bindings(p, &self.photo_language, file),
-        };
-        let rendered = format.render_with(&bindings, MethodRegistry::shared(), options);
-        if rendered.path.trim().is_empty() {
-            return PlanOutcome::Skip(SkipReason::EmptyName);
-        }
-        if rendered.missing_file_name {
-            let blocks = rendered
-                .failures
-                .iter()
-                .map(|b| format!("{{{}}}: {}", b.source, b.error))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return PlanOutcome::Skip(SkipReason::NoFileName(blocks));
-        }
-        let mut target = PathBuf::from(format!("{}.{ext}", rendered.path));
-        if !target.has_root() {
-            // Already where a relative format puts it (sorted before, e.g. by the watcher):
-            // sorting it again would nest it in itself (`Show/Show/…`).
-            if path.ends_with(&target) {
-                return PlanOutcome::Skip(SkipReason::AlreadyNamed);
-            }
-            // Files inside an archive are renamed next to the archive.
-            let source = crate::archive::outside(path);
-            target = source.parent().map(|p| p.join(&target)).unwrap_or(target);
-        }
-        if target == path {
-            return PlanOutcome::Skip(SkipReason::AlreadyNamed);
-        }
-        PlanOutcome::Rename {
-            target,
-            failures: rendered.failures,
-            replaces: None,
+            format: format.clone(),
+            options: *options,
+            language: self.photo_language.clone(),
+            overrides: BTreeMap::new(),
         }
     }
 
@@ -1503,6 +1641,52 @@ fn is_system_file(path: &Path) -> bool {
     name.starts_with('.') || matches!(name.as_str(), "thumbs.db" | "desktop.ini")
 }
 
+/// The file could not be recognized; the user may know better.
+fn is_unrecognized(outcome: &PlanOutcome) -> bool {
+    matches!(
+        outcome,
+        PlanOutcome::Skip(
+            SkipReason::NoMatch
+                | SkipReason::NotRecognized
+                | SkipReason::NoTags
+                | SkipReason::TagsUnreadable(_)
+                | SkipReason::LookupFailed(_)
+        )
+    )
+}
+
+/// What the file name alone says, for a file that was not recognized.
+fn guess<'f>(
+    path: &Path,
+    release: &ReleaseInfo,
+    formats: &'f Formats,
+) -> Option<(Identified, &'f Format)> {
+    if media_kind(path) == Some(MediaKind::Audio) {
+        let track = Identified::Track(track_from_name(path));
+        return Some((track, formats.music.as_ref()?));
+    }
+    let title = match release.title.trim() {
+        "" => path.file_stem()?.to_string_lossy().into_owned(),
+        title => title.to_string(),
+    };
+    // Unknown names are series only when nothing else is sorted.
+    if let (true, Some(format)) = (
+        release.is_episode() || formats.movie.is_none(),
+        &formats.series,
+    ) {
+        let mut series = SeriesInfo::new(title);
+        series.year = release.year;
+        let mut episode = Episode::default();
+        episode.series = series;
+        episode.season = release.season;
+        episode.episode = release.episodes.first().copied();
+        return Some((Identified::Episode(episode), format));
+    }
+    let mut movie = Movie::new(title);
+    movie.year = release.year;
+    Some((Identified::Movie(movie), formats.movie.as_ref()?))
+}
+
 fn mark_duplicates(items: &mut [PlanItem]) {
     let mut seen: HashMap<PathBuf, ()> = HashMap::new();
     for item in items.iter_mut() {
@@ -1733,6 +1917,181 @@ mod tests {
             },
         );
         service(fs(files)).with_tag_reader(Arc::new(reader))
+    }
+
+    /// Source, bindings, file name, folder.
+    type Change<'a> = (
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+
+    fn edits(list: &[Change]) -> BTreeMap<PathBuf, Edit> {
+        list.iter()
+            .map(|(source, bindings, name, folder)| {
+                let pair = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+                let edit = Edit {
+                    bindings: bindings.iter().map(pair).collect(),
+                    name: name.map(str::to_string),
+                    folder: folder.map(str::to_string),
+                };
+                (PathBuf::from(source), edit)
+            })
+            .collect()
+    }
+
+    /// Target with `/`, or why the file is skipped.
+    fn result(plan: &[PlanItem], source: &str) -> String {
+        let item = plan.iter().find(|i| i.source == Path::new(source));
+        match &item.unwrap_or_else(|| panic!("{source}")).outcome {
+            PlanOutcome::Rename { target, .. } => target.to_string_lossy().replace('\\', "/"),
+            PlanOutcome::Skip(reason) => format!("skip: {reason}").replace('\\', "/"),
+        }
+    }
+
+    #[test]
+    fn music_bindings_can_be_changed_after_planning() {
+        let s = music_service(&["/in/track11.MP3", "/in/untitled.flac", "/in/cover.jpg"]);
+        let inputs = [PathBuf::from("/in")];
+        let mut plan = s.plan(&inputs, &music_format(), &SLASH);
+        plan.extend(s.plan_extras(&inputs, &plan));
+        assert_eq!(s.edit_plan(&plan, &BTreeMap::new()), plan, "no changes");
+
+        let changed = s.edit_plan(
+            &plan,
+            &edits(&[(
+                "/in/track11.MP3",
+                &[("albumArtist", "AC/DC"), ("y", "1976")],
+                None,
+                None,
+            )]),
+        );
+        let album = "/music/AC-DC/A Night at the Opera (1976)";
+        assert_eq!(
+            result(&changed, "/in/track11.MP3"),
+            format!("{album}/11 - Bohemian Rhapsody.mp3")
+        );
+        assert_eq!(
+            result(&changed, "/in/cover.jpg"),
+            format!("{album}/cover.jpg")
+        );
+
+        // Without title tag: skipped, until the user fills it in.
+        assert_eq!(
+            result(&plan, "/in/untitled.flac"),
+            "skip: no music tags (artist and title) found"
+        );
+        assert_eq!(plan[1].category, None);
+        let tags: &[(&str, &str)] = &[
+            ("albumArtist", "Queen"),
+            ("album", "Jazz"),
+            ("y", "1978"),
+            ("pi", "3"),
+            ("t", "Mustapha"),
+        ];
+        let filled = s.edit_plan(&plan, &edits(&[("/in/untitled.flac", tags, None, None)]));
+        assert_eq!(
+            result(&filled, "/in/untitled.flac"),
+            "/music/Queen/Jazz (1978)/03 - Mustapha.flac"
+        );
+        let item = filled.iter().find(|i| i.source.ends_with("untitled.flac"));
+        assert_eq!(item.unwrap().category, Some(Category::Music));
+
+        let wrong = s.edit_plan(
+            &plan,
+            &edits(&[("/in/track11.MP3", &[("pi", "x")], None, None)]),
+        );
+        assert!(
+            wrong
+                .iter()
+                .any(|i| i.warnings.iter().any(|w| w.contains("must be a number")))
+        );
+    }
+
+    #[test]
+    fn a_file_name_can_be_typed_and_subtitles_follow() {
+        let files = fs(&[
+            "/in/Dark.S01E01.mkv",
+            "/in/Dark.S01E01.de.srt",
+            "/in/Dark.S01E02.mkv",
+            "/in/x.nfo",
+            "/tv/Taken.mkv",
+        ]);
+        let s = service(files);
+        let inputs = [PathBuf::from("/in")];
+        let mut plan = s.plan(&inputs, &format("/tv/{n}/{n} {s00e00}{'.'+lang}"), &SLASH);
+        plan.extend(s.plan_extras(&inputs, &plan));
+        let run = |list: &[Change]| s.edit_plan(&plan, &edits(list));
+        let one = "/in/Dark.S01E01.mkv";
+        let sub = "/in/Dark.S01E01.de.srt";
+        let two = "/in/Dark.S01E02.mkv";
+        let named = run(&[(one, &[], Some(" Pilot: a/b?.MKV"), None)]);
+        assert_eq!(result(&named, one), "/tv/Dark/Pilot - a-b.mkv");
+        assert_eq!(result(&named, sub), "/tv/Dark/Pilot - a-b.de.srt");
+        let named = run(&[(one, &[], Some("Pilot"), Some("/x/../Neu"))]);
+        assert_eq!(result(&named, one), "/x/Neu/Pilot.mkv");
+        assert_eq!(result(&named, sub), "/x/Neu/Pilot.de.srt");
+        // Bindings made from the changed ones follow, for the subtitle too.
+        let season = run(&[(one, &[("s", "2"), ("n", "1899")], None, None)]);
+        assert_eq!(result(&season, one), "/tv/1899/1899 S02E01.mkv");
+        assert_eq!(result(&season, sub), "/tv/1899/1899 S02E01.ger.srt");
+        // Its own change wins.
+        let own = run(&[
+            (one, &[("n", "1899")], None, None),
+            (sub, &[("lang", "en")], None, None),
+        ]);
+        assert_eq!(result(&own, sub), "/tv/1899/1899 S01E01.eng.srt");
+        // The other rules still hold.
+        let same = run(&[(two, &[("e", "1")], None, None)]);
+        assert_eq!(
+            result(&same, two),
+            "skip: another file is renamed to /tv/Dark/Dark S01E01.mkv"
+        );
+        let exists = run(&[(one, &[], Some("Taken"), Some("/tv"))]);
+        assert_eq!(result(&exists, one), "skip: /tv/Taken.mkv already exists");
+        let other = run(&[("/in/x.nfo", &[], Some("info"), None)]);
+        assert_eq!(result(&other, "/in/x.nfo"), "/tv/Dark/info.nfo");
+    }
+
+    #[test]
+    fn photos_keep_their_companions_when_the_name_is_changed() {
+        let photo = Photo {
+            taken: Taken::new(2024, 5, 17, 14, 3, 22),
+            ..Default::default()
+        };
+        let exif = HashMap::from([(PathBuf::from("/in/a.jpg"), photo)]);
+        let s = service(fs(&["/in/a.jpg", "/in/a.mov", "/in/a.xmp"]))
+            .with_photo_reader(Arc::new(StubPhotos(exif)), "de");
+        let formats = Formats::photos(Format::parse("/out/{y}/{date} {time}").unwrap());
+        let plan = s.plan(&[PathBuf::from("/in")], &formats, &SLASH);
+        for edited in ["/in/a.jpg", "/in/a.mov"] {
+            let named = s.edit_plan(&plan, &edits(&[(edited, &[], Some("Oma"), None)]));
+            for ext in ["jpg", "mov", "xmp"] {
+                let source = format!("/in/a.{ext}");
+                assert_eq!(result(&named, &source), format!("/out/2024/Oma.{ext}"));
+            }
+        }
+        let dated = s.edit_plan(
+            &plan,
+            &edits(&[("/in/a.jpg", &[("date", "2023-01-02")], None, None)]),
+        );
+        assert_eq!(
+            result(&dated, "/in/a.xmp"),
+            "/out/2023/2023-01-02 14-03-22.xmp"
+        );
+        assert_eq!(dated[0].released.as_deref(), Some("2023-01-02"));
+    }
+
+    #[test]
+    fn a_new_name_in_an_already_sorted_folder_stays_there() {
+        let s = service(fs(&["/tv/Dark/Dark.S01E01.mkv"]));
+        let format = format("{n}/{fn}");
+        let plan = s.plan(&[PathBuf::from("/tv")], &format, &SLASH);
+        let source = "/tv/Dark/Dark.S01E01.mkv";
+        assert_eq!(result(&plan, source), "skip: already named correctly");
+        let named = s.edit_plan(&plan, &edits(&[(source, &[], Some("Pilot"), None)]));
+        assert_eq!(result(&named, source), "/tv/Dark/Pilot.mkv");
     }
 
     /// Knows one song; records what it was asked.

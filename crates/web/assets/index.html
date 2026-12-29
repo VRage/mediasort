@@ -133,6 +133,7 @@
         <div class="card-head">
           <h3 id="rename-summary">Preview</h3>
           <div class="row tight">
+            <button id="rename-edit" title="Change bindings, file name or folder of the ticked files">Edit selected…</button>
             <select id="rename-action">
               <option value="move">Move</option>
               <option value="copy">Copy</option>
@@ -378,6 +379,24 @@
         <button type="button" id="match-use-id">Use ID</button>
         <span class="grow"></span>
         <button value="cancel">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="edit-dialog">
+    <form class="browser match edit-names">
+      <h3 id="edit-title">Edit names</h3>
+      <div id="edit-fields" class="edit-fields"></div>
+      <details id="edit-more"><summary>More bindings</summary><div id="edit-others" class="edit-fields"></div></details>
+      <div id="edit-path" class="edit-fields"></div>
+      <ul id="edit-result" class="edit-result"></ul>
+      <p id="edit-error" class="edit-error hidden"></p>
+      <p class="muted small">Only the names change. Tags inside the files stay as they are.</p>
+      <div class="row">
+        <button type="button" id="edit-reset">Reset all</button>
+        <span class="grow"></span>
+        <button type="button" id="edit-cancel">Cancel</button>
+        <button type="submit" id="edit-save" class="primary">Save</button>
       </div>
     </form>
   </dialog>

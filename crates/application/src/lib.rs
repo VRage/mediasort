@@ -6,6 +6,7 @@ pub mod archive;
 pub mod bindings;
 pub mod history;
 pub mod media_files;
+pub mod naming;
 pub mod ports;
 pub mod postprocess;
 pub mod preview;

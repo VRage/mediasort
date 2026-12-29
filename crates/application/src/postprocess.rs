@@ -1440,6 +1440,7 @@ mod tests {
                 category,
                 matched: None,
                 released: None,
+                origin: None,
             },
             ExecResult::Done {
                 source: source.into(),
@@ -1930,6 +1931,7 @@ mod tests {
                     category: None,
                     matched: None,
                     released: None,
+                    origin: None,
                 },
                 ExecResult::Skipped {
                     source: "/in/c.mp3".into(),

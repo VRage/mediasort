@@ -6,7 +6,7 @@
 mod api;
 mod watcher;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use mediasort_application::history::HistoryService;
+use mediasort_application::naming::Edit;
 use mediasort_application::rename::PlanItem;
 
 pub use watcher::{FolderStatus, LogEntry, Watcher, WatcherStatus};
@@ -77,19 +78,28 @@ pub fn encode_component(text: &str) -> String {
 pub type Opener = Arc<dyn Fn(OpenRequest) + Send + Sync>;
 
 /// Shared state of all requests.
-/// A preview kept for applying: its rows and the folders `prune` / `clean` keep.
-/// A preview: its items, the folders kept when emptied, and the photo edit chosen for it.
-pub(crate) type StoredPlan = (
-    Vec<PlanItem>,
-    Vec<PathBuf>,
-    mediasort_application::ports::PhotoEdit,
-);
+/// A preview kept for changing and applying it.
+#[derive(Clone)]
+pub(crate) struct StoredPlan {
+    /// The plan as it was made.
+    original: Arc<Vec<PlanItem>>,
+    /// Changes of the user, by source.
+    edits: BTreeMap<PathBuf, Edit>,
+    /// The plan with the changes: this is applied.
+    items: Vec<PlanItem>,
+    /// Folders `prune` / `clean` keep.
+    kept: Vec<PathBuf>,
+    setup: Arc<mediasort_bootstrap::Setup>,
+}
+
+/// Previews kept at the same time (one per browser tab is in use).
+const MAX_PLANS: usize = 20;
 
 pub struct AppState {
     pub config_path: PathBuf,
     pub watcher: Watcher,
     pub history: Arc<HistoryService>,
-    /// Stored previews: their rows and the folders `prune` / `clean` keep.
+    /// Stored previews.
     plans: Mutex<HashMap<u64, StoredPlan>>,
     next_plan: AtomicU64,
     /// Running and recently finished apply runs (see `api::apply_start`).
@@ -205,6 +215,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/plan", post(api::plan))
         .route("/api/plan/start", post(api::plan_start))
         .route("/api/plan/try", post(api::plan_try))
+        .route("/api/plans/{id}/fields", post(api::plan_fields))
+        .route("/api/plans/{id}/edit", post(api::plan_edit))
         .route("/api/presets", post(api::save_preset))
         .route("/api/presets/remove", post(api::remove_preset))
         .route("/api/plan/{job}", get(api::plan_progress))
@@ -652,6 +664,126 @@ mod tests {
         assert_eq!(list, json!([]));
         let (code, _) = call(&f.app, Method::POST, "/api/presets/remove", remove).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn names_and_bindings_of_a_preview_can_be_changed() {
+        let f = fixture();
+        let input = f.dir.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        for name in [
+            "Dark.S01E01.mkv",
+            "Dark.S01E02.mkv",
+            "Dark.S01E02.de.srt",
+            "cover.jpg",
+        ] {
+            fs::write(input.join(name), b"x").unwrap();
+        }
+        let lib = f.dir.path().join("lib").display().to_string();
+        let source = |name: &str| input.join(name).display().to_string();
+        let mut req = json!({ "inputs": [input.display().to_string()], "offline": true,
+            "series_format": format!("{lib}/{{n}}/{{n}} {{s00e00}}{{'.'+lang}}") });
+        let (_, plan) = call(&f.app, Method::POST, "/api/plan", Some(req.clone())).await;
+        let id = plan["id"].as_u64().unwrap();
+        let fields_url = format!("/api/plans/{id}/fields");
+        let edit_url = format!("/api/plans/{id}/edit");
+        let both = json!([source("Dark.S01E01.mkv"), source("Dark.S01E02.mkv")]);
+
+        let body = Some(json!({ "sources": both }));
+        let (code, view) = call(&f.app, Method::POST, &fields_url, body).await;
+        assert_eq!(code, StatusCode::OK, "{view}");
+        let field = |view: &Value, name: &str| {
+            let list = view["fields"].as_array().unwrap();
+            list.iter().find(|f| f["name"] == name).unwrap().clone()
+        };
+        assert_eq!(field(&view, "n")["value"], "Dark");
+        assert_eq!(field(&view, "e")["mixed"], true);
+        assert_eq!(field(&view, "e")["used"], true);
+        assert_eq!(view["name"], Value::Null, "several files");
+        assert!(view["folder"].as_str().unwrap().ends_with("Dark"));
+
+        // Trying changes nothing.
+        let target = |plan: &Value, name: &str| {
+            let items = plan["items"].as_array().unwrap();
+            let item = items.iter().find(|i| i["source"] == source(name)).unwrap();
+            let target = item["target"].as_str().unwrap().replace('\\', "/");
+            target.rsplit_once("lib/").unwrap().1.to_string()
+        };
+        let change = json!({ "sources": both, "bindings": { "n": "1899" }, "dry": true });
+        let (_, tried) = call(&f.app, Method::POST, &edit_url, Some(change.clone())).await;
+        assert_eq!(tried["items"].as_array().unwrap().len(), 2);
+        assert_eq!(target(&tried, "Dark.S01E01.mkv"), "1899/1899 S01E01.mkv");
+        let (_, view) = call(
+            &f.app,
+            Method::POST,
+            &fields_url,
+            Some(json!({ "sources": both })),
+        )
+        .await;
+        assert_eq!(field(&view, "n")["value"], "Dark");
+
+        let cover = json!({ "sources": [source("cover.jpg")], "name": "folder", "dry": true });
+        let (_, tried) = call(&f.app, Method::POST, &edit_url, Some(cover)).await;
+        assert_eq!(tried["items"].as_array().unwrap().len(), 1);
+        assert_eq!(target(&tried, "cover.jpg"), "Dark/folder.jpg");
+
+        let mut change = change;
+        change["dry"] = json!(false);
+        call(&f.app, Method::POST, &edit_url, Some(change)).await;
+        let name = json!({ "sources": [source("Dark.S01E02.mkv")], "name": "Zwei" });
+        let (code, plan) = call(&f.app, Method::POST, &edit_url, Some(name)).await;
+        assert_eq!(code, StatusCode::OK, "{plan}");
+        assert_eq!(target(&plan, "Dark.S01E01.mkv"), "1899/1899 S01E01.mkv");
+        assert_eq!(target(&plan, "Dark.S01E02.mkv"), "1899/Zwei.mkv");
+        assert_eq!(target(&plan, "Dark.S01E02.de.srt"), "1899/Zwei.de.srt");
+
+        for wrong in [
+            json!({ "sources": both, "name": "x" }),
+            json!({ "sources": both, "bindings": { "s": "one" } }),
+        ] {
+            let (code, _) = call(&f.app, Method::POST, &edit_url, Some(wrong)).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+        }
+
+        // Files of different kinds share a selection: what a file does not have is left out.
+        let music = json!({ "sources": both, "bindings": { "albumArtist": "X" }, "dry": true });
+        let (_, tried) = call(&f.app, Method::POST, &edit_url, Some(music)).await;
+        assert_eq!(
+            tried["items"][0]["edit"]["bindings"],
+            json!({ "n": "1899" })
+        );
+
+        // Another preview of the files keeps the changes when it is given them.
+        let edits: Vec<Value> = plan["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| !i["edit"].is_null())
+            .map(|i| json!({ "source": i["source"], "edit": i["edit"] }))
+            .collect();
+        assert_eq!(edits.len(), 2);
+        req["edits"] = json!(edits);
+        let (_, again) = call(&f.app, Method::POST, "/api/plan", Some(req)).await;
+        assert_eq!(target(&again, "Dark.S01E02.de.srt"), "1899/Zwei.de.srt");
+
+        // Back to the format for one file, then apply.
+        let reset = json!({ "sources": [source("Dark.S01E01.mkv")], "reset": true });
+        let (_, plan) = call(&f.app, Method::POST, &edit_url, Some(reset)).await;
+        assert_eq!(target(&plan, "Dark.S01E01.mkv"), "Dark/Dark S01E01.mkv");
+        let apply = json!({ "id": id, "action": "move" });
+        let (code, _) = call(&f.app, Method::POST, "/api/apply", Some(apply)).await;
+        assert_eq!(code, StatusCode::OK);
+        for file in ["Dark/Dark S01E01.mkv", "1899/Zwei.mkv", "1899/Zwei.de.srt"] {
+            assert!(f.dir.path().join("lib").join(file).exists(), "{file}");
+        }
+        let (code, _) = call(
+            &f.app,
+            Method::POST,
+            &fields_url,
+            Some(json!({ "sources": both })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "applied");
     }
 
     #[tokio::test]

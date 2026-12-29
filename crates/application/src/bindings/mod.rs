@@ -69,7 +69,7 @@ pub fn photo_bindings(photo: Photo, language: &str, file: FileContext) -> Compos
 }
 
 /// Metadata text must not create folders: slashes become dashes.
-fn text_value(text: &str) -> mediasort_format::Value {
+pub(crate) fn text_value(text: &str) -> mediasort_format::Value {
     mediasort_format::Value::Str(text.replace(['/', '\\'], "-"))
 }
 

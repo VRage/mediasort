@@ -369,6 +369,27 @@ or `Inception (2010): no match` in orange. Click it to search TMDb for the title
 or enter a TMDb ID directly (the number in `themoviedb.org/tv/70523-dark`). The preview is redone
 with that series or movie for all files with the same title. Needs a TMDb API key.
 
+## Change names in the preview
+
+Not every name has to come out of the format as it is. In the Rename preview, ✎ next to a file, ✎ in
+the line of a folder (all its files) or *Edit selected…* (all ticked files) opens a dialog with
+
+- the **bindings** the format uses and the values they have for the file – `{albumArtist}`, `{y}`,
+  `{s}`, `{e}`, `{t}` …; more under *More bindings*. What is made from a binding follows: a new `{s}`
+  also changes `{s00e00}`. An empty field leaves the binding undefined. With several files, a field
+  that differs shows *(various)* and stays as it is until you type something.
+- the **file name** (single files; the extension stays) and the **folder**. A folder without a drive
+  or leading slash is relative to the folder of the file, like in a format.
+
+The result is shown while typing; nothing is looked up again. Changed files are marked *edited*; ↺
+takes back one field and *Reset all* everything. The changes stay when you click *Preview* again or
+pick another match, until the file is moved or copied or the page is reloaded.
+
+- Subtitles follow their video and the parts of a photo (RAW, Live Photo, `.xmp`) follow the photo,
+  with a typed name too: `My name.mkv` gets `My name.de.srt`. Changes of their own win.
+- Files that were skipped because they were not recognized can be filled in (or just named) here.
+- Only the names change. Tags inside music files stay as they are.
+
 ## History and undo
 
 Every move, copy and hard link – from the Rename tab, the watcher and `rename` – is saved as one
