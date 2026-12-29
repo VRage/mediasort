@@ -654,7 +654,7 @@ mod tests {
         );
         assert_eq!(
             render(&e, "{pi.pad(2)} {drive}"),
-            "02 D - \\Media".replace(" - \\", ":\\").as_str()
+            format!("02 D:{}Media", std::path::MAIN_SEPARATOR)
         );
         // Empty: back to the original name, or undefined.
         let e = set(&n, &[("localize.de.n", ""), ("y", ""), ("t", "")]).unwrap();

@@ -320,6 +320,7 @@ mod tests {
         assert_eq!(request_for(args.command.as_ref()).unwrap().hash(), "watch");
     }
 
+    #[cfg(windows)]
     #[test]
     fn repairs_drive_root_from_explorer() {
         assert_eq!(absolute(std::path::Path::new("D:\"")), "D:\\");
