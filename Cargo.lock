@@ -1839,7 +1839,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mediasort-application"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mediasort-domain",
  "mediasort-format",
@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "mediasort-bootstrap"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mediasort-application",
  "mediasort-format",
@@ -1859,7 +1859,7 @@ dependencies = [
 
 [[package]]
 name = "mediasort-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1878,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "mediasort-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1898,11 +1898,11 @@ dependencies = [
 
 [[package]]
 name = "mediasort-domain"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "mediasort-format"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "regex",
  "thiserror 2.0.21",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "mediasort-infra"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bzip2",
@@ -1942,7 +1942,7 @@ dependencies = [
 
 [[package]]
 name = "mediasort-parser"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mediasort-domain",
  "regex",
@@ -1950,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "mediasort-providers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "mediasort-application",
@@ -1964,7 +1964,7 @@ dependencies = [
 
 [[package]]
 name = "mediasort-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
