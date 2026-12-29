@@ -1,0 +1,40 @@
+mediasort - sortiert und benennt Serien, Filme, Musik und Fotos
+================================================================
+
+WINDOWS (10 oder 11)
+--------------------
+1. Den Ordner "windows" an einen festen Platz kopieren, z. B. C:\Programme\mediasort.
+2. mediasortw.exe starten. Das Programm ist nicht signiert; Windows zeigt deshalb eventuell
+   "Der Computer wurde durch Windows geschützt" -> Weitere Informationen -> Trotzdem ausführen.
+3. Ein Symbol erscheint unten rechts neben der Uhr, ein Klick darauf öffnet das Fenster.
+4. Für Bindings wie {vf} oder {ac} (Auflösung, Tonformat) wird FFmpeg gebraucht. In PowerShell:
+       winget install Gyan.FFmpeg
+   Danach mediasort neu starten.
+
+RASPBERRY PI (Raspberry Pi OS, 64 Bit)
+--------------------------------------
+1. Den ganzen Ordner "mediasort" auf den Pi kopieren, z. B. nach /home/BENUTZER/mediasort.
+2. Per SSH anmelden und starten (ohne sudo):
+       bash ~/mediasort/raspberry-pi/install.sh
+3. Ein Passwort für die Weboberfläche festlegen. Am Ende zeigt das Skript die Adresse.
+
+mediasort läuft dann als Dienst und startet mit dem Pi. Er darf nur Ordner ändern, die auch der
+angemeldete Benutzer ändern darf.
+   Anderer Port:   MEDIASORT_PORT=8095 bash ~/mediasort/raspberry-pi/install.sh
+   Meldungen:      journalctl -u mediasort -f
+   Aktualisieren:  neuen Ordner kopieren und install.sh noch einmal starten
+   Entfernen:      bash ~/mediasort/raspberry-pi/install.sh entfernen
+Das Programm für 64-Bit-Pis liegt fertig bei. Auf einem anderen Pi baut install.sh es aus dem
+Quellcode; das dauert lange.
+Läuft auf dem Pi schon Docker, geht es auch damit: quellcode/docs/DOCKER-QNAP.md. Dort steht
+überall /share, der Ordner des NAS; auf dem Pi stattdessen den eigenen Medienordner eintragen.
+
+ERSTE SCHRITTE
+--------------
+1. Eigenen kostenlosen Schlüssel holen: themoviedb.org -> Konto anlegen -> Einstellungen -> API.
+   In mediasort unter Settings eintragen. Ohne Schlüssel fehlen Titel und Übersetzungen.
+2. Unter Formats festlegen, wohin und wie Dateien benannt werden.
+3. Unter Rename einen Ordner wählen und auf Preview klicken. Erst Apply ändert etwas.
+   Unter History lässt sich jeder Lauf rückgängig machen.
+
+Die ausführliche Anleitung (Englisch) steht in quellcode/README.md.

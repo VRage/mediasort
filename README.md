@@ -26,6 +26,11 @@ cargo build --release
 
 The binary is `target/release/mediasort` (`mediasort.exe` on Windows).
 
+On GitHub, [`.github/workflows/build.yml`](.github/workflows/build.yml) tests every push and packs the
+programs for Windows and the Raspberry Pi (64-bit) with a guide and an installer
+([`packaging`](packaging)) into the artifact *mediasort* of the run. Pushing a tag makes a release of it:
+`git tag v0.2.0 && git push origin v0.2.0`.
+
 ## Web UI
 
 ```powershell
