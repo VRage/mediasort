@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::media_files::{MediaKind, PhotoFile, extension, media_kind, photo_file};
 use crate::ports::{
     FileSystem, MediaDetails, MediaServer, MetadataProvider, PhotoEdit, PhotoEditor, ScriptRunner,
-    SubtitleCandidate, SubtitleProvider, SubtitleQuery,
+    SubtitleCandidate, SubtitleProvider, SubtitleQuery, TagEdit, TagWriter,
 };
 use crate::rename::{Category, ExecResult, Match, PlanItem, RenameAction};
 
@@ -198,6 +198,7 @@ pub struct PostProcessor {
     servers: Vec<Arc<dyn MediaServer>>,
     subtitles: Option<Subtitles>,
     photo_edit: Option<(Arc<dyn PhotoEditor>, PhotoEdit)>,
+    tag_writer: Option<Arc<dyn TagWriter>>,
     file_mode: u32,
     delete_archives: bool,
     config: PostConfig,
@@ -293,13 +294,19 @@ impl PostProcessor {
             servers: Vec::new(),
             subtitles: None,
             photo_edit: None,
+            tag_writer: None,
             file_mode: DEFAULT_FILE_MODE,
             delete_archives: false,
             config,
         }
     }
 
-    /// Media servers for the `refresh` step.
+    /// Writes the tags changed by the user into songs before the steps run.
+    pub fn with_tag_writer(mut self, writer: Arc<dyn TagWriter>) -> Self {
+        self.tag_writer = Some(writer);
+        self
+    }
+
     /// Changes the metadata of renamed photos (tags, location …) before the steps run.
     pub fn with_photo_edit(mut self, editor: Arc<dyn PhotoEditor>, edit: PhotoEdit) -> Self {
         self.photo_edit = (!edit.is_empty()).then_some((editor, edit));
@@ -321,6 +328,7 @@ impl PostProcessor {
         self
     }
 
+    /// Media servers for the `refresh` step.
     pub fn with_servers(mut self, servers: Vec<Arc<dyn MediaServer>>) -> Self {
         self.servers = servers;
         self
@@ -372,6 +380,7 @@ impl PostProcessor {
             reports.extend(self.delete_unpacked(&executed));
         }
         reports.extend(self.edit_photos(&executed, action));
+        reports.extend(self.write_tags(&executed, action));
         let mut done: BTreeMap<Category, Vec<PathBuf>> = BTreeMap::new();
         let mut matched: BTreeMap<Category, Vec<(PathBuf, &Match)>> = BTreeMap::new();
         let mut dated: BTreeMap<Category, Vec<(PathBuf, Option<&str>)>> = BTreeMap::new();
@@ -755,6 +764,61 @@ impl PostProcessor {
             message.push_str(&format!(", {unknown} without a known date"));
         }
         Ok(message)
+    }
+
+    /// Writes the values the user changed into the tags of songs (not for hard links: the
+    /// original would change).
+    fn write_tags(
+        &self,
+        executed: &[(&PlanItem, &ExecResult)],
+        action: RenameAction,
+    ) -> Option<PostReport> {
+        let writer = self.tag_writer.as_ref()?;
+        let songs: Vec<(&TagEdit, &PathBuf, &PathBuf)> = executed
+            .iter()
+            .filter_map(|(item, result)| match result {
+                ExecResult::Done { source, target, .. } => {
+                    Some((item.tags.as_ref()?, source, target))
+                }
+                _ => None,
+            })
+            .collect();
+        if songs.is_empty() {
+            return None;
+        }
+        let report = |ok, message: String, edited| PostReport {
+            category: Category::Music,
+            step: "tags".into(),
+            ok,
+            message,
+            created: Vec::new(),
+            edited,
+        };
+        if action == RenameAction::HardLink {
+            return Some(report(
+                false,
+                "not written: a hard link shares its data with the original".into(),
+                Vec::new(),
+            ));
+        }
+        let (mut written, mut problems, mut edited) = (0, Vec::new(), Vec::new());
+        for (tags, source, song) in songs {
+            // A copied or unpacked song still has its original.
+            let undoable =
+                action == RenameAction::Move && crate::archive::archive_of(source).is_none();
+            match writer.write_tags(song, tags, undoable) {
+                Ok(original) => {
+                    written += 1;
+                    edited.extend(original.map(|o| (song.clone(), o)));
+                }
+                Err(e) => problems.push(format!("{}: {e}", song.display())),
+            }
+        }
+        let mut message = format!("written into {written} file(s)");
+        if !problems.is_empty() {
+            message.push_str(&format!("; failed: {}", problems.join("; ")));
+        }
+        Some(report(problems.is_empty(), message, edited))
     }
 
     /// The photo edit for every renamed photo (not for hard links: the original would change).
@@ -1441,6 +1505,7 @@ mod tests {
                 matched: None,
                 released: None,
                 origin: None,
+                tags: None,
             },
             ExecResult::Done {
                 source: source.into(),
@@ -1932,6 +1997,7 @@ mod tests {
                     matched: None,
                     released: None,
                     origin: None,
+                    tags: None,
                 },
                 ExecResult::Skipped {
                     source: "/in/c.mp3".into(),
@@ -2487,6 +2553,57 @@ mod tests {
         let nothing = PostProcessor::new(fs, PostConfig::default())
             .with_photo_edit(editor, PhotoEdit::default());
         assert!(run_kept(&nothing, &items, RenameAction::Move, &[]).is_empty());
+    }
+
+    struct RecordingWriter(std::sync::Mutex<Vec<(PathBuf, bool)>>);
+
+    impl TagWriter for RecordingWriter {
+        fn write_tags(
+            &self,
+            path: &Path,
+            _: &TagEdit,
+            undoable: bool,
+        ) -> Result<Option<PathBuf>, crate::ports::PortError> {
+            self.0.lock().unwrap().push((path.into(), undoable));
+            if path.ends_with("broken.mp3") {
+                return Err(crate::ports::PortError("read-only".into()));
+            }
+            Ok(undoable.then(|| PathBuf::from("/keep/1")))
+        }
+    }
+
+    #[test]
+    fn changed_tags_are_written_into_the_moved_songs() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let music = Some(Category::Music);
+        let mut items = [
+            item("/in/a.mp3", "/music/a.mp3", music),
+            item("/in/b.mp3", "/music/b.mp3", music),
+            item("/in/broken.mp3", "/music/broken.mp3", music),
+        ];
+        let tags = TagEdit {
+            fields: [crate::ports::TagField::Title].into(),
+            values: Default::default(),
+        };
+        items[0].0.tags = Some(tags.clone());
+        let writer = Arc::new(RecordingWriter(Default::default()));
+        let post = PostProcessor::new(fs, PostConfig::default()).with_tag_writer(writer.clone());
+        let reports = run_kept(&post, &items, RenameAction::Move, &[]);
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].ok);
+        assert_eq!(reports[0].message, "written into 1 file(s)");
+        assert_eq!(
+            reports[0].edited,
+            vec![(PathBuf::from("/music/a.mp3"), PathBuf::from("/keep/1"))]
+        );
+        let copied = run_kept(&post, &items, RenameAction::Copy, &[]);
+        assert!(copied[0].edited.is_empty(), "a copy has its original");
+        assert!(!run_kept(&post, &items, RenameAction::HardLink, &[])[0].ok);
+        assert_eq!(writer.0.lock().unwrap().len(), 2);
+        items[2].0.tags = Some(tags);
+        let failed = run_kept(&post, &items, RenameAction::Move, &[]);
+        assert!(!failed[0].ok && failed[0].message.contains("read-only"));
+        assert_eq!(failed[0].edited.len(), 1);
     }
 
     #[test]

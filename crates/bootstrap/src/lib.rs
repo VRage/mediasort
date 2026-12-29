@@ -19,8 +19,8 @@ use mediasort_format::{Format, ParseError, RenderOptions};
 use mediasort_infra::settings::{Refresh, Settings, WatchFolder};
 use mediasort_infra::{
     ChromaprintFingerprinter, ExifEditor, ExifPhotos, FfprobeInspector, JsonlHistoryStore,
-    LocalArchiveReader, LocalFileSystem, LoftyTagReader, ReleaseNameParser, ShellScriptRunner,
-    SystemClock,
+    LocalArchiveReader, LocalFileSystem, LoftyTagReader, LoftyTagWriter, ReleaseNameParser,
+    ShellScriptRunner, SystemClock,
 };
 use mediasort_providers::acoustid::AcoustIdIdentifier;
 use mediasort_providers::anilist::{AniListResolver, TitleLanguage};
@@ -190,6 +190,16 @@ pub fn with_photo_edit(
     originals: Option<PathBuf>,
 ) -> PostProcessor {
     post.with_photo_edit(Arc::new(ExifEditor::new(originals)), edit)
+}
+
+/// Lets the post-processor write tags the user changed; what is replaced is kept next to the
+/// settings file (`music-originals`) for undo.
+pub fn with_tag_writer(post: PostProcessor, config_path: &std::path::Path) -> PostProcessor {
+    let originals = config_path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("music-originals");
+    post.with_tag_writer(Arc::new(LoftyTagWriter::new(Some(originals))))
 }
 
 /// Where the original metadata of changed photos is kept: `photo-originals` next to the

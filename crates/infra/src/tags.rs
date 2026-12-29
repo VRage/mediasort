@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use lofty::config::ParseOptions;
-use lofty::file::TaggedFileExt;
+use lofty::file::{TaggedFile, TaggedFileExt};
 use lofty::prelude::{Accessor, ItemKey};
 use lofty::probe::Probe;
 use lofty::tag::Tag;
@@ -25,21 +25,23 @@ impl TagReader for LoftyTagReader {
         let file = Probe::open(path)
             .and_then(|probe| probe.options(options).read())
             .map_err(|e| PortError(e.to_string()))?;
-        // The primary tag first (ID3v2 for mp3); others (e.g. ID3v1) only fill gaps.
-        let mut tags: Vec<&Tag> = file.tags().iter().collect();
-        if let Some(primary) = file.primary_tag() {
-            tags.retain(|t| !std::ptr::eq(*t, primary));
-            tags.insert(0, primary);
-        }
-        if tags.is_empty() {
-            return Ok(None);
-        }
-        let mut track = Track::default();
-        for tag in tags {
-            merge(&mut track, tag);
-        }
-        Ok((track != Track::default()).then_some(track))
+        Ok(track_of(&file))
     }
+}
+
+/// What the tags of a file say together; `None` without any.
+pub(crate) fn track_of(file: &TaggedFile) -> Option<Track> {
+    // The primary tag first (ID3v2 for mp3); others (e.g. ID3v1) only fill gaps.
+    let mut tags: Vec<&Tag> = file.tags().iter().collect();
+    if let Some(primary) = file.primary_tag() {
+        tags.retain(|t| !std::ptr::eq(*t, primary));
+        tags.insert(0, primary);
+    }
+    let mut track = Track::default();
+    for tag in tags {
+        merge(&mut track, tag);
+    }
+    (track != Track::default()).then_some(track)
 }
 
 fn merge(track: &mut Track, tag: &Tag) {
@@ -92,7 +94,7 @@ fn parse_year(text: &str) -> Option<i32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use lofty::config::WriteOptions;
     use lofty::file::AudioFile;
@@ -100,7 +102,7 @@ mod tests {
     use std::fs;
 
     /// A valid, silent 16-bit mono WAV file.
-    fn wav(path: &Path) {
+    pub(crate) fn wav(path: &Path) {
         let data = vec![0u8; 800];
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"RIFF");

@@ -530,7 +530,9 @@ const Rename = {
           const rest = item.target.toLowerCase().startsWith(baseText.toLowerCase())
             ? item.target.slice(baseText.length) : item.target;
           const shown = this.colored(this.tokens(rest), rest === item.target ? 0 : baseDepth, true);
-          target = [h("span", { class: "status" }), h("span", { class: "target" }, ...shown)];
+          target = [h("span", { class: "status" }), item.target === item.source
+            ? h("span", { class: "target" }, "name stays, only the tags change")
+            : h("span", { class: "target" }, ...shown)];
         } else if (item.status === "pending") {
           target = [h("span", { class: "status pending" }, "looking up…")];
         } else {
@@ -545,7 +547,7 @@ const Rename = {
           h("td", { class: "pick" }, pick),
           h("td", {}, name),
           h("td", {}, ...target, this.editButton([item], "Edit the name of this file"),
-            item.edit ? h("span", { class: "edited-mark" }, "edited") : null,
+            item.edit ? h("span", { class: "edited-mark" }, item.writes_tags ? "edited · tags" : "edited") : null,
             item.replaces ? h("span", { class: "replace" }, "↻ " + item.replaces) : null,
             ...item.warnings.map(w => h("span", { class: "warn" }, "⚠ " + w)),
             item.empty_blocks.length ? h("details", {},
@@ -792,11 +794,21 @@ const Edit = {
     $("#edit-path").replaceChildren(
       ...(view.name == null ? [] : this.row("/name", ["File name"], { value: view.name, edited: view.name_edited })),
       ...this.row("/folder", ["Folder"], { value: view.folder, mixed: view.folder == null, edited: view.folder_edited }));
+    this.music = view.music;
+    $("#edit-tags-row").classList.toggle("hidden", !view.music);
+    $("#edit-tags").checked = view.tags ?? localStorage.getItem("mediasort.writeTags") !== "false";
+    this.hint();
     $("#edit-reset").disabled = !sources.some(s => Rename.edits[s]);
     $("#edit-result").replaceChildren();
     this.error("");
     $("#edit-dialog").showModal();
     this.preview();
+  },
+
+  hint() {
+    $("#edit-hint").textContent = this.music && $("#edit-tags").checked
+      ? "The tags are written after moving or copying (not for hard links); an emptied field is removed from them. Undo puts them back."
+      : "Only the names change. Tags inside the files stay as they are.";
   },
 
   row(name, label, field) {
@@ -820,6 +832,7 @@ const Edit = {
   /** Only what was changed in the dialog. */
   request() {
     const req = { sources: this.sources, bindings: {} };
+    if (this.music) req.tags = $("#edit-tags").checked;
     for (const [name, input] of this.inputs) {
       const undone = this.undone.has(name);
       if (!undone && input.value === input.dataset.initial) continue;
@@ -853,7 +866,8 @@ const Edit = {
     const more = this.sources.length - plan.items.length;
     $("#edit-result").replaceChildren(
       ...plan.items.map(i => h("li", {},
-        i.status === "rename" ? `→ ${i.target}` : `skip: ${i.reason}`,
+        i.status !== "rename" ? `skip: ${i.reason}`
+          : i.target === i.source ? "name stays, only the tags change" : `→ ${i.target}`,
         ...i.warnings.map(w => h("span", { class: "warn" }, "⚠ " + w)))),
       ...(more > 0 ? [h("li", { class: "muted" }, `… and ${more} more`)] : []));
     // Name and folder follow the bindings until they are typed in.
@@ -887,6 +901,11 @@ const Edit = {
 Edit.later = debounce(() => { if ($("#edit-dialog").open) Edit.preview(); }, 250);
 $("#edit-dialog form").addEventListener("submit", e => { e.preventDefault(); Edit.save(Edit.request()); });
 $("#edit-reset").addEventListener("click", () => Edit.save({ sources: Edit.sources, reset: true }));
+$("#edit-tags").addEventListener("change", e => {
+  localStorage.setItem("mediasort.writeTags", e.target.checked);
+  Edit.hint();
+  Edit.later();
+});
 $("#edit-cancel").addEventListener("click", () => $("#edit-dialog").close());
 $("#rename-edit").addEventListener("click", () => Edit.open(Rename.selected()));
 

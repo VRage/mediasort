@@ -509,6 +509,7 @@ pub struct EditBody {
     bindings: BTreeMap<String, String>,
     name: Option<String>,
     folder: Option<String>,
+    tags: bool,
 }
 
 impl From<&Edit> for EditBody {
@@ -517,6 +518,7 @@ impl From<&Edit> for EditBody {
             bindings: e.bindings.clone(),
             name: e.name.clone(),
             folder: e.folder.clone(),
+            tags: e.tags,
         }
     }
 }
@@ -527,6 +529,7 @@ impl From<EditBody> for Edit {
             bindings: e.bindings,
             name: e.name,
             folder: e.folder,
+            tags: e.tags,
         }
     }
 }
@@ -554,6 +557,8 @@ pub struct ItemView {
     replaces: Option<String>,
     /// Changes of the user to this file.
     edit: Option<EditBody>,
+    /// Changed values are written into the tags of the file.
+    writes_tags: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -717,6 +722,7 @@ fn item_view(item: &PlanItem) -> ItemView {
             PlanOutcome::Skip(_) => None,
         },
         edit: None,
+        writes_tags: item.tags.is_some(),
     }
 }
 
@@ -821,6 +827,10 @@ pub struct FieldsView {
     /// `null` when the files go to different folders.
     folder: Option<String>,
     folder_edited: bool,
+    /// There is music among the files: `tags` can be chosen.
+    music: bool,
+    /// Changed values go into the tags; `null` before the first change.
+    tags: Option<bool>,
 }
 
 fn same<T: PartialEq + Clone>(values: &[T]) -> Option<T> {
@@ -864,6 +874,10 @@ pub async fn plan_fields(
             }
         }
     }
+    let is_music = |item: &PlanItem| {
+        let naming = item.origin.as_ref().and_then(|o| o.naming.as_ref());
+        naming.is_some_and(|n| n.category() == Category::Music)
+    };
     let target = |item: &PlanItem| item.outcome.target().unwrap_or(&item.source).clone();
     let targets: Vec<PathBuf> = items.iter().map(|i| target(i)).collect();
     let text = |s: Option<&std::ffi::OsStr>| s.unwrap_or_default().to_string_lossy().into_owned();
@@ -899,6 +913,12 @@ pub async fn plan_fields(
         },
         folder: same(&folders),
         folder_edited: items.iter().any(|i| edit_of(i).folder.is_some()),
+        music: items.iter().any(|i| is_music(i)),
+        tags: {
+            let mut edits = items.iter().filter(|i| is_music(i)).map(|i| edit_of(i));
+            let first = edits.find(|e| !e.bindings.is_empty());
+            first.map(|first| first.tags || edits.any(|e| e.tags))
+        },
     }))
 }
 
@@ -917,6 +937,9 @@ pub struct PlanEditRequest {
     /// Target folder; empty: from the format.
     #[serde(default)]
     folder: Option<String>,
+    /// Writes changed values into the tags of music files too; missing: as before.
+    #[serde(default)]
+    tags: Option<bool>,
     /// Only shows the result for these files, without keeping it.
     #[serde(default)]
     dry: bool,
@@ -963,6 +986,7 @@ pub async fn plan_edit(
         };
         edit.name = text(&req.name, edit.name);
         edit.folder = text(&req.folder, edit.folder);
+        edit.tags = req.tags.unwrap_or(edit.tags);
         if let Some(naming) = naming {
             naming
                 .edited(&edit.bindings)
@@ -1327,6 +1351,7 @@ fn prepare_apply(
         planned.photo_edit.clone(),
         Some(mediasort_bootstrap::photo_originals_dir(&state.config_path)),
     );
+    setup.post = mediasort_bootstrap::with_tag_writer(setup.post, &state.config_path);
     Ok((items, kept, action, setup))
 }
 

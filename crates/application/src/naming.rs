@@ -13,6 +13,7 @@ use crate::bindings::{
     FileContext, MEDIA_NAMES, episode_bindings, movie_bindings, music_bindings, photo_bindings,
     text_value,
 };
+use crate::ports::{TagEdit, TagField};
 use crate::rename::{Category, PlanOutcome, SkipReason};
 
 /// What a file was identified as.
@@ -33,6 +34,8 @@ pub struct Edit {
     pub name: Option<String>,
     /// Folder instead of the one the format gives.
     pub folder: Option<String>,
+    /// Music: the values of `bindings` are written into the tags of the file too.
+    pub tags: bool,
 }
 
 impl Edit {
@@ -200,6 +203,21 @@ impl Naming {
         })
     }
 
+    /// Text of a music tag as it is, also with characters a path cannot have.
+    fn raw(&self, name: &str) -> Option<String> {
+        let Identified::Track(track) = &self.identified else {
+            return None;
+        };
+        match name {
+            "albumArtist" => track.main_artist().map(str::to_string),
+            "artist" => track.artist.clone(),
+            "album" => track.album.clone(),
+            "t" => track.title.clone(),
+            "genre" => track.genre.clone(),
+            _ => None,
+        }
+    }
+
     /// The bindings of this file that can be changed: the ones the format uses first.
     pub fn fields(&self) -> Vec<Field> {
         let used = self.format.binding_names();
@@ -212,6 +230,8 @@ impl Naming {
         self.with_bindings(|bindings| {
             let value = |name: &str| match name {
                 "lang" => self.file.subtitle_language.map(|l| l.iso2().to_string()),
+                // As in the tags (`AC/DC`), not as in a path.
+                _ if self.raw(name).is_some() => self.raw(name),
                 _ => bindings.get(name).map(|v| v.to_string()),
             };
             let mut fields: Vec<Field> = list
@@ -279,6 +299,33 @@ impl Naming {
                 Some((name.to_string(), value.map(str::to_string)))
             })
             .collect()
+    }
+
+    /// The bindings in `changed` as tags of a music file (call it on the [`Self::edited`] one).
+    pub(crate) fn tag_edit(&self, changed: &BTreeMap<String, String>) -> Option<TagEdit> {
+        let Identified::Track(track) = &self.identified else {
+            return None;
+        };
+        let field = |name: &String| {
+            Some(match name.as_str() {
+                "albumArtist" | "n" => TagField::AlbumArtist,
+                "artist" => TagField::Artist,
+                "album" => TagField::Album,
+                "t" | "title" => TagField::Title,
+                "genre" => TagField::Genre,
+                "y" => TagField::Year,
+                "pi" | "track" => TagField::Track,
+                "pn" | "trackCount" => TagField::TrackTotal,
+                "medium" | "disc" => TagField::Disc,
+                "mediumCount" | "discCount" => TagField::DiscTotal,
+                _ => return None,
+            })
+        };
+        let fields: BTreeSet<TagField> = changed.keys().filter_map(field).collect();
+        (!fields.is_empty()).then(|| TagEdit {
+            fields,
+            values: track.clone(),
+        })
     }
 
     /// With other values for some bindings; what is made from them (`{s00e00}`, `{ny}`) follows.

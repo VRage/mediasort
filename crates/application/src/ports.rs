@@ -1,5 +1,6 @@
 //! Ports: interfaces the use cases depend on. Adapters (infra, providers) implement them.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -167,6 +168,42 @@ pub trait PhotoEditor: Send + Sync {
     -> Result<PhotoEdited, PortError>;
     /// Puts the data kept in `original` back into the file; fails when it was changed since.
     fn restore(&self, path: &Path, original: &Path) -> Result<(), PortError>;
+}
+
+/// A value in the tags of a music file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TagField {
+    Artist,
+    AlbumArtist,
+    Album,
+    Title,
+    Genre,
+    Year,
+    Track,
+    TrackTotal,
+    Disc,
+    DiscTotal,
+}
+
+/// New values for the tags of a music file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagEdit {
+    /// The fields that are written; all others stay as they are in the file.
+    pub fields: BTreeSet<TagField>,
+    /// Their values; `None` removes the tag.
+    pub values: Track,
+}
+
+/// Writes music tags.
+pub trait TagWriter: Send + Sync {
+    /// With `undoable` the replaced data is kept first, for [`PhotoEditor::restore`]; returns
+    /// where. Nothing is changed when that, or writing any of the values, is not possible.
+    fn write_tags(
+        &self,
+        path: &Path,
+        edit: &TagEdit,
+        undoable: bool,
+    ) -> Result<Option<PathBuf>, PortError>;
 }
 
 /// A media server whose library can be told to look for new files (Jellyfin, Emby, Plex, Kodi).

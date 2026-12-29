@@ -787,6 +787,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changed_values_are_written_into_music_tags_and_undone() {
+        use mediasort_application::ports::TagReader;
+        let f = fixture();
+        let input = f.dir.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        let song = input.join("song.mp3");
+        let data = include_bytes!("../../infra/testdata/tiny.mp3");
+        fs::write(&song, data).unwrap();
+        let source = song.display().to_string();
+        let req = json!({ "inputs": [input.display().to_string()], "offline": true });
+        let (_, plan) = call(&f.app, Method::POST, "/api/plan", Some(req)).await;
+        let id = &plan["id"];
+        let fields = json!({ "sources": [source] });
+        let url = format!("/api/plans/{id}/fields");
+        let (_, view) = call(&f.app, Method::POST, &url, Some(fields.clone())).await;
+        assert_eq!(view["music"], true);
+        assert_eq!(view["tags"], Value::Null, "nothing changed yet");
+        let edit = json!({ "sources": [source], "tags": true,
+            "bindings": { "albumArtist": "AC/DC", "genre": "Hard Rock" } });
+        let edit_url = format!("/api/plans/{id}/edit");
+        let (_, plan) = call(&f.app, Method::POST, &edit_url, Some(edit)).await;
+        assert_eq!(plan["items"][0]["writes_tags"], true);
+        let (_, view) = call(&f.app, Method::POST, &url, Some(fields)).await;
+        assert_eq!(view["tags"], true);
+
+        let apply = json!({ "id": id, "action": "move" });
+        let (code, done) = call(&f.app, Method::POST, "/api/apply", Some(apply)).await;
+        assert_eq!(code, StatusCode::OK, "{done}");
+        let moved = input.join("AC-DC/Hits (1990)/03 - Thunder.mp3");
+        let tags = mediasort_infra::LoftyTagReader
+            .read_tags(&moved)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tags.album_artist.as_deref(), Some("AC/DC"));
+        assert_eq!(tags.genre.as_deref(), Some("Hard Rock"));
+        assert_eq!(tags.album.as_deref(), Some("Hits"));
+
+        let undo = format!("/api/history/{}/undo", done["history"]);
+        let (code, undone) = call(&f.app, Method::POST, &undo, None).await;
+        assert_eq!(code, StatusCode::OK, "{undone}");
+        assert!(fs::read(&song).unwrap() == data, "byte for byte");
+    }
+
+    #[tokio::test]
     async fn a_preview_can_be_stopped() {
         let f = fixture();
         let input = f.dir.path().join("in");

@@ -21,7 +21,7 @@ use crate::media_files::{
 use crate::naming::{Edit, Identified, Naming, clean_name, name_file};
 use crate::ports::{
     AudioIdentifier, EpisodeResolver, FileSystem, MediaInspector, MovieResolver, PhotoReader,
-    ReleaseParser, TagReader, TrackResolver,
+    ReleaseParser, TagEdit, TagReader, TrackResolver,
 };
 
 /// What to do with a planned rename.
@@ -316,6 +316,8 @@ pub struct PlanItem {
     pub released: Option<String>,
     /// How the name came about, for [`RenameService::edit_plan`]; `None` for other files.
     pub origin: Option<Arc<Origin>>,
+    /// Changes of the user that are written into the tags of a music file.
+    pub tags: Option<TagEdit>,
 }
 
 /// How a planned name came about.
@@ -643,6 +645,7 @@ impl RenameService {
                         matched: None,
                         released: None,
                         origin: None,
+                        tags: None,
                     }
                 } else {
                     self.plan_file(f, formats, options, &music)
@@ -721,6 +724,7 @@ impl RenameService {
                 named,
                 checked: outcome.clone(),
             })),
+            tags: None,
             outcome,
         }
     }
@@ -771,10 +775,23 @@ impl RenameService {
             if let Some(naming) = naming {
                 item.category = Some(naming.category());
                 item.released = naming.released();
+                item.tags = naming.tag_edit(&edit.bindings).filter(|_| edit.tags);
                 item.origin = Some(Arc::new(Origin {
                     naming: Some(naming),
                     ..(*origin).clone()
                 }));
+            }
+            let in_archive = crate::archive::archive_of(&item.source).is_some();
+            if item.tags.is_some()
+                && item.outcome == PlanOutcome::Skip(SkipReason::AlreadyNamed)
+                && !in_archive
+            {
+                // The name is right already, but the tags change.
+                item.outcome = PlanOutcome::Rename {
+                    target: item.source.clone(),
+                    failures: Vec::new(),
+                    replaces: None,
+                };
             }
             item
         });
@@ -975,6 +992,7 @@ impl RenameService {
                     matched: None,
                     released: None,
                     origin: None,
+                    tags: None,
                 }
             })
             .collect()
@@ -1562,6 +1580,20 @@ impl RenameService {
         if action == RenameAction::Test {
             return ExecResult::Planned { source, target };
         }
+        if source == target {
+            // Only the tags change (see `edit_plan`).
+            return match action {
+                RenameAction::Move => ExecResult::Done {
+                    source,
+                    target,
+                    replaced: None,
+                },
+                _ => ExecResult::Skipped {
+                    source,
+                    reason: "already named correctly; choose Move to change only its tags".into(),
+                },
+            };
+        }
         let mut replaced = None;
         if self.fs.exists(&target) {
             if !replace {
@@ -1935,6 +1967,7 @@ mod tests {
                     bindings: bindings.iter().map(pair).collect(),
                     name: name.map(str::to_string),
                     folder: folder.map(str::to_string),
+                    ..Default::default()
                 };
                 (PathBuf::from(source), edit)
             })
@@ -2007,6 +2040,56 @@ mod tests {
                 .iter()
                 .any(|i| i.warnings.iter().any(|w| w.contains("must be a number")))
         );
+    }
+
+    #[test]
+    fn changed_values_can_go_into_the_tags_of_music() {
+        use crate::ports::TagField;
+        let source = "/music/Queen/Hits (1975)/11 - Song.mp3";
+        let song = Track {
+            album: Some("Hits".into()),
+            title: Some("Song".into()),
+            ..queen()
+        };
+        let files = fs(&[source]);
+        let s = service(files.clone())
+            .with_tag_reader(Arc::new(StubTagReader::default().with(source, song)));
+        let plan = s.plan(&[PathBuf::from("/music")], &music_format(), &SLASH);
+        assert_eq!(result(&plan, source), "skip: already named correctly");
+        let edit = |name: &str, value: &str, tags| {
+            let edit = Edit {
+                bindings: BTreeMap::from([(name.to_string(), value.to_string())]),
+                tags,
+                ..Default::default()
+            };
+            s.edit_plan(&plan, &BTreeMap::from([(PathBuf::from(source), edit)]))
+        };
+        let artist = edit("albumArtist", "AC/DC", true);
+        assert_eq!(
+            result(&artist, source),
+            "/music/AC-DC/Hits (1975)/11 - Song.mp3"
+        );
+        let tags = artist[0].tags.as_ref().unwrap();
+        assert_eq!(tags.fields, BTreeSet::from([TagField::AlbumArtist]));
+        assert_eq!(tags.values.album_artist.as_deref(), Some("AC/DC"));
+        let naming = artist[0].origin.as_ref().unwrap().naming.as_ref().unwrap();
+        let field = &naming.fields()[0];
+        assert_eq!(field.name, "albumArtist");
+        assert_eq!(field.value.as_deref(), Some("AC/DC"), "as in the tags");
+        assert_eq!(edit("albumArtist", "AC/DC", false)[0].tags, None);
+
+        // The genre is not in the name: only the tags change.
+        assert_eq!(
+            result(&edit("genre", "Pop", false), source),
+            "skip: already named correctly"
+        );
+        let genre = edit("genre", "Pop", true);
+        assert_eq!(result(&genre, source), source);
+        let done = s.execute(&genre, RenameAction::Move);
+        assert!(matches!(&done[0], ExecResult::Done { source, target, .. } if source == target));
+        assert!(files.exists(Path::new(source)));
+        let copied = s.execute(&genre, RenameAction::Copy);
+        assert!(matches!(&copied[0], ExecResult::Skipped { .. }));
     }
 
     #[test]

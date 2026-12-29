@@ -388,7 +388,14 @@ pick another match, until the file is moved or copied or the page is reloaded.
 - Subtitles follow their video and the parts of a photo (RAW, Live Photo, `.xmp`) follow the photo,
   with a typed name too: `My name.mkv` gets `My name.de.srt`. Changes of their own win.
 - Files that were skipped because they were not recognized can be filled in (or just named) here.
-- Only the names change. Tags inside music files stay as they are.
+- **Music tags:** with *Also write changed values into the tags of the music files* (on by default)
+  the values you changed are written into the file too, after it was moved or copied – only those, in
+  the tag format the file has (ID3, Vorbis comments, MP4, APE); covers and all other tags stay. An
+  emptied field is removed. When an artist or album artist changes, its sort name and artist list
+  (`ALBUMARTISTS` …) are removed, because players may prefer them. When the name is right already,
+  only the tags are written (action *Move*). Hard links are not changed: they share their data with
+  the original. *Undo* puts the old tags back; they are kept for 90 days in `music-originals` next to
+  the settings file.
 
 ## History and undo
 

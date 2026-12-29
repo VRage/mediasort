@@ -1,4 +1,4 @@
-//! What a photo or video looked like before its metadata was changed: only the bytes that differ
+//! What a photo, video or song looked like before its metadata was changed: only the bytes that differ
 //! are kept (a few KB per file), so undo can put them back.
 
 use std::fs::{self, File, OpenOptions};
@@ -39,6 +39,62 @@ impl Change {
             new: new[start..new.len() - end].to_vec(),
         })
     }
+}
+
+/// Parts that differ, for files whose changes are far apart (tags at both ends of a song, or in
+/// every page of it): long parts in between that are the same are left out.
+pub fn differences(old: &[u8], new: &[u8]) -> Vec<Change> {
+    let mut changes = Vec::new();
+    collect(old, new, 0, &mut changes);
+    changes
+}
+
+fn collect(old: &[u8], new: &[u8], offset: u64, changes: &mut Vec<Change>) {
+    /// Smaller parts are kept as they are.
+    const SMALL: usize = 1024;
+    const ANCHOR: usize = 48;
+    let Some(change) = Change::between(old, new, offset) else {
+        return;
+    };
+    let (a, b) = (&change.old[..], &change.new[..]);
+    if a.len() > SMALL && b.len() > SMALL {
+        // A piece of the old data that is in the new data too splits the work in two.
+        for at in [a.len() / 2, a.len() / 4, a.len() / 4 * 3, a.len() - ANCHOR] {
+            let at = at.min(a.len() - ANCHOR);
+            let anchor = &a[at..at + ANCHOR];
+            if anchor.iter().all(|x| *x == anchor[0]) {
+                continue;
+            }
+            if let Some(found) = b.windows(ANCHOR).position(|w| w == anchor) {
+                collect(&a[..at], &b[..found], change.offset, changes);
+                let after = change.offset + (found + ANCHOR) as u64;
+                collect(&a[at + ANCHOR..], &b[found + ANCHOR..], after, changes);
+                return;
+            }
+        }
+    }
+    changes.push(change);
+}
+
+/// Replaces the content of a file; it is never half written.
+pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(".mediasort-tmp");
+    let temp = path.with_file_name(name);
+    let write = || {
+        let mut file = File::create(&temp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        if let Ok(meta) = fs::metadata(path) {
+            let _ = fs::set_permissions(&temp, meta.permissions());
+        }
+        fs::rename(&temp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
 }
 
 /// Keeps `changes` of a file that has `len` bytes afterwards in `dir`; returns the file made.
@@ -190,6 +246,38 @@ mod tests {
             assert!(!kept.exists());
         }
         assert_eq!(Change::between(b"x", b"x", 0), None);
+    }
+
+    #[test]
+    fn changes_far_apart_are_kept_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mp3");
+        let mut seed = 1u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        };
+        let audio: Vec<u8> = (0..60_000).map(|_| random()).collect();
+        let song = |head: &str, middle: &str, tail: &str| {
+            let (a, b) = audio.split_at(20_000);
+            [head.as_bytes(), a, middle.as_bytes(), b, tail.as_bytes()].concat()
+        };
+        let old = song("tags", "page 1", "TAG old");
+        let new = song("many more tags", "page 2", "TAG new one");
+        let changes = differences(&old, &new);
+        let size: usize = changes.iter().map(|c| c.old.len() + c.new.len()).sum();
+        assert!(size < 6000, "{size}");
+        let kept = keep(dir.path(), new.len() as u64, &changes).unwrap();
+        replace(&path, &new).unwrap();
+        restore(&path, &kept).unwrap();
+        assert!(fs::read(&path).unwrap() == old);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no temp file");
+        assert!(differences(&old, &old).is_empty());
+        // Silence: nothing to hold on to, but still right.
+        let (old, new) = (vec![0; 9000], vec![0; 9500]);
+        assert_eq!(differences(&old, &new).len(), 1);
     }
 
     #[test]

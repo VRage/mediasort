@@ -33,7 +33,7 @@ pub struct HistoryRun {
     pub created: Vec<PathBuf>,
     /// Files post-processing created (playlists …); undo deletes them.
     pub generated: Vec<PathBuf>,
-    /// Photos whose metadata was changed, and where their original data is kept.
+    /// Photos and songs whose metadata was changed, and where their original data is kept.
     pub edited: Vec<(PathBuf, PathBuf)>,
     /// When the run was undone (seconds since 1970).
     pub undone: Option<u64>,
@@ -52,7 +52,7 @@ pub enum HistoryRecord {
         run: u64,
         files: Vec<PathBuf>,
     },
-    /// Photos post-processing changed, with their kept original data (recorded after the run).
+    /// Photos and songs post-processing changed, with their kept original data (recorded after the run).
     Edited {
         run: u64,
         files: Vec<(PathBuf, PathBuf)>,
@@ -278,15 +278,15 @@ impl HistoryService {
         Ok(results)
     }
 
-    /// Puts the metadata removed from a photo back, once the photo is where it came from.
+    /// Puts the original metadata of a photo or song back, once it is where it came from.
     fn restore_metadata(&self, run: &HistoryRun, file: &HistoryFile) -> Result<(), String> {
         let original = run.edited.iter().find(|(photo, _)| *photo == file.to);
         let (Some((_, original)), Some(photos)) = (original, &self.photos) else {
             return Ok(());
         };
-        photos.restore(&file.from, original).map_err(|e| {
-            format!("moved back, but without the metadata that was removed or added: {e}")
-        })
+        photos
+            .restore(&file.from, original)
+            .map_err(|e| format!("the file is back, but not its original metadata: {e}"))
     }
 
     /// Moves the file the run replaced back to its place.
@@ -320,6 +320,10 @@ impl HistoryService {
         let (from, to) = (&file.from, &file.to);
         if !self.fs.exists(to) {
             return UndoStatus::Skipped(format!("{} no longer exists", to.display()));
+        }
+        if from == to {
+            // Only its tags were changed: they are put back next.
+            return UndoStatus::Restored;
         }
         // A file from an archive was unpacked: the archive still has it, like a copy.
         let action = match (action, crate::archive::archive_of(from)) {
@@ -387,6 +391,7 @@ mod tests {
             matched: None,
             released: None,
             origin: None,
+            tags: None,
         }
     }
 
@@ -450,13 +455,15 @@ mod tests {
 
     #[test]
     fn undo_restores_the_metadata_of_photos() {
-        let (_, h) = setup(&["/f/a.jpg", "/f/b.jpg", "/f/c.jpg"]);
+        let (_, h) = setup(&["/f/a.jpg", "/f/b.jpg", "/f/c.jpg", "/f/d.mp3"]);
         let restorer = Arc::new(Restorer::default());
         let h = h.with_photo_editor(restorer.clone());
         let results = [
             done("/in/1.jpg", "/f/a.jpg"),
             done("/in/2.jpg", "/f/b.jpg"),
             done("/in/3.jpg", "/f/c.jpg"),
+            // Only its tags were changed.
+            done("/f/d.mp3", "/f/d.mp3"),
         ];
         let id = h
             .record(RenameAction::Move, "rename", &results, vec![])
@@ -471,16 +478,19 @@ mod tests {
             edited: vec![
                 ("/f/a.jpg".into(), "/keep/1".into()),
                 ("/f/b.jpg".into(), "/keep/gone".into()),
+                ("/f/d.mp3".into(), "/keep/4".into()),
             ],
         };
         h.add_post(id, &[report]).unwrap();
         let undone = h.undo(id).unwrap();
         assert_eq!(undone[0].status, UndoStatus::Restored);
-        assert!(matches!(&undone[1].status, UndoStatus::Failed(e) if e.contains("moved back")));
-        assert_eq!(undone[2].status, UndoStatus::Restored);
+        assert!(matches!(&undone[2].status, UndoStatus::Failed(e) if e.contains("is back")));
+        assert_eq!(undone[1].status, UndoStatus::Restored);
+        assert_eq!(undone[3].status, UndoStatus::Restored);
         assert_eq!(
             *restorer.0.lock().unwrap(),
-            vec![(PathBuf::from("/in/1.jpg"), PathBuf::from("/keep/1"))]
+            [("/f/d.mp3", "/keep/4"), ("/in/1.jpg", "/keep/1")]
+                .map(|(file, kept)| (PathBuf::from(file), PathBuf::from(kept)))
         );
     }
 
