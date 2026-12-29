@@ -539,3 +539,8 @@ For Docker and QNAP see [docs/DOCKER-QNAP.md](docs/DOCKER-QNAP.md).
 
 **Windows PowerShell 5.1:** double quotes inside an argument are stripped when calling programs.
 For formats containing `"` use a file (`-F my.format`) or single quotes inside the expression (`{'_'+vf}`).
+
+## License
+
+[MIT](LICENSE). The UnRAR code for RAR archives and the libraries have their own licenses, see
+[THIRD-PARTY.md](THIRD-PARTY.md).

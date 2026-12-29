@@ -4,6 +4,7 @@ description = "Windows desktop app: tray icon, app window with drag & drop, sing
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "mediasortw"
