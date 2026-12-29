@@ -38,6 +38,29 @@ impl ParseError {
     }
 }
 
+/// Error while evaluating an expression. Inside a template block it makes the block render empty.
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum EvalError {
+    #[error("binding '{0}' is not defined")]
+    UndefinedBinding(String),
+    #[error("no property '{property}' on {type_name}")]
+    NoSuchProperty { property: String, type_name: String },
+    #[error("no method '{method}' on {type_name}")]
+    NoSuchMethod { method: String, type_name: String },
+    #[error("invalid arguments for '{method}': {reason}")]
+    InvalidArguments { method: String, reason: String },
+    #[error("type error: {0}")]
+    Type(String),
+    #[error("invalid pattern '{pattern}': {reason}")]
+    InvalidPattern { pattern: String, reason: String },
+    #[error("index {index} out of bounds")]
+    IndexOutOfBounds { index: i64 },
+    #[error("pattern '{pattern}' does not match")]
+    NoMatch { pattern: String },
+    #[error("no value")]
+    NoValue,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,27 +104,4 @@ mod tests {
             "binding 'pi' is not defined"
         );
     }
-}
-
-/// Error while evaluating an expression. Inside a template block it makes the block render empty.
-#[derive(Debug, Clone, PartialEq, Error)]
-pub enum EvalError {
-    #[error("binding '{0}' is not defined")]
-    UndefinedBinding(String),
-    #[error("no property '{property}' on {type_name}")]
-    NoSuchProperty { property: String, type_name: String },
-    #[error("no method '{method}' on {type_name}")]
-    NoSuchMethod { method: String, type_name: String },
-    #[error("invalid arguments for '{method}': {reason}")]
-    InvalidArguments { method: String, reason: String },
-    #[error("type error: {0}")]
-    Type(String),
-    #[error("invalid pattern '{pattern}': {reason}")]
-    InvalidPattern { pattern: String, reason: String },
-    #[error("index {index} out of bounds")]
-    IndexOutOfBounds { index: i64 },
-    #[error("pattern '{pattern}' does not match")]
-    NoMatch { pattern: String },
-    #[error("no value")]
-    NoValue,
 }
